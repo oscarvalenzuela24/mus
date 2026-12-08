@@ -67,11 +67,11 @@ final class LocalPlayer: NSObject {
             }
         } else {
             session = MPNowPlayingSession(players: [player])
-            session.automaticallyPublishesNowPlayingInfo = false
+            session?.automaticallyPublishesNowPlayingInfo = false
         }
         #else
         session = MPNowPlayingSession(players: [player])
-        session.automaticallyPublishesNowPlayingInfo = false
+        session?.automaticallyPublishesNowPlayingInfo = false
         #endif
         configureAudioSession()
         configureRemoteCommands()
@@ -171,9 +171,11 @@ final class LocalPlayer: NSObject {
     private func claimAudioSession() {
         let now = Date()
         guard now.timeIntervalSince(lastClaimAt) > 10 else { return }
-        try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
-        try AVAudioSession.sharedInstance().setActive(true)
-        lastClaimAt = now
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
+            try AVAudioSession.sharedInstance().setActive(true)
+            lastClaimAt = now
+        } catch { return }
         session?.becomeActiveIfPossible(completion: nil)
     }
 
