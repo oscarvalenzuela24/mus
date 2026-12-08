@@ -672,6 +672,14 @@ document.documentElement.classList.add('hub');
 document.documentElement.classList.add('booting');
 const bootOff = () => { document.documentElement.classList.remove('booting'); requestAnimationFrame(function(){ document.documentElement.classList.add('ready'); }); };
 setTimeout(bootOff, 1100);
+if (window.__musTizen) {
+  // En Tizen el boot dura ~1 s y las teclas llegan antes de que exista foco:
+  // registrarlas igual (sin esto Return/Back/Media no se entregan a la página).
+  var _tk = [10009, 101, 10252, 10253, 10254, 10255, 10257, 10258, 37, 38, 39, 40];
+  try { _tk.forEach(function(k){ tizen.tvinputdevice.registerKey(k); }); } catch (e) {
+    try { tizen.tvinputdevice.registerKey('MediaPlayPause'); } catch (e2) {}
+  }
+}
 if (TV) document.documentElement.classList.add('keynav');
 if (window.__musTizen) {
   // Teclas del mando Samsung: sin registrarlas, Return/Back/Media no llegan como keydown.
@@ -1030,6 +1038,13 @@ document.addEventListener('keydown', e => {
     || { 19:'up', 20:'down', 21:'left', 22:'right', 37:'left', 38:'up', 39:'right', 40:'down' }[e.keyCode];
   if (dir) {
     e.preventDefault();
+    // Sin foco válido (p. ej. tras abrir el login): la primera flecha enfoca un botón visible.
+    if (!focusEl || navItems().indexOf(focusEl) < 0) {
+      var loginBtn = $('spLogin');
+      if (loginBtn && loginBtn.classList.contains('show')) setFocus(loginBtn);
+      else moveDir(dir);
+      return;
+    }
     if (focusEl && focusEl.id === 'volBar' && (dir === 'left' || dir === 'right')) {
       setVolume((currentVolume < 0 ? 50 : currentVolume) + (dir === 'right' ? 5 : -5));
       return;
@@ -1847,6 +1862,13 @@ function showLogin(show){
   var lg = isLogged();
   ['spDevices', 'spLibrary', 'spLogout'].forEach(function(id){ var el = $(id); if (el) el.classList.toggle('show', lg); });
   if (!lg) { var l = $('spLocal'); if (l) l.classList.remove('show'); }
+  // En TV sin sesión el foco inicial debe caer en «Conectar Spotify»:
+  // si no, el D-pad arranca en el reproductor y el botón queda inalcanzable.
+  if (show && !lg && b) {
+    setTimeout(function(){
+      try { if (document.documentElement.classList.contains('keynav') && (!focusEl || navItems().indexOf(focusEl) < 0)) setFocus(b); } catch (e) {}
+    }, 60);
+  }
 }
 function updateLocalBtn(){
   var b = $('spLocal'); if (!b) return;
