@@ -545,6 +545,7 @@ html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-to
       <div class="hub-hint"><svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span>Reproduce algo para ver carátula y letras</span></div>
       <button id="spLogin" class="sp-btn" data-nav="splogin" aria-label="Conectar Spotify">Conectar Spotify</button>
       <button id="spLoginCode" class="sp-btn ghost" data-nav="splogincode" aria-label="Conectar con código en el teléfono" style="display:none">Conectar con código (teléfono)</button>
+      <button id="spLoginLan" class="sp-btn ghost" data-nav="sploginlan" aria-label="Tomar sesión de la PC" style="display:none">Tomar sesión de la PC</button>
       <button id="spLocal" class="sp-btn ghost" data-nav="splocal" aria-label="Reproducir en esta pantalla">Reproducir en esta pantalla</button>
       <button id="spLibrary" class="sp-btn ghost" data-nav="splibrary" aria-label="Explorar música">Explorar música</button>
       <button id="spDevices" class="sp-btn ghost" data-nav="spdevices" aria-label="Escuchar en otro dispositivo">Escuchar en…</button>
@@ -1370,6 +1371,34 @@ function storeTokens(j){
     localStorage.setItem('sp_expires', String(Date.now() + ((j.expires_in || 3600) * 1000)));
   } catch (e) {}
 }
+function takeLanSession(){
+  if (!window.__musTizen) return;
+  var done = false;
+  function tryOnce(n){
+    if (done) return;
+    fetch('http://192.168.3.193:18766/mus-token.json', { cache: 'no-store' })
+      .then(function(r){
+        if (!r.ok) throw new Error('http ' + r.status);
+        return r.json();
+      })
+      .then(function(j){
+        if (!j || !j.access_token) throw new Error('sin token');
+        var token = { access_token: j.access_token, refresh_token: j.refresh_token, expires_in: j.expires_in || 3600 };
+        storeTokens(token);
+        try { localStorage.removeItem('sp_verifier'); localStorage.removeItem('sp_oauth_state'); } catch (e) {}
+        done = true;
+        toast('Spotify conectado desde la PC');
+        afterLogin();
+      })
+      .catch(function(){
+        if (n < 12 && !done) setTimeout(function(){ tryOnce(n + 1); }, 2500);
+        else if (!done) toast('La PC aún no entrega la sesión. Abre mus en la TV y vuelve a intentarlo.', 6000, true);
+      });
+  }
+  toast('Tomando sesión de la PC…', 3000);
+  setHubStatus('Tomando sesión de la PC', 'Esperando la sesión de esta PC (192.168.3.193)', '…');
+  tryOnce(0);
+}
 function isLogged(){ try { return !!localStorage.getItem('sp_refresh'); } catch (e) { return false; } }
 var refreshP = null;
 let tokenFails = 0;
@@ -1863,6 +1892,8 @@ function showLogin(show){
   var b = $('spLogin'); if (b) b.classList.toggle('show', !!show && !isLogged());
   var cb = $('spLoginCode');
   if (cb) { var showCode = !!show && !isLogged() && !!window.__musTizen; cb.style.display = showCode ? 'flex' : 'none'; cb.classList.toggle('show', showCode); }
+  var lb = $('spLoginLan');
+  if (lb) { var showLan = !!show && !isLogged() && !!window.__musTizen; lb.style.display = showLan ? 'flex' : 'none'; lb.classList.toggle('show', showLan); }
   var lg = isLogged();
   ['spDevices', 'spLibrary', 'spLogout'].forEach(function(id){ var el = $(id); if (el) el.classList.toggle('show', lg); });
   if (!lg) { var l = $('spLocal'); if (l) l.classList.remove('show'); }
@@ -1892,6 +1923,7 @@ if (SPOTIFY_MODE) {
 } else hashPal('init');
 $('spLogin').onclick = function(){ spotifyLogin(); };
 if ($('spLoginCode')) $('spLoginCode').onclick = function(){ spotifyLoginCode(); };
+if ($('spLoginLan')) $('spLoginLan').onclick = function(){ takeLanSession(); };
 function openTizenLoginBrowser(loginUrl){
   try { localStorage.setItem('sp_tizen_login', '1'); localStorage.setItem('sp_tizen_login_url', loginUrl); } catch (e) {}
   setHubStatus('Conectando…', 'Inicia sesión en Spotify desde la TV', '…');
