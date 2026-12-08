@@ -1748,6 +1748,7 @@ function pollPlayer(){
     pollInFlight = false;
     if (r.status === 200 && r.json) {
       localActive = !!(localDeviceId && r.json.device && r.json.device.id === localDeviceId);
+      if (!localActive && r.json.device && r.json.device.id !== localDeviceId) window.__preferLocal = false;
       currentDeviceName = (r.json.device && r.json.device.name) || '';
       curShuffle = !!r.json.shuffle_state; curRepeat = r.json.repeat_state || 'off';
       if (r.json.device && r.json.device.volume_percent != null) currentVolume = r.json.device.volume_percent;
@@ -1805,7 +1806,7 @@ function spotifyControl(role, v){
      optimísticamente justo después de llamar a run(), y leerlo en el .then()
      asíncrono enviaba la orden contraria (la pausa no servía). */
   var wasPlaying = !!(M && M.title && M.playing), hasTitle = !!(M && M.title);
-  var devIdSnap = (localActive && localDeviceId) ? localDeviceId : '';
+  var devIdSnap = (localDeviceId && (localActive || window.__preferLocal)) ? localDeviceId : '';
   if (role === 'toggle' && hasTitle && !localMode) stopLocalAudio();
   if (role === 'toggle' && localActive) activateSdk();
   if (role === 'prev' || role === 'next') lastSkipAt = Date.now();
@@ -1870,7 +1871,7 @@ function transferLocal(){
   if (!localDeviceId) { toast('Este equipo aún no puede reproducir localmente', 3500, true); return Promise.resolve(false); }
   activateSdk();
   return spotifyApi('/me/player', { method: 'PUT', json: { device_ids: [localDeviceId], play: true } }).then(function(r){
-    if (r.status >= 200 && r.status < 300) { localActive = true; updateLocalBtn(); toast('Sonando en esta pantalla'); pollSoon(); return true; }
+    if (r.status >= 200 && r.status < 300) { window.__preferLocal = true; localActive = true; updateLocalBtn(); toast('Sonando en esta pantalla'); pollSoon(); return true; }
     toast('No se pudo reproducir aquí (' + r.status + ')', 4000, true);
     return false;
   }).catch(function(){ return false; });
@@ -1907,13 +1908,19 @@ function transferToDevice(id, name){
     if ((r.status === 404 || r.status === 403)) return new Promise(function(res){ setTimeout(function(){ attempt().then(res); }, 900); });
     return r;
   }).then(function(r){
-    if (r.status >= 200 && r.status < 300) { toast('Sonando en ' + name); pollSoon(); return true; }
+    if (r.status >= 200 && r.status < 300) { window.__preferLocal = false; toast('Sonando en ' + name); pollSoon(); return true; }
     toast('No se pudo reproducir en ' + name + ' (' + r.status + ')', 4000, true);
     return false;
   }).catch(function(){ return false; });
 }
 function startSomewhere(){
   if (localDeviceId) return transferLocal();
+  if (window.__preferLocal && sdkPlayer) {
+    try { sdkPlayer.connect(); } catch (e) {}
+    toast('El reproductor de esta pantalla se esta reconectando…', 3000, true);
+    pollSoon();
+    return Promise.resolve(false);
+  }
   return findExternalDevice().then(function(d){
     extDevice = d; updateLocalBtn();
     if (!d) return false;
@@ -2035,13 +2042,20 @@ function initSdk(){
     });
     sdkPlayer.addListener('player_state_changed', function(st){
       if (!st || !localActive) return;
+      window.__preferLocal = true;
       syncKeepAwake(!st.paused);
       var t = st.track_window && st.track_window.current_track;
       if (!t) return;
       try { onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: t.duration_ms || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '' } }); } catch (e) {}
     });
     sdkPlayer.addListener('initialization_error', function(e){ sdkState = 'error: ' + ((e && e.message) || 'inicialización'); console.log('sdk init', e); });
-    sdkPlayer.addListener('authentication_error', function(e){ sdkState = 'error de token' + (e && e.message ? ': ' + String(e.message).slice(0, 60) : ''); console.log('sdk auth', e); });
+    sdkPlayer.addListener('authentication_error', function(e){
+      sdkState = 'error de token' + (e && e.message ? ': ' + String(e.message).slice(0, 60) : ''); console.log('sdk auth', e);
+      if (Date.now() - (window.__sdkAuthRetryAt || 0) > 10000) {
+        window.__sdkAuthRetryAt = Date.now();
+        spotifyToken(true).then(function(t){ if (t && sdkPlayer) { try { sdkPlayer.connect(); } catch (err) {} } }).catch(function(){});
+      }
+    });
     sdkPlayer.addListener('account_error', function(e){ sdkState = 'cuenta no Premium aquí'; console.log('sdk account', e); toast('Este equipo no puede reproducir (¿Premium activo?)', 4500, true); });
     sdkPlayer.addListener('playback_error', function(e){
       var failMsg = String((e && e.message) || 'reproducción');
@@ -2803,7 +2817,8 @@ async function pauseSpotifyFirst(){
 function resumeSpotifyAfterLocal(){
   if (!window.__resumeSpotifyAfterLocal) return;
   window.__resumeSpotifyAfterLocal = false;
-  try { spotifyApi('/me/player/play' + devParam('?'), { method: 'PUT' }).catch(function(){}); } catch (e) {}
+  if (!localDeviceId) return;
+  try { spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId), { method: 'PUT' }).catch(function(){}); } catch (e) {}
 }
 function playLocalFile(fname){
   window.__ytToken = (window.__ytToken || 0) + 1;
