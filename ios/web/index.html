@@ -1902,37 +1902,48 @@ function spotifyLoginCode(){
     var q = new URLSearchParams({ client_id: SP.clientId, response_type: 'code', redirect_uri: spotifyRedirect(), scope: SP.scopes, code_challenge_method: 'S256', code_challenge: challenge, state: oauthState });
     var url = 'https://accounts.spotify.com/authorize?' + q.toString();
     try { localStorage.setItem('sp_tizen_login_url', url); } catch (e) {}
-    setHubStatus('Conectar con el teléfono', 'Escanea el QR, inicia sesión y pega el código de la vuelta', '…');
+    setHubStatus('Conectar con el teléfono', 'Escanea el QR con tu teléfono', '…');
 
     var old = document.getElementById('tizenLoginHelp'); if (old) old.remove();
     var box = document.createElement('div');
     box.id = 'tizenLoginHelp';
-    box.style.cssText = 'position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:rgba(3,4,8,.94);padding:24px;box-sizing:border-box';
+    box.style.cssText = 'position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;background:#050608';
     box.innerHTML =
-      '<div style="width:min(1180px,96vw);max-height:94vh;overflow:hidden;background:#11141c;border:1px solid rgba(255,255,255,.18);border-radius:22px;padding:26px 28px;color:#fff;font-family:system-ui,sans-serif;box-sizing:border-box">' +
-      '<div style="font-size:30px;font-weight:800;margin-bottom:14px">Conectar Spotify con tu teléfono</div>' +
-      '<div style="display:grid;grid-template-columns:360px 1fr;gap:28px;align-items:start">' +
-      '<div><div id="tlQr" style="width:340px;height:340px;background:#fff;border-radius:16px;padding:12px;box-sizing:border-box"></div>' +
-      '<div style="font-size:15px;line-height:1.45;color:rgba(255,255,255,.72);margin-top:12px;text-align:center">Escanea este QR con la cámara de tu teléfono.</div></div>' +
-      '<div>' +
-      '<div style="font-size:20px;line-height:1.5;color:rgba(255,255,255,.92)">1. Abre el enlace con el QR e inicia sesión en Spotify.</div>' +
-      '<div style="font-size:20px;line-height:1.5;color:rgba(255,255,255,.92);margin-top:10px">2. Cuando Spotify te lleve a <b>mus://callback?code=…</b> (puede verse como error), copia solo el valor de <b>code=</b>.</div>' +
-      '<div style="font-size:20px;line-height:1.5;color:rgba(255,255,255,.92);margin-top:10px">3. Pégalo abajo y pulsa <b>Conectar</b>.</div>' +
-      '<input id="tlCode" type="text" data-nav="tlcode" placeholder="Pega aquí el código (code=…)" autocomplete="off" autocapitalize="none" spellcheck="false" style="width:100%;margin-top:18px;box-sizing:border-box;padding:14px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.08);color:#fff;font-size:20px">' +
-      '<div style="display:flex;gap:12px;margin-top:16px;flex-wrap:wrap">' +
-      '<button id="tlGo" data-nav="tllogin" style="padding:13px 22px;border-radius:99px;background:#1ed760;color:#04150a;font-weight:800;font-size:19px;border:0">Conectar</button>' +
-      '<button id="tlCancel" data-nav="tlcancel" style="padding:13px 22px;border-radius:99px;background:rgba(255,255,255,.12);color:#fff;font-weight:700;font-size:19px;border:0">Cancelar</button>' +
+      '<div style="width:min(1160px,96vw);background:#11141c;border:1px solid rgba(255,255,255,.18);border-radius:22px;padding:30px 34px;color:#fff;font-family:system-ui,sans-serif;box-sizing:border-box">' +
+      '<div style="font-size:32px;font-weight:800;margin-bottom:8px">Conectar Spotify con tu teléfono</div>' +
+      '<div style="font-size:19px;color:rgba(255,255,255,.75);margin-bottom:18px">Escanea el QR con la cámara de tu teléfono e inicia sesión en Spotify.</div>' +
+      '<div style="display:flex;gap:34px;align-items:flex-start">' +
+      '<div style="flex:0 0 auto"><div id="tlQr" tabindex="-1" style="width:380px;height:380px;background:#fff;border-radius:18px;padding:14px;box-sizing:border-box;display:flex;align-items:center;justify-content:center"></div>' +
+      '<div style="font-size:16px;color:rgba(255,255,255,.72);margin-top:12px;text-align:center">QR para abrir el login de Spotify</div></div>' +
+      '<div style="flex:1;min-width:280px">' +
+      '<div style="font-size:20px;line-height:1.55;color:rgba(255,255,255,.92)">1. Inicia sesión en Spotify desde el QR.</div>' +
+      '<div style="font-size:20px;line-height:1.55;color:rgba(255,255,255,.92);margin-top:12px">2. Cuando Spotify te lleve a <b>mus://callback?code=…</b>, copia solo el valor de <b>code=</b>.</div>' +
+      '<div style="font-size:20px;line-height:1.55;color:rgba(255,255,255,.92);margin-top:12px">3. Pulsa <b>Pegar código</b> y escribe/pegando el código con el control o con SmartThings.</div>' +
+      '<div style="display:flex;gap:12px;margin-top:20px;flex-wrap:wrap">' +
+      '<button id="tlPaste" data-nav="tlpaste" style="padding:14px 22px;border-radius:99px;background:#1ed760;color:#04150a;font-weight:800;font-size:19px;border:0">Pegar código</button>' +
+      '<button id="tlCancel" data-nav="tlcancel" style="padding:14px 22px;border-radius:99px;background:rgba(255,255,255,.12);color:#fff;font-weight:700;font-size:19px;border:0">Cancelar</button>' +
       '</div>' +
-      '<div style="font-size:14px;line-height:1.45;color:rgba(255,255,255,.55);margin-top:14px">Si el QR no se genera, revisa tu conexión a internet e inténtalo otra vez.</div>' +
+      '<div id="tlCodeWrap" style="display:none;margin-top:18px">' +
+      '<input id="tlCode" type="text" data-nav="tlcode" placeholder="Pega aquí el código (code=…)" autocomplete="off" autocapitalize="none" spellcheck="false" style="width:100%;box-sizing:border-box;padding:14px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.08);color:#fff;font-size:20px">' +
+      '<button id="tlGo" data-nav="tllogin" style="margin-top:14px;padding:13px 22px;border-radius:99px;background:#1ed760;color:#04150a;font-weight:800;font-size:19px;border:0">Conectar</button>' +
+      '</div>' +
+      '<div style="font-size:14px;line-height:1.45;color:rgba(255,255,255,.55);margin-top:16px">Si el QR no se genera, revisa tu conexión a internet e inténtalo otra vez.</div>' +
       '</div></div></div>';
     document.body.appendChild(box);
 
     var qrEl = box.querySelector('#tlQr');
+    var wrap = box.querySelector('#tlCodeWrap');
     var inp = box.querySelector('#tlCode');
+    var pasteBtn = box.querySelector('#tlPaste');
     var go = box.querySelector('#tlGo');
     var cancel = box.querySelector('#tlCancel');
     function closeHelp(){ box.remove(); }
     if (cancel) cancel.onclick = closeHelp;
+    if (pasteBtn) pasteBtn.onclick = function(){
+      if (wrap) wrap.style.display = 'block';
+      try { setFocus(inp); } catch (e) {}
+      try { if (inp) inp.focus(); } catch (e) {}
+    };
     if (go) go.onclick = function(){
       var v = (inp && inp.value || '').trim();
       var m = v.match(/[?&]code=([^&]+)/) || v.match(/^code=([^&]+)/) || v.match(/^([A-Za-z0-9._~-]{20,})$/);
@@ -1946,7 +1957,7 @@ function spotifyLoginCode(){
       qrEl.innerHTML = '';
       try {
         if (!window.QRCode) throw new Error('QRCode no cargado');
-        new QRCode(qrEl, { text: url, width: 316, height: 316, colorDark: '#000000', colorLight: '#ffffff', correctLevel: QRCode.CorrectLevel.M });
+        new QRCode(qrEl, { text: url, width: 352, height: 352, colorDark: '#000000', colorLight: '#ffffff', correctLevel: QRCode.CorrectLevel.M });
       } catch (e) {
         qrEl.innerHTML = '<div style="color:#111;font-size:16px;line-height:1.45;padding:18px">No se pudo generar el QR. Revisa tu conexión a internet e inténtalo otra vez.</div>';
       }
@@ -1966,7 +1977,7 @@ function spotifyLoginCode(){
       });
     }
     box._musClose = closeHelp;
-    try { setFocus(inp); } catch (e) {}
+    try { setFocus(pasteBtn); } catch (e) {}
   });
 }
 $('spLocal').onclick = function(){ startSomewhere().then(function(ok){ if (!ok) noDeviceToast(); }); };
