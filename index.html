@@ -442,6 +442,67 @@ html.lite .l.d.on i { animation: none; }
 html.lite #play.iconSwap svg, html.lite.keynav button.focused, html.lite.keynav #cover.focused { animation-duration: .14s; }
 html.tv #app.hub { padding: clamp(20px, 3.5vh, 48px) clamp(24px, 3.5vw, 64px); }
 
+/* ===== iPhone / pantallas táctiles: safe-areas, targets táctiles, sin zoom de inputs ===== */
+html.portrait #app.lyr, html.portrait #app.solo {
+  padding-left: max(12px, env(safe-area-inset-left));
+  padding-right: max(12px, env(safe-area-inset-right));
+  padding-bottom: max(14px, env(safe-area-inset-bottom));
+}
+html.portrait #app.lyr { padding-top: max(5vh, calc(env(safe-area-inset-top) + 8px)); }
+html.portrait #app.solo { padding-top: max(20vh, calc(env(safe-area-inset-top) + 24px)); }
+html.portrait #app.hub {
+  padding-top: calc(env(safe-area-inset-top) + 18px);
+  padding-bottom: max(18px, env(safe-area-inset-bottom));
+  padding-left: max(16px, env(safe-area-inset-left));
+  padding-right: max(16px, env(safe-area-inset-right));
+}
+html.portrait #home {
+  padding-top: calc(env(safe-area-inset-top) + 12px);
+  padding-bottom: max(12px, env(safe-area-inset-bottom));
+  padding-left: max(16px, env(safe-area-inset-left));
+  padding-right: max(16px, env(safe-area-inset-right));
+}
+html.portrait .sheet {
+  width: calc(100vw - max(24px, env(safe-area-inset-left) + env(safe-area-inset-right)));
+  height: calc(100dvh - max(24px, env(safe-area-inset-top) + env(safe-area-inset-bottom)));
+}
+html.portrait #ctl button { width: max(42px, calc(36px * var(--u))); height: max(42px, calc(36px * var(--u))); }
+html.portrait #play { width: max(54px, calc(44px * var(--u))); height: max(54px, calc(44px * var(--u))); }
+html.portrait #ctl button svg { width: max(19px, calc(17px * var(--u))); }
+html.portrait #play svg { width: max(24px, calc(21px * var(--u))); }
+html.portrait #toast { bottom: calc(12px + env(safe-area-inset-bottom)); }
+html.portrait input, html.portrait #homeSearchInput { font-size: 16px; }
+html.portrait .home-head { flex-wrap: wrap; }
+html.portrait .sheet-tabs { overflow-x: auto; scrollbar-width: none; }
+html.portrait .sheet-tabs::-webkit-scrollbar { display: none; }
+html.portrait .tab { white-space: nowrap; }
+
+@media (max-height: 520px) and (min-aspect-ratio: 3/2) {
+  #app.lyr, #app.solo {
+    padding-top: max(10px, env(safe-area-inset-top));
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+    padding-left: max(2vw, env(safe-area-inset-left));
+    padding-right: max(2vw, env(safe-area-inset-right));
+  }
+  #app.hub {
+    padding-left: max(calc(44px * var(--u)), env(safe-area-inset-left));
+    padding-right: max(calc(44px * var(--u)), env(safe-area-inset-right));
+    padding-top: max(calc(36px * var(--u)), env(safe-area-inset-top));
+    padding-bottom: max(calc(36px * var(--u)), env(safe-area-inset-bottom));
+  }
+  #home {
+    padding-left: max(16px, env(safe-area-inset-left));
+    padding-right: max(16px, env(safe-area-inset-right));
+    padding-top: max(10px, env(safe-area-inset-top));
+    padding-bottom: max(10px, env(safe-area-inset-bottom));
+  }
+  .sheet {
+    width: calc(100vw - max(24px, env(safe-area-inset-left) + env(safe-area-inset-right)));
+    height: calc(100dvh - max(20px, env(safe-area-inset-top) + env(safe-area-inset-bottom)));
+  }
+  #homeSearchInput { font-size: 16px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
@@ -618,8 +679,8 @@ function layout(){
   document.documentElement.classList.toggle('portrait', portrait);
   rs.setProperty('--u', U.toFixed(3));
   let art, lyrw, gap;
-  if (portrait) { art = Math.min(320*U, w*.62, h*.30); lyrw = Math.max(0, w - 24); gap = 0; }
-  else { art = Math.min(380*U, w*.24); lyrw = Math.min(w*.36, 700*U); gap = w*.07; }
+  if (portrait) { art = Math.min(340*U, w*.84, h*.34); lyrw = Math.max(0, w - 24); gap = 0; }
+  else { art = Math.min(380*U, w*.24, h*.55); lyrw = Math.min(w*.36, 700*U); gap = w*.07; }
   rs.setProperty('--art', art.toFixed(1) + 'px');
   rs.setProperty('--lyrw', lyrw.toFixed(1) + 'px');
   rs.setProperty('--colgap', gap.toFixed(1) + 'px');

@@ -24,6 +24,15 @@ final class LocalPlayer: NSObject {
     private var title = "", artist = "", coverRef = "", coverBase: String?
     private var durationSec: TimeInterval = 0
     private var artworkImage: UIImage?
+    private var generatingHash: String?
+
+    /// Hash estable (djb2) — el `hashValue` de Swift cambia entre ejecuciones
+    /// y rompería la caché de clips/portadas entre sesiones.
+    static func stableHash(_ s: String) -> String {
+        var h: UInt64 = 5381
+        for b in s.utf8 { h = ((h << 5) &+ h) &+ UInt64(b) }
+        return String(h, radix: 16)
+    }
 
     override init() {
         super.init()
@@ -128,13 +137,16 @@ final class LocalPlayer: NSObject {
         if let artworkImage {
             let img = artworkImage
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-            if #available(iOS 26.0, *), let animated = animatedArtwork() {
+            if #available(iOS 26.0, *) {
                 let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
-                if keys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) {
-                    info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = animated
+                let hash = Self.stableHash(coverRef)
+                if keys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork),
+                   let a = animatedArtwork(variant: "1x1", hash: hash) {
+                    info[MPNowPlayingInfoProperty1x1AnimatedArtwork] = a
                 }
-                if keys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) {
-                    info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = animated
+                if keys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork),
+                   let a = animatedArtwork(variant: "3x4", hash: hash) {
+                    info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = a
                 }
             }
         }
@@ -156,37 +168,56 @@ final class LocalPlayer: NSObject {
         // cover puede ser URL remota (Spotify) o nombre local ya descargado.
         let local = MusSchemeHandler.musDir.appendingPathComponent(cover)
         if let img = UIImage(contentsOfFile: local.path) {
-            artworkImage = img; publish(); return
+            artworkImage = img; publish(); ensureAnimatedClips(); return
         }
         guard let url = URL(string: cover) else { publish(); return }
-        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-" + String(abs(cover.hashValue)) + ".jpg")
+        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-" + Self.stableHash(cover) + ".jpg")
         Task {
             if let data = try? await URLSession.shared.data(from: url).0 {
                 try? data.write(to: dest)
                 if let img = UIImage(data: data) {
-                    await MainActor.run { self.artworkImage = img; self.publish() }
+                    await MainActor.run { self.artworkImage = img; self.publish(); self.ensureAnimatedClips() }
                 }
             }
         }
     }
 
+    /// Genera (una vez por portada, en segundo plano) los clips 1:1 y 3:4 del
+    /// arte animado de iOS 26+ y republica el Now Playing si sigue esta pista.
+    private func ensureAnimatedClips() {
+        guard #available(iOS 26.0, *), let img = artworkImage, !coverRef.isEmpty else { return }
+        let hash = Self.stableHash(coverRef)
+        let dir = MusSchemeHandler.musDir
+        let sq = dir.appendingPathComponent("art-\(hash)_1x1.mp4")
+        let tall = dir.appendingPathComponent("art-\(hash)_3x4.mp4")
+        if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
+        guard generatingHash != hash else { return }
+        generatingHash = hash
+        Task.detached(priority: .utility) {
+            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.generatingHash = nil
+                if Self.stableHash(self.coverRef) == hash { self.publish() }
+            }
+        }
+    }
+
     /// iOS 26+: portada animada = clip de vídeo LOCAL + preview estática.
-    /// El clip se genera al descargar la canción (ver ArtworkVideoMaker en el
-    /// README): zoom suave tipo Ken Burns desde la portada 1:1, y recorte
-    /// vertical 3:4. Si el fichero no existe, el sistema usa la estática.
+    /// El clip lo genera ArtworkVideoMaker al cargar la portada (Ken Burns
+    /// sobre la imagen 1:1; recorte vertical para 3:4). artworkID estable
+    /// por portada+variante para que el sistema no re-descargue el vídeo.
+    /// Si el fichero aún no existe, devuelve nil y el sistema usa la estática.
     @available(iOS 26.0, *)
-    private func animatedArtwork() -> MPMediaItemAnimatedArtwork? {
-        guard let base = coverBase, let preview = artworkImage else { return animatedArtworkSinBase() }
-        let videoURL = MusSchemeHandler.musDir.appendingPathComponent(base + "_art1x1.mp4")
+    private func animatedArtwork(variant: String, hash: String) -> MPMediaItemAnimatedArtwork? {
+        guard let preview = artworkImage else { return nil }
+        let videoURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_\(variant).mp4")
         guard FileManager.default.fileExists(atPath: videoURL.path) else { return nil }
         return MPMediaItemAnimatedArtwork(
-            artworkID: "mus-\(base)-1x1-v1",
+            artworkID: "mus-\(hash)-\(variant)-v1",
             previewImageRequestHandler: { @Sendable _ in preview },
             videoAssetFileURLRequestHandler: { @Sendable _ in videoURL })
     }
-
-    @available(iOS 26.0, *)
-    private func animatedArtworkSinBase() -> MPMediaItemAnimatedArtwork? { nil }
 
     // MARK: Comandos del sistema (Lock Screen / Control Center / auriculares)
 

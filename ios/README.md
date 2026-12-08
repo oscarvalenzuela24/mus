@@ -34,8 +34,9 @@ de Apple, “Providing animated artwork for media items”):
 
 ### Generar el clip de arte animado
 
-Las portadas de Spotify son JPG estáticos. Al descargar una canción, generar junto al
-audio un clip corto (p. ej. 6 s en bucle) con **AVAssetWriter**:
+Las portadas de Spotify son JPG estáticos. `Shell/ArtworkVideo.swift` genera el clip
+(5 s en bucle, zoom Ken Burns que va y vuelve sin salto) la primera vez que una
+portada suena, y lo cachea por hash estable de la URL de la portada:
 
 - 1:1: zoom-out/zoom-in suave (Ken Burns) sobre la portada cuadrada.
 - 3:4: recorte vertical centrado con el mismo movimiento.
