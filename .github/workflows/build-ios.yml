@@ -10,6 +10,15 @@ permissions:
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner macOS (xcode-27 = SDK 27/framework NowPlaying; macos-26 = SDK 26, ruta clasica iOS 26)"
+        type: choice
+        options:
+          - xcode-27
+          - macos-26
+        default: xcode-27
+        required: true
   push:
     branches: [main]
     paths:
@@ -19,7 +28,9 @@ on:
 
 jobs:
   build:
-    runs-on: xcode-27
+    # Push -> macos-26 (fiable; el runner xcode-27 puede quedarse en cola sin
+    # aprovisionar en repos privados). Dispatch manual -> el elegido (default xcode-27).
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
