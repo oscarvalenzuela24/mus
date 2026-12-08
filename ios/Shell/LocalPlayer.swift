@@ -43,6 +43,13 @@ final class LocalPlayer: NSObject {
             self.pushLocalState()
             self.refreshElapsed()
         }
+        // El WKWebView publica su propia sesión ("Spotify Embedded Player") y puede
+        // pisar la nuestra; republicar cada 2 s hace que MPNowPlayingInfoCenter
+        // (con título/artista y arte animado) sea el último escritor.
+        _ = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            guard let self, !self.title.isEmpty else { return }
+            self.publish()
+        }
     }
 
     // MARK: Sesión de audio

@@ -406,7 +406,7 @@ html.tv .l { transition: opacity .28s linear, transform .28s linear; }
 #note { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; color: var(--dim); font-size: calc(22px * var(--u)); padding: 0 4vw; font-weight: 500; }
 
 /* UI */
-#night { position: fixed; inset: 0; background: radial-gradient(ellipse at 50% 40%, rgba(4,6,18,.4) 0%, rgba(2,3,12,.9) 100%); opacity: 0; transition: opacity 2s; pointer-events: none; z-index: 8; }
+#night { position: fixed; inset: 0; background: radial-gradient(ellipse at 50% 40%, rgba(4,6,18,.18) 0%, rgba(2,3,12,.55) 100%); opacity: 0; transition: opacity 2s; pointer-events: none; z-index: 8; }
 #night.on { opacity: 1; }
 #toast { position: fixed; left: 50%; bottom: 3vh; transform: translateX(-50%); opacity: 0; background: rgba(20,22,28,.96); padding: 10px 20px; border-radius: 99px; font-size: 13px; font-weight: 500; transition: opacity var(--d2); pointer-events: none; max-width: 90%; text-align: center; z-index: 9; border: 1px solid rgba(255,255,255,0.1); }
 #toast.on { opacity: 1; }
@@ -501,6 +501,14 @@ html.portrait .tab { white-space: nowrap; }
     height: calc(100dvh - max(20px, env(safe-area-inset-top) + env(safe-area-inset-bottom)));
   }
   #homeSearchInput { font-size: 16px; }
+}
+
+html.portrait #homeClose { margin-left: auto; }
+@media (max-height: 520px) and (min-aspect-ratio: 3/2) {
+  #app.solo #clock { top: max(6px, env(safe-area-inset-top)); }
+  #app.solo #time { font-size: calc(38px * var(--u)); }
+  #app.solo #greet, #app.solo #date { font-size: calc(12px * var(--u)); }
+  #app.lyr #clock { display: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2427,7 +2435,19 @@ function pushMedia(){
     var key = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.playing ? '1' : '0') + '|' + mediaEpoch) : '';
     if (key === lastMediaKey) return;
     lastMediaKey = key;
-    if (!has) { NativeBridge.clearMedia(); return; }
+    if (!has) {
+      try { if (navigator.mediaSession) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; } } catch (e) {}
+      NativeBridge.clearMedia(); return;
+    }
+    try {
+      if (navigator.mediaSession && window.MediaMetadata) {
+        navigator.mediaSession.playbackState = M.playing ? 'playing' : 'paused';
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: M.title, artist: M.artist || '', album: '',
+          artwork: M.coverUrl ? [128, 256, 512, 1024].map(function(sz){ return { src: M.coverUrl, sizes: sz + 'x' + sz, type: 'image/jpeg' }; }) : []
+        });
+      }
+    } catch (e) {}
     var edge = '';
     try { edge = getComputedStyle(document.documentElement).getPropertyValue('--edge').trim(); } catch (e) {}
     NativeBridge.setMediaInfo(M.title, M.artist || '', M.coverUrl || '', Math.round(M.dur || 0), M.playing ? 1 : 0, Math.round(now()), edge);
