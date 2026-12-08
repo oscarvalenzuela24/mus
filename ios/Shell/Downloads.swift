@@ -37,15 +37,20 @@ final class DownloadManager {
         let base = sanitize(baseName)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.onStatus?(id, "working")
+            var outURL: URL?
             do {
                 let t = try Innertube.resolveAudio(videoId: videoId)
                 let out = MusSchemeHandler.musDir.appendingPathComponent(base + Innertube.ext(t.mime))
+                outURL = out
                 try Innertube.download(t, to: out)
                 self?.onStatus?(id, "done:" + out.lastPathComponent)
                 self?.onChanged?()
             } catch {
+                // No dejar parciales corruptos en la biblioteca: se borra el fichero.
+                if let outURL { try? FileManager.default.removeItem(at: outURL) }
                 let msg = (error as NSError).localizedDescription
                 self?.onStatus?(id, "error:" + msg)
+                self?.onChanged?()
             }
         }
     }
@@ -313,17 +318,32 @@ enum Innertube {
             var req = URLRequest(url: url, timeoutInterval: 60)
             for (k, v) in t.headers { req.setValue(v, forHTTPHeaderField: k) }
             req.setValue("bytes=\(written)-\(written + chunk - 1)", forHTTPHeaderField: "Range")
-            var result: (Int, Data, HTTPURLResponse?)?
-            var failure: Error?
-            let sem = DispatchSemaphore(value: 0)
-            URLSession.shared.dataTask(with: req) { data, resp, error in
-                if let error { failure = error }
-                result = ((resp as? HTTPURLResponse)?.statusCode ?? -1, data ?? Data(), resp as? HTTPURLResponse)
-                sem.signal()
-            }.resume()
-            sem.wait()
-            if let failure { throw failure }
-            guard let (code, data, resp) = result else { throw err("sin respuesta") }
+            var code = -1
+            var data = Data()
+            var resp: HTTPURLResponse?
+            var attempt = 0
+            chunkFetch: while true {
+                attempt += 1
+                var result: (Int, Data, HTTPURLResponse?)?
+                var failure: Error?
+                let sem = DispatchSemaphore(value: 0)
+                URLSession.shared.dataTask(with: req) { d, r, error in
+                    if let error { failure = error }
+                    result = ((r as? HTTPURLResponse)?.statusCode ?? -1, d ?? Data(), r as? HTTPURLResponse)
+                    sem.signal()
+                }.resume()
+                sem.wait()
+                if let failure {
+                    if attempt < 3 { Thread.sleep(forTimeInterval: 0.6); continue chunkFetch }
+                    throw failure
+                }
+                guard let r = result else {
+                    if attempt < 3 { Thread.sleep(forTimeInterval: 0.6); continue chunkFetch }
+                    throw err("sin respuesta")
+                }
+                code = r.0; data = r.1; resp = r.2
+                break chunkFetch
+            }
             if code == 416 { break }
             guard code == 200 || code == 206 else { throw err("HTTP \(code) al descargar") }
             if code == 200, written > 0 { throw err("HTTP 200 inesperado tras el primer chunk") }
