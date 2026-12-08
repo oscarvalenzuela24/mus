@@ -39,7 +39,7 @@ enum ArtworkVideoMaker {
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = false
         let attrs: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelBufferPixelFormat_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: size.width,
             kCVPixelBufferHeightKey as String: size.height,
         ]
@@ -62,7 +62,7 @@ enum ArtworkVideoMaker {
             let rect = CGRect(x: (size.width - drawW) / 2, y: (size.height - drawH) / 2, width: drawW, height: drawH)
 
             var buffer: CVPixelBuffer?
-            guard CVPixelBufferCreate(nil, Int(size.width), Int(size.height), kCVPixelBufferPixelFormat_32BGRA, nil, &buffer) == kCVReturnSuccess,
+            guard CVPixelBufferCreate(nil, Int(size.width), Int(size.height), kCVPixelFormatType_32BGRA, nil, &buffer) == kCVReturnSuccess,
                   let buffer else { break }
             CVPixelBufferLockBaseAddress(buffer, [])
             defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
