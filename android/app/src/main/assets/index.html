@@ -2058,12 +2058,29 @@ function initSdk(){
     });
     sdkPlayer.addListener('initialization_error', function(e){ sdkState = 'error: ' + ((e && e.message) || 'inicialización'); console.log('sdk init', e); });
     sdkPlayer.addListener('authentication_error', function(e){
-      sdkState = 'error de token' + (e && e.message ? ': ' + String(e.message).slice(0, 60) : ''); console.log('sdk auth', e);
+      sdkState = 'error de token' + (e && e.message ? ': ' + String(e.message).slice(0, 60) : '');
+      console.log('sdk auth', e);
+      try { localStorage.setItem('sp_sdk_error', sdkState); } catch (err) {}
       if (e && String(e.message || '').toLowerCase().indexOf('scope') >= 0) {
-        try { localStorage.removeItem('sp_scope'); } catch (err) {}
-        toast('Tu sesión no incluye el permiso de reproducción local (streaming). Vuelve a conectar Spotify.', 6000, true);
-        forceRelogin(true);
-        return;
+        var scNow = ''; try { scNow = localStorage.getItem('sp_scope') || ''; } catch (err) {}
+        if (scNow && scNow.indexOf('streaming') < 0) {
+          // El token guardado REALMENTE carece de streaming: reconectar es el unico arreglo.
+          try { localStorage.removeItem('sp_scope'); } catch (err) {}
+          toast('Tu sesión no incluye el permiso de reproducción local (streaming). Vuelve a conectar Spotify.', 6000, true);
+          forceRelogin(true);
+          return;
+        }
+        // Contradiccion: el token dice tener streaming pero el SDK lo rechaza.
+        // NO borrar la sesion (eso creaba el bucle de login): refrescar, reconectar y dejar constancia.
+        sdkState += ' [token con streaming; SDK lo rechaza]';
+        try { localStorage.setItem('sp_sdk_error', sdkState); } catch (err) {}
+        window.__sdkScopeFails = (window.__sdkScopeFails || 0) + 1;
+        if (!scNow && window.__sdkScopeFails >= 3) {
+          // Sin scope registrado y el SDK rechaza tres veces: tratar como token sin streaming.
+          toast('Tu sesión no incluye el permiso de reproducción local (streaming). Vuelve a conectar Spotify.', 6000, true);
+          forceRelogin(true);
+          return;
+        }
       }
       if (Date.now() - (window.__sdkAuthRetryAt || 0) > 10000) {
         window.__sdkAuthRetryAt = Date.now();
