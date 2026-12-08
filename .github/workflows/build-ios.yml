@@ -22,7 +22,7 @@ jobs:
       - name: Elegir Xcode reciente (SDK iOS 26+ para el arte animado)
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: latest-stable
+          xcode-version: "27.0"
 
       - name: Instalar XcodeGen y generar el proyecto
         run: |
