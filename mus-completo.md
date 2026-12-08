@@ -683,7 +683,7 @@ html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-to
       <button class="tab" data-nav="hometabdev" id="homeTabDev">Escuchar en</button>
       <button class="tab" data-nav="homequality" id="homeQuality">Gráficos: Auto</button>
     </div>
-    <button id="homeFs" class="sm" data-nav="homefs" aria-label="Pantalla completa"><svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M16 21h3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/></svg></button>
+    <button id="homeFs" class="sm" data-nav="homefs" aria-label="Pantalla completa"><svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg></button>
     <button id="homeClose" class="sm" data-nav="homeclose" aria-label="Cerrar inicio"><svg viewBox="0 0 24 24"><path d="M5 5l14 14M19 5L5 19"/></svg></button>
   </div>
   <div class="home-main">
@@ -710,7 +710,7 @@ html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-to
           <div class="nowtimes"><span id="homeCur">0:00</span><div class="nowbar"><div id="homeFill"></div></div><span id="homeDur">–:––</span></div>
           <div class="nowctl">
             <button id="homeShuffle" class="sm" data-nav="homeshuffle" aria-label="Aleatorio"><svg viewBox="0 0 24 24"><path d="M16 3h5v5M4 20 21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg></button>
-            <button id="homeFav" class="sm" data-nav="homefav" aria-label="Me gusta"><svg viewBox="0 0 24 24"><path d="M12 20.5s-7.8-4.7-9.4-9.6C1.5 7.600 3.400 4.500 6.600 4.500c2.100 0 3.700 1.200 5.400 3.200 1.700-2 3.300-3.200 5.400-3.200 3.200 0 5.100 3.100 4 8.600 4.900-9.400 9.600-9.400 9.600z"/></svg></button>
+            <button id="homeFav" class="sm" data-nav="homefav" aria-label="Me gusta"><svg viewBox="0 0 24 24"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg></button>
             <button id="homePrev" data-nav="homeprev" aria-label="Anterior"><svg viewBox="0 0 32 24"><path d="M15 12 28 3.2v17.6zM2 12 15 3.2v17.6zM0 3h3v18H0z"/></svg></button>
             <button id="homePlay" data-nav="homeplay" aria-label="Reproducir o pausar"></button>
             <button id="homeNext" data-nav="homenext" aria-label="Siguiente"><svg viewBox="0 0 32 24"><path d="M17 12 4 3.2v17.6zM30 12 17 3.2v17.6zM29 3h3v18h-3z"/></svg></button>
@@ -744,7 +744,7 @@ html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-to
 <script>
 const SC = { prev:'pb-prev', toggle:'pb-toggle', next:'pb-next', seek:'pb-seek' };
 const SPOTIFY_MODE = true; /* sin PhoneBox: Spotify Web API + Web Playback SDK (audio en este equipo) */
-const ORIGIN = 'https://appassets.androidplatform.net';
+const ORIGIN = window.__musIOS ? 'musapp://app' : 'https://appassets.androidplatform.net';
 const UA = navigator.userAgent || '';
 const TV_NATIVE = !!(window.NativeBridge && NativeBridge.isTv && NativeBridge.isTv());
 if (window.__musIOS) document.documentElement.classList.add('ios');
@@ -885,9 +885,11 @@ function norm(s){
 
 const artMem = {}, CV = [$('cvA'), $('cvB')];
 let cvOn = 0;
+let setCoverTok = 0;
 function setCover(url){
+  const myTok = ++setCoverTok;
   const im = CV[cvOn ^= 1], old = CV[cvOn ^ 1];
-  const show = () => { im.classList.add('on'); old.classList.remove('on'); E.cover.firstChild.nodeValue = ''; if (typeof extractPalette === 'function') extractPalette(url);
+  const show = () => { if (myTok !== setCoverTok) return; im.classList.add('on'); old.classList.remove('on'); E.cover.firstChild.nodeValue = ''; if (typeof extractPalette === 'function') extractPalette(url);
     var cb = document.getElementById('coverbg'); if (cb && document.documentElement.classList.contains('rich')) { cb.style.backgroundImage = 'url("' + String(url).replace(/"/g, '') + '")'; cb.classList.add('on'); } };
   if (im.getAttribute('src') === url && im.complete && im.naturalWidth) return show();
   im.onload = show; im.onerror = () => {}; im.src = url;
@@ -1462,9 +1464,10 @@ function spotifyToken(force){
 function spotifyLogin(){
   if (!SP.clientId || SP.clientId === 'TU_CLIENT_ID_DE_SPOTIFY') { toast('Falta el Client ID de Spotify en la configuración', 5000, true); return; }
   var verifier = genVerifier();
-  try { localStorage.setItem('sp_verifier', verifier); } catch (e) {}
+  var oauthState = genVerifier().slice(0, 24);
+  try { localStorage.setItem('sp_verifier', verifier); localStorage.setItem('sp_oauth_state', oauthState); } catch (e) {}
   sha256B64(verifier).then(function(challenge){
-    var q = new URLSearchParams({ client_id: SP.clientId, response_type: 'code', redirect_uri: spotifyRedirect(), scope: SP.scopes, code_challenge_method: 'S256', code_challenge: challenge, state: 'hub1' });
+    var q = new URLSearchParams({ client_id: SP.clientId, response_type: 'code', redirect_uri: spotifyRedirect(), scope: SP.scopes, code_challenge_method: 'S256', code_challenge: challenge, state: oauthState });
     var url = 'https://accounts.spotify.com/authorize?' + q.toString();
     if (hasNative()) { setHubStatus('Conectando…', 'Completa el inicio de sesión de Spotify', '…'); NativeBridge.openAuth(url); }
     else location.href = url;
@@ -1510,7 +1513,9 @@ function spotifyApi(path, opts){
       var body = null;
       if (opts.json) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(opts.json); }
       if (opts.body) body = opts.body;
-      return fetch('https://api.spotify.com/v1' + path, { method: opts.method || 'GET', headers: headers, body: body });
+      var url = 'https://api.spotify.com/v1' + path;
+      if ((opts.method || 'GET') === 'GET' && url.indexOf('market=') < 0 && /^(\/me\/playlists|\/me\/tracks|\/me\/player|\/playlists\/|\/albums\/|\/search|\/tracks\/|\/artists\/)/.test(path)) url += (path.indexOf('?') >= 0 ? '&' : '?') + 'market=from_token';
+      return fetch(url, { method: opts.method || 'GET', headers: headers, body: body });
     }
     return doFetch(token).then(function(r){
       if (r.status === 401) return spotifyToken(true).then(function(t2){ return t2 ? doFetch(t2) : r; });
@@ -1529,7 +1534,9 @@ function spotifyApi(path, opts){
 /* --- Paleta real desde la carátula de Spotify (i.scdn.co permite CORS) --- */
 const palCache = {};
 function extractPalette(url){
-  if (!url || palCache[url]) return;
+  if (!url) return;
+  if (palCache[url] && palCache[url] !== 1) { applyRealPalette(palCache[url]); return; }
+  if (palCache[url] === 1) return;
   palCache[url] = 1;
   try {
     var im = new Image();
@@ -1554,7 +1561,9 @@ function extractPalette(url){
         var cols = picked.map(function(o){ return '#' + [o.r / o.n, o.g / o.n, o.b / o.n].map(function(v){ return Math.round(v).toString(16).padStart(2, '0'); }).join(''); });
         if (!cols.length) return;
         var nodes = ANCH.map(function(a){ return { x: a[0], y: a[1], w: 1 }; });
-        applyRealPalette({ colors: cols, edge: cols[0], lum: n ? lumSum / n : 0.4, chroma: n ? chrSum / n : 0, nodes: nodes });
+        var palObj = { colors: cols, edge: cols[0], lum: n ? lumSum / n : 0.4, chroma: n ? chrSum / n : 0, nodes: nodes };
+        palCache[url] = palObj;
+        applyRealPalette(palObj);
       } catch (e) {}
     };
     im.onerror = function(){};
@@ -1602,7 +1611,7 @@ function pollPlayer(){
       /* Detector de rechazo en dispositivos Connect: si pedimos una pista y
          suena otra (salto) o no arranca, rescatarla por YouTube en este equipo */
       /* Salto automático en la cola (sin expectTrack): la pista anterior apenas sonó -> rescatarla (sin aprenderla: puede ser un skip manual tuyo fuera de mus) */
-      if (r.json.item && r.json.is_playing && lastPollTrack && lastPollTrack.uri !== r.json.item.uri && lastPollTrack.wasPlaying && Date.now() - lastSkipAt > 8000) {
+      if (localActive && r.json.item && r.json.is_playing && lastPollTrack && lastPollTrack.uri !== r.json.item.uri && lastPollTrack.wasPlaying && Date.now() - lastSkipAt > 8000) {
         var heardMs = Math.min(lastPollTrack.lastPos || 0, Date.now() - lastPollTrack.at);
         if (heardMs < 3500 && lastPollTrack.track && (lastPollTrack.track.duration_ms || 0) > 10000) { var gt = lastPollTrack.track; toast('Esa canción no suena ahí; probando YouTube…', 3500); playYouTubeInstead(gt, false); }
       }
@@ -1613,7 +1622,12 @@ function pollPlayer(){
       if (expectTrack) {
         var expUri = r.json.item && r.json.item.uri, expAge = Date.now() - expectTrack.at;
         if (expUri && expUri === expectTrack.uri) expectTrack = null;
-        else if (expAge > 2500 && Date.now() - lastSkipAt > 3000 && expUri && expUri !== expectTrack.prevUri) { var et = expectTrack.track; expectTrack = null; toast('Esa canción no suena ahí; probando YouTube…', 3500); playYouTubeInstead(et); }
+        else if (expAge > 2500 && Date.now() - lastSkipAt > 3000 && expUri && expUri !== expectTrack.prevUri) {
+          var itNow = r.json.item, et0 = expectTrack.track;
+          var sameSong = itNow && et0 && itNow.name && et0.name && itNow.name.toLowerCase() === et0.name.toLowerCase() && ((itNow.artists || []).map(function(a){ return a.name; }).join(',').toLowerCase() === (et0.artists || []).map(function(a){ return a.name; }).join(',').toLowerCase());
+          if (sameSong) expectTrack = null;
+          else { var et = expectTrack.track; expectTrack = null; toast('Esa canción no suena ahí; probando YouTube…', 3500); playYouTubeInstead(et); }
+        }
         else if (expAge > 12000) { var et2 = expectTrack.track; expectTrack = null; toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et2); }
       }
       syncKeepAwake(localActive && !!r.json.is_playing);
@@ -1836,7 +1850,12 @@ function initSdk(){
       toast('Este equipo ya puede reproducir audio');
       pollSoon();
     });
-    sdkPlayer.addListener('not_ready', function(d){ if (d.device_id === localDeviceId) { localDeviceId = ''; sdkState = 'desregistrado'; updateLocalBtn(); } });
+    sdkPlayer.addListener('not_ready', function(d){
+      if (d.device_id === localDeviceId) { localDeviceId = ''; sdkState = 'desregistrado'; updateLocalBtn(); }
+      if (window.__sdkReconnectAt && Date.now() - window.__sdkReconnectAt < 8000) return;
+      window.__sdkReconnectAt = Date.now();
+      setTimeout(function(){ try { if (sdkPlayer && !localDeviceId) sdkPlayer.connect(); } catch (e) {} }, 2500);
+    });
     sdkPlayer.addListener('player_state_changed', function(st){
       if (!st || !localActive) return;
       syncKeepAwake(!st.paused);
@@ -1873,8 +1892,9 @@ function initSdk(){
       activateSdk();
       try { sdkPlayer.togglePlay(); } catch (e) {}
     });
-    sdkPlayer.connect();
+    try { var cp = sdkPlayer.connect(); if (cp && cp.catch) cp.catch(function(){}); } catch (e) {}
   };
+  if (window.Spotify && window.Spotify.Player) { window.onSpotifyWebPlaybackSDKReady(); return; }
   var s = document.createElement('script');
   s.src = 'https://sdk.scdn.co/spotify-player.js';
   s.async = true;
@@ -1920,7 +1940,7 @@ let panelOpen = false, panelTab = 'lib', libStack = [{ type: 'home' }], fetchSta
   try {
     var raw = JSON.parse(localStorage.getItem('sp_fb_ids') || '[]'), now = Date.now(), out = {}, changed = false;
     if (Array.isArray(raw)) { raw.forEach(function(id){ out[id] = now; }); changed = raw.length > 0; }
-    else if (raw && typeof raw === 'object') { Object.keys(raw).forEach(function(k){ if (now - (raw[k] || 0) < 2592000000) out[k] = raw[k]; }); }
+    else if (raw && typeof raw === 'object') { Object.keys(raw).forEach(function(k){ if (now - (raw[k] || 0) < 604800000) out[k] = raw[k]; }); }
     if (changed) try { localStorage.setItem('sp_fb_ids', JSON.stringify(out)); } catch (e) {}
     return out;
   } catch (e) { return {}; }
@@ -1994,7 +2014,7 @@ async function fetchPaged(pathBase, maxPages){
     try { return await spotifyApi(ep + sep + 'limit=50&offset=' + off); }
     catch (e) { return { status: 0, json: null }; }
   }
-  var maxItems = maxPages * 10;
+  var maxItems = maxPages * 50;
   var first = await page(0);
   fetchStatus = first.status;
   if (first.status === 404 && ep.indexOf('/items') >= 0) { ep = ep.replace('/items', '/tracks'); first = await page(0); fetchStatus = first.status; }
@@ -2055,7 +2075,7 @@ async function renderLibHome(keepStack){
   if (!keepStack) libStack = [{ type: 'home' }];
   setPanelTitle('Mis playlists'); setPanelNote('Cargando…');
   var body = $('panelBody'); body.textContent = '';
-  body.appendChild(panelRow({ name: 'Me gusta', sub: 'Tus canciones guardadas', onclick: function(){ playContext('spotify:collection:your-library'); } }));
+  body.appendChild(panelRow({ name: 'Me gusta', sub: 'Tus canciones guardadas', onclick: function(){ playLikedUris(); } }));
   body.appendChild(panelRow({ name: 'Reproducido recientemente', sub: 'Tus últimas canciones', onclick: function(){ libStack.push({ type: 'recent' }); renderRecent(); } }));
   refreshDownloads();
   body.appendChild(panelRow({ name: 'Descargado en este equipo', sub: downloadsCache.length ? downloadsCache.length + ' canciones · Música/mus' : 'Audio de YouTube guardado en el equipo', onclick: function(){ libStack.push({ type: 'downloads' }); renderDownloads(); } }));
@@ -2208,8 +2228,16 @@ async function ensureLyricsCached(t){
   if (has) return 'had';
   var r = await fetchOneLrc(t.name, artist, t.album && t.album.name, Math.round((t.duration_ms || 0) / 1000));
   if (!r) return 'none';
-  try { localStorage.setItem('lrc:' + k, JSON.stringify(r)); } catch (e) {}
-  return 'new';
+  var saved = false;
+  try { localStorage.setItem('lrc:' + k, JSON.stringify(r)); saved = true; } catch (e) {
+    try {
+      var lrcKeys = [];
+      for (var li = 0; li < localStorage.length; li++) { var lk = localStorage.key(li); if (lk && lk.indexOf('lrc:') === 0 && lk !== 'lrc:' + k) lrcKeys.push(lk); }
+      lrcKeys.slice(0, Math.max(20, lrcKeys.length >> 2)).forEach(function(x){ try { localStorage.removeItem(x); } catch (e2) {} });
+      localStorage.setItem('lrc:' + k, JSON.stringify(r)); saved = true;
+    } catch (e2) {}
+  }
+  return saved ? 'new' : 'fail';
 }
 async function downloadLyricsFor(tracks){
   var total = tracks.length, done = 0, ok = 0;
@@ -2259,7 +2287,8 @@ async function resolveVideoId(track){
       var nameMatch = !!nameCoreC && (titleC.indexOf(nameCoreC) >= 0 || titleC.indexOf(nameC) >= 0);
       if (nameMatch) score -= 10; else if (nameC) score += 30;
       if (artistMainN && (titleN.indexOf(artistMainN) >= 0 || authorN.indexOf(artistMainN) >= 0)) score -= 10; else if (artistMainN) score += 15;
-      badWords.forEach(function(w){ if (titleN.indexOf(w) >= 0) score += 25; });
+      var namePad = ' ' + norm(track.name) + ' ';
+      badWords.forEach(function(w){ if (namePad.indexOf(' ' + w + ' ') >= 0) return; if ((' ' + titleN + ' ').indexOf(' ' + w + ' ') >= 0) score += 25; });
       if (titleN.indexOf('official') >= 0 || titleN.indexOf('oficial') >= 0) score -= 4;
       if (titleN.indexOf('audio') >= 0) score -= 3;
       if (!nameMatch) return;
@@ -2268,17 +2297,7 @@ async function resolveVideoId(track){
     });
     return (best && (!durS || bestDiff <= 15)) ? best : null;
   }
-  var insts = [];
-  try { var mine = localStorage.getItem('sp_piped'); if (mine) insts.push(mine); } catch (e) {}
-  insts.push('https://api.piped.private.coffee', 'https://pipedapi.kavin.rocks');
-  for (var i = 0; i < insts.length; i++) {
-    try {
-      var r = await timed(insts[i] + '/search?q=' + q + '&filter=music_songs', 8000);
-      var hit = pickBest(r && r.items);
-      if (hit) return hit;
-    } catch (e) {}
-  }
-  /* Respaldo nativo: búsqueda Innertube propia si Piped no responde */
+  /* Primero: búsqueda Innertube propia (directa a YouTube, sin depender de Piped) */
   if (window.NativeBridge && NativeBridge.ytSearchAsync) {
     try {
       var qid = NativeBridge.ytSearchAsync(track.name + ' ' + artist);
@@ -2293,10 +2312,21 @@ async function resolveVideoId(track){
       if (hit2) return hit2;
     } catch (e) {}
   }
+  /* Respaldo: instancias Piped si Innertube no trae la pista con su nombre */
+  var insts = [];
+  try { var mine = localStorage.getItem('sp_piped'); if (mine) insts.push(mine); } catch (e) {}
+  insts.push('https://api.piped.private.coffee', 'https://pipedapi.kavin.rocks');
+  for (var i = 0; i < insts.length; i++) {
+    try {
+      var r = await timed(insts[i] + '/search?q=' + q + '&filter=music_songs', 8000);
+      var hit = pickBest(r && r.items);
+      if (hit) return hit;
+    } catch (e) {}
+  }
   return bestOverall ? bestOverall.vid : null;
 }
 function storeDlMeta(fname, t, coverOverride){
-  try { localStorage.setItem('dlmeta:' + fname, JSON.stringify({ cover: coverOverride || (pickImg(t.album && t.album.images, 300)), dur: t.duration_ms || 0, spid: t.id || '' })); } catch (e) {}
+  try { localStorage.setItem('dlmeta:' + fname, JSON.stringify({ cover: coverOverride || (pickImg(t.album && t.album.images, 300)), dur: t.duration_ms || 0, spid: t.id || '', title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', ') })); } catch (e) {}
 }
 async function saveCoverForTrack(t, base){
   var url = pickImg(t.album && t.album.images, 300);
@@ -2359,7 +2389,7 @@ function refreshLocalBadges(){
 function ensureLocalAudio(){
   if (!localAudio) {
     localAudio = document.createElement('audio'); localAudio.style.display = 'none'; document.body.appendChild(localAudio);
-    localAudio.addEventListener('ended', function(){ if (M) { resync(Math.round((localAudio.currentTime || 0) * 1000), false); setPlay(); syncPaused(); } syncKeepAwake(false); refreshLocalBadges(); });
+    localAudio.addEventListener('ended', function(){ advanceAfterLocalEnded(); });
   }
   return localAudio;
 }
@@ -2392,6 +2422,7 @@ async function enterLocalMode(fname){
   var meta = null;
   try { meta = JSON.parse(localStorage.getItem('dlmeta:' + fname) || 'null'); } catch (e) {}
   var disp = fname.replace(/\.[^.]+$/, ''), parts = disp.split(' - '), art = parts.length > 1 ? parts[0] : '', ttl = parts.length > 1 ? parts.slice(1).join(' - ') : disp;
+  if (meta && meta.title) { ttl = meta.title; art = meta.artist || art; }
   var t = { name: ttl, artists: art ? [{ name: art }] : [], duration_ms: (meta && meta.dur) || 0, album: { images: meta && meta.cover ? [{ url: meta.cover }] : [] }, id: (meta && meta.spid) || '' };
   await ensureLyricsCached(t);
   setPanelOpen(false);
@@ -2417,6 +2448,7 @@ async function pauseSpotifyFirst(){
   } catch (e) {}
 }
 function playLocalFile(fname){
+  window.__ytToken = (window.__ytToken || 0) + 1;
   if (window.NativeBridge && NativeBridge.playLocalFileNative) {
     if (localFile === fname && localNativeOn && !nativePaused) { NativeBridge.pauseLocalNative(); nativePaused = true; setPanelNote('Pausa: ' + fname); refreshLocalBadges(); return; }
     if (localFile === fname && localNativeOn && nativePaused) { NativeBridge.resumeLocalNative(); nativePaused = false; refreshLocalBadges(); return; }
@@ -2487,7 +2519,16 @@ function pickNextLocalIndex(li){
   var bi = Math.floor(Math.random() * window.__dlBag.length);
   return window.__dlBag.splice(bi, 1)[0];
 }
+async function playLikedUris(){
+  window.__ytToken = (window.__ytToken || 0) + 1;
+  var items = await fetchPaged('/me/tracks', 5);
+  var uris = [];
+  (items || []).forEach(function(it){ var t = unwrapTrack(it); if (t && t.uri) uris.push(t.uri); });
+  if (uris.length) playBody({ uris: uris.slice(0, 100) });
+  else playContext('spotify:collection:your-library');
+}
 function playTrackSmart(t, contextUri){
+  window.__ytToken = (window.__ytToken || 0) + 1;
   if (t && t.is_playable === false) { playYouTubeInstead(t); return; }
   if (t && t.id && fbIds[t.id]) { playYouTubeInstead(t); return; }
   expectTrack = { uri: t.uri, at: Date.now(), prevUri: (M && M.id) ? 'spotify:track:' + M.id : '', track: t };
@@ -2498,16 +2539,24 @@ async function playYouTubeInstead(track, learn){
   if (!(window.NativeBridge && NativeBridge.ytDownload)) { toast('Este tema no está en Spotify aquí y la descarga solo está en la APK', 4000, true); return; }
   if (window.__ytBusy) { window.__ytPending = track; return; }
   window.__ytBusy = true;
+  var myTok = (window.__ytToken = (window.__ytToken || 0) + 1);
   try {
     fbCount++; try { localStorage.setItem('sp_fbcount', String(fbCount)); } catch (e) {}
   if (learn !== false && track && track.id) {
-    fbIds[track.id] = Date.now();
-    var fbKeys = Object.keys(fbIds);
-    if (fbKeys.length > 200) { fbKeys.sort(function(a, b){ return fbIds[a] - fbIds[b]; }); fbKeys.slice(0, fbKeys.length - 200).forEach(function(k){ delete fbIds[k]; }); }
-    try { localStorage.setItem('sp_fb_ids', JSON.stringify(fbIds)); } catch (e) {}
+    var fbCounts = {};
+    try { fbCounts = JSON.parse(localStorage.getItem('sp_fb_counts') || '{}'); } catch (e) {}
+    fbCounts[track.id] = (fbCounts[track.id] || 0) + 1;
+    try { localStorage.setItem('sp_fb_counts', JSON.stringify(fbCounts)); } catch (e) {}
+    if (fbCounts[track.id] >= 2) {
+      fbIds[track.id] = Date.now();
+      var fbKeys = Object.keys(fbIds);
+      if (fbKeys.length > 200) { fbKeys.sort(function(a, b){ return fbIds[a] - fbIds[b]; }); fbKeys.slice(0, fbKeys.length - 200).forEach(function(k){ delete fbIds[k]; }); }
+      try { localStorage.setItem('sp_fb_ids', JSON.stringify(fbIds)); } catch (e) {}
+    }
   }
     toast('Spotify no puede con este tema; resolviendo en YouTube…', 3000);
     var vid = await resolveVideoId(track);
+    if (window.__ytToken !== myTok) return;
     if (!vid) { toast('Tampoco se encontró en YouTube', 3500, true); return; }
     refreshDownloads();
     var artist = (track.artists || []).map(function(a){ return a.name; }).join(', ');
@@ -2521,6 +2570,7 @@ async function playYouTubeInstead(track, learn){
       try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
       if (st.indexOf('done:') === 0 || st.indexOf('error:') === 0) break;
     }
+    if (window.__ytToken !== myTok) return;
     if (st.indexOf('done:') === 0) { refreshDownloads(); playLocalFile(st.slice(5)); toast('Sonando copia local (YouTube)'); }
     else toast('YouTube tampoco pudo: ' + st.replace(/^error:/, '').slice(0, 110), 4500, true);
   } finally {
@@ -2530,7 +2580,23 @@ async function playYouTubeInstead(track, learn){
 }
 /* Notificación multimedia del sistema (carátula + controles en bloqueo) */
 window.__localNativeReady = function(durMs){ if (M && durMs > 0) M.dur = durMs; };
-window.__localNativeEnded = function(){ if (M) { resync(Math.round(nativePos || 0), false); setPlay(); syncPaused(); } syncKeepAwake(false); refreshLocalBadges(); };
+function advanceAfterLocalEnded(){
+  if (curRepeat === 'track') {
+    if (localNativeOn) { try { NativeBridge.seekLocalNative(0); NativeBridge.resumeLocalNative(); } catch (e) {} nativePaused = false; }
+    else if (localAudio) { try { localAudio.currentTime = 0; localAudio.play().catch(function(){}); } catch (e) {} }
+    return;
+  }
+  refreshDownloads();
+  var li = downloadsCache.findIndex(function(f){ return f.name === localFile; });
+  if (li >= 0) {
+    var ni = localShuffle ? pickNextLocalIndex(li) : li + 1;
+    if (ni >= 0 && ni < downloadsCache.length) { playLocalFile(downloadsCache[ni].name); return; }
+    if (curRepeat === 'context' && downloadsCache.length) { playLocalFile(downloadsCache[0].name); return; }
+  }
+  if (M) { resync(Math.round(nativePos || 0), false); setPlay(); syncPaused(); }
+  syncKeepAwake(false); refreshLocalBadges();
+}
+window.__localNativeEnded = function(){ advanceAfterLocalEnded(); };
 window.__localNativeError = function(msg){ toast('No se pudo reproducir el archivo (' + msg + ')', 4000, true); syncKeepAwake(false); };
 let lastMediaKey = '', mediaEpoch = 0;
 function pushMedia(){
@@ -2560,7 +2626,8 @@ function pushMedia(){
   } catch (e) {}
 }
 window.__mediaCommand = function(cmd){
-  if (cmd === 'play') { if (M && !M.playing) $('play').click(); }
+  if (cmd === 'togglePlayPause') { $('play').click(); }
+  else if (cmd === 'play') { if (M && !M.playing) $('play').click(); }
   else if (cmd === 'pause') { if (M && M.playing) $('play').click(); }
   else if (cmd === 'next') $('next').click();
   else if (cmd === 'prev') $('prev').click();
@@ -2685,7 +2752,7 @@ function setHomeOpen(open){
   $('home').classList.toggle('open', open);
   $('home').setAttribute('aria-hidden', open ? 'false' : 'true');
   syncNativeOverlay();
-  if (open) { renderHome(); updateHomeNow(); homeTimer = setInterval(updateHomeNow, 500); }
+  if (open) { renderHome(); updateHomeNow(); if (homeTimer) clearInterval(homeTimer); homeTimer = setInterval(updateHomeNow, 500); }
   else if (homeTimer) { clearInterval(homeTimer); homeTimer = null; }
 }
 function closeHome(){ if (!homeOpen) return; setHomeOpen(false); restorePanelFocus(); }
@@ -2745,7 +2812,7 @@ function renderHomeCards(){
   setTxt($('homeNote'), fetchStatus === 403 ? 'Faltan permisos de playlists: desconéctate y vuelve a conectarte.' : '');
   var rc = $('homeRecent'); rc.textContent = '';
   (homeCache.recent || []).slice(0, 10).forEach(function(t){
-    rc.appendChild(homeCard({ name: t.name, sub: (t.artists || []).map(function(a){ return a.name; }).join(', '), img: pickImg(t.album && t.album.images, 300), onclick: (function(tr){ return function(){ playUris([tr]); }; })(t.uri) }));
+    rc.appendChild(homeCard({ name: t.name, sub: (t.artists || []).map(function(a){ return a.name; }).join(', '), img: pickImg(t.album && t.album.images, 300), onclick: (function(tr){ return function(){ playTrackSmart(tr); }; })(t) }));
   });
   if (!(homeCache.recent || []).length) { var s = document.createElement('div'); s.className = 'csub'; s.textContent = 'Sin recientes todavía: elige una playlist.'; rc.appendChild(s); }
   refreshDownloads();
@@ -2781,7 +2848,7 @@ async function renderLiked(){
   panelTab = 'lib'; syncTabs();
   setPanelTitle('Me gusta'); setPanelNote('Cargando…');
   var body = $('panelBody'); body.textContent = '';
-  body.appendChild(panelRow({ name: 'Reproducir todo', sub: 'Tus canciones guardadas', onclick: function(){ playContext('spotify:collection:your-library'); } }));
+  body.appendChild(panelRow({ name: 'Reproducir todo', sub: 'Tus canciones guardadas', onclick: function(){ playLikedUris(); } }));
   var items = await fetchPaged('/me/tracks', 5);
   setPanelNote(fetchStatus === 200 ? '' : 'No se pudo cargar la lista (' + fetchStatus + '). Puedes reproducir todo con el botón de arriba.');
   var n = 0;
@@ -2873,7 +2940,15 @@ $('spLogout').onclick = function(){ logoutSpotify(); };
 (function bootSpotify(){
   try {
     var q = new URLSearchParams(location.search), code = q.get('code');
+    var stParam = q.get('state'), stSaved = null;
+    try { stSaved = localStorage.getItem('sp_oauth_state'); } catch (e) {}
+    if (code && stParam && stSaved && stParam !== stSaved) {
+      try { localStorage.removeItem('sp_oauth_state'); history.replaceState(null, '', location.pathname); } catch (e) {}
+      toast('Respuesta de Spotify no verificada (state): vuelve a conectar', 5000, true);
+      showLogin(true); return;
+    }
     if (code) {
+      try { localStorage.removeItem('sp_oauth_state'); } catch (e) {}
       // Quitar el código de la URL ya: una recarga/restauración no debe reintercambiarlo (400)
       try { history.replaceState(null, '', location.pathname); } catch (e) {}
       try { if (window.NativeBridge && NativeBridge.consumeCode) NativeBridge.consumeCode(); } catch (e) {}
@@ -2913,6 +2988,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -3035,8 +3111,8 @@ public class MainActivity extends Activity {
     private boolean deviceIsTv() {
         if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)) return true;
         String model = Build.MODEL == null ? "" : Build.MODEL.toUpperCase(Locale.US);
-        String maker = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toUpperCase(Locale.US);
-        return model.startsWith("AFT") || maker.contains("AMAZON") || model.contains("BRAVIA") || model.contains("TV");
+        // OJO: las tablets Fire (KF*) son AMAZON pero NO son TV.
+        return model.startsWith("AFT") || model.contains("BRAVIA") || model.contains("TV");
     }
 
     /** Interfaz expuesta a JS como window.NativeBridge. */
@@ -3089,17 +3165,22 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean showKeyboard() {
+            final boolean[] out = {false};
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
             runOnUiThread(new Runnable() {
                 @Override public void run() {
-                    if (webView != null) webView.requestFocus();
+                    try {
+                        if (webView != null) webView.requestFocus();
+                        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                        out[0] = imm != null && webView != null && imm.showSoftInput(webView, InputMethodManager.SHOW_FORCED);
+                    } catch (Exception e) {
+                        out[0] = false;
+                    }
+                    latch.countDown();
                 }
             });
-            try {
-                InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-                return imm != null && imm.showSoftInput(webView, InputMethodManager.SHOW_FORCED);
-            } catch (Exception e) {
-                return false;
-            }
+            try { latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (Exception ignored) {}
+            return out[0];
         }
 
         @JavascriptInterface
@@ -3149,7 +3230,13 @@ public class MainActivity extends Activity {
                                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mus:playback");
                                 wakeLock.setReferenceCounted(false);
                             }
-                            if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(4 * 60 * 60 * 1000L);
+                            if (wakeLock != null) {
+                                // Renovar la expiración: el JS llama setKeepAwake seguido,
+                                // si solo adquiriéramos una vez, a las 4 h el lock caduca en silencio.
+                                try { if (wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
+                                wakeLock.acquire(4 * 60 * 60 * 1000L);
+                            }
+                            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                             try {
                                 WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
                                 if (wifiLock == null && wm != null) {
@@ -3161,6 +3248,7 @@ public class MainActivity extends Activity {
                             }
                         } else {
                             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                             try {
                                 if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
                             } catch (Exception ignored) {
@@ -3451,7 +3539,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("hub", MODE_PRIVATE);
         fullscreenOn = !"0".equals(prefs.getString("sp_fs", "1"));
 
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Sin FLAG_KEEP_SCREEN_ON permanente: lo activa setKeepAwake() solo reproduciendo.
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 101);
         }
@@ -3471,8 +3559,16 @@ public class MainActivity extends Activity {
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setTextZoom(100);
 
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            WebView.setWebContentsDebuggingEnabled(true);
+        }
         webView.addJavascriptInterface(new Bridge(), "NativeBridge");
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage msg) {
+                try { Log.d("mus-web", msg.message() + " (" + msg.sourceId() + ":" + msg.lineNumber() + ")"); } catch (Exception ignored) {}
+                return true;
+            }
             // CLAVE para el local: sin conceder RESOURCE_PROTECTED_MEDIA_ID, el WebView
             // deniega requestMediaKeySystemAccess en silencio (Widevine -> NotSupportedError)
             // y el Spotify Web Playback SDK nunca registra el dispositivo local.
@@ -4443,45 +4539,65 @@ final class Innertube {
         final int CHUNK = 1024 * 1024;
         long written = 0;
         long expected = -1;
-        while (true) {
-            HttpURLConnection c = (HttpURLConnection) new URL(t.url).openConnection();
-            c.setInstanceFollowRedirects(true);
-            c.setConnectTimeout(20000);
-            c.setReadTimeout(60000);
-            for (Map.Entry<String, String> e : t.headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
-            c.setRequestProperty("Range", "bytes=" + written + "-" + (written + CHUNK - 1));
-            int code = c.getResponseCode();
-            if (code == 416) break;
-            if (code != 200 && code != 206) throw new Exception("HTTP " + code + " al descargar");
-            if (code == 200 && written > 0) throw new Exception("HTTP 200 inesperado tras el primer chunk");
-            String cr = c.getHeaderField("Content-Range");
-            if (cr != null) {
-                int slash = cr.lastIndexOf('/');
-                if (slash >= 0) {
-                    try { expected = Long.parseLong(cr.substring(slash + 1).trim()); } catch (Exception ignored) {}
+        boolean done = false;
+        while (!done) {
+            // Reintentos del mismo tramo (reanuda desde `written`), streams siempre cerrados.
+            Exception lastErr = null;
+            boolean rangeEnd = false;
+            for (int attempt = 0; attempt < 3 && !rangeEnd; attempt++) {
+                HttpURLConnection c = null;
+                InputStream in = null;
+                OutputStream fos = null;
+                try {
+                    c = (HttpURLConnection) new URL(t.url).openConnection();
+                    c.setInstanceFollowRedirects(true);
+                    c.setConnectTimeout(20000);
+                    c.setReadTimeout(60000);
+                    for (Map.Entry<String, String> e : t.headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
+                    c.setRequestProperty("Range", "bytes=" + written + "-" + (written + CHUNK - 1));
+                    int code = c.getResponseCode();
+                    if (code == 416) { rangeEnd = true; break; }
+                    if (code != 200 && code != 206) throw new Exception("HTTP " + code + " al descargar");
+                    boolean restart = (code == 200 && written > 0);
+                    if (restart) { written = 0; expected = -1; }
+                    String cr = c.getHeaderField("Content-Range");
+                    if (cr != null) {
+                        int slash = cr.lastIndexOf('/');
+                        if (slash >= 0) {
+                            try { expected = Long.parseLong(cr.substring(slash + 1).trim()); } catch (Exception ignored) {}
+                        }
+                    }
+                    if (expected < 0 && code == 200) {
+                        String cl = c.getHeaderField("Content-Length");
+                        if (cl != null) {
+                            try { expected = Long.parseLong(cl.trim()); } catch (Exception ignored) {}
+                        }
+                    }
+                    long before = written;
+                    in = c.getInputStream();
+                    fos = new FileOutputStream(out, written > 0);
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        written += n;
+                    }
+                    if (code == 200) rangeEnd = true;
+                    else if (written - before < CHUNK) rangeEnd = true;
+                    break;
+                } catch (Exception e) {
+                    lastErr = e;
+                    if (attempt < 2) {
+                        try { Thread.sleep(600); } catch (Exception ignored) {}
+                    }
+                } finally {
+                    try { if (fos != null) fos.close(); } catch (Exception ignored) {}
+                    try { if (in != null) in.close(); } catch (Exception ignored) {}
+                    try { if (c != null) c.disconnect(); } catch (Exception ignored) {}
                 }
             }
-            if (expected < 0 && code == 200) {
-                String cl = c.getHeaderField("Content-Length");
-                if (cl != null) {
-                    try { expected = Long.parseLong(cl.trim()); } catch (Exception ignored) {}
-                }
-            }
-            InputStream in = c.getInputStream();
-            OutputStream fos = new FileOutputStream(out, written > 0);
-            byte[] buf = new byte[16384];
-            int n;
-            long chunkBytes = 0;
-            while ((n = in.read(buf)) > 0) {
-                fos.write(buf, 0, n);
-                chunkBytes += n;
-            }
-            fos.close();
-            in.close();
-            c.disconnect();
-            written += chunkBytes;
-            if (code == 200) break; // el servidor ignoró Range: ya vino entero
-            if (chunkBytes < CHUNK) break;
+            if (rangeEnd) { done = true; break; }
+            if (lastErr != null) throw lastErr;
         }
         if (written == 0) throw new Exception("descarga vacía");
         if (expected > 0 && written != expected) throw new Exception("descarga incompleta (" + written + "/" + expected + " bytes)");
@@ -4640,7 +4756,7 @@ public class MusService extends Service {
             android:exported="true"
             android:label="mus"
             android:launchMode="singleTask"
-            android:screenOrientation="sensorLandscape">
+            android:screenOrientation="unspecified">
 
             <!-- Launcher normal (móvil) y de TV (Fire TV / Android TV) -->
             <intent-filter>
@@ -4831,8 +4947,20 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("mus", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var d = dir
+        var vals = URLResourceValues()
+        vals.isExcludedFromBackup = true
+        try? d.setResourceValues(vals)
         return dir
     }()
+
+    /// Nombre plano seguro: sin rutas, sin "..", sin "/" (los ficheros de mus son planos).
+    static func safeName(_ raw: String) -> String? {
+        let dec = raw.removingPercentEncoding ?? raw
+        let last = (dec as NSString).lastPathComponent
+        if last.isEmpty || last == "." || last == ".." || last.contains("/") || last.contains("\\") { return nil }
+        return last
+    }
 
     func webView(_ webView: WKWebView, start urlSchemeHandlerTask: WKURLSchemeTask) {
         guard let url = urlSchemeHandlerTask.request.url else {
@@ -4843,7 +4971,11 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         let fileURL: URL?
         let mime: String
         if path.hasPrefix("/local/") {
-            let name = String(path.dropFirst("/local/".count))
+            let rawName = String(path.dropFirst("/local/".count))
+            guard let name = Self.safeName(rawName) else {
+                urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 403))
+                return
+            }
             fileURL = Self.musDir.appendingPathComponent(name)
             mime = Self.mime(for: name)
         } else {
@@ -4901,7 +5033,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // Sin esto el SDK de Spotify no tiene gesto para autoplay en iOS;
         // aun así, construir el Player en un gesto del usuario (ver README).
         config.userContentController.addUserScript(
-            WKUserScript(source: bridgeShim, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            WKUserScript(source: bridgeShim, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController.add(self, name: "musBridge")
 
         webView = WKWebView(frame: view.bounds, configuration: config)
@@ -4910,6 +5042,17 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         view.addSubview(webView)
 
         player.onMediaCommand = { [weak self] cmd in self?.execMediaCommand(cmd) }
+        player.onEnded = { [weak self] in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                self.webView.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()", completionHandler: nil)
+            }
+        }
+        player.onError = { [weak self] msg in
+            guard let self else { return }
+            let js = "window.__localNativeError && window.__localNativeError(\(jsQuote(msg)))"
+            DispatchQueue.main.async { self.webView.evaluateJavaScript(js, completionHandler: nil) }
+        }
         player.onLocalState = { [weak self] s in self?.push(cacheKey: "localState", value: s) }
         player.onDebug = { [weak self] s in self?.push(cacheKey: "nowPlayingDebug", value: s) }
         downloader.onStatus = { [weak self] id, status in self?.push(cacheKey: "dl:\(id)", value: status) }
@@ -4931,17 +5074,27 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         })
     }
 
-    private func loadApp(code: String?) {
+    private func loadApp(code: String?, state: String? = nil) {
         var url = URL(string: "musapp://app/index.html")!
-        if let code, !code.isEmpty {
-            url = url.appending(queryItems: [URLQueryItem(name: "code", value: code)])
-        }
+        var items: [URLQueryItem] = []
+        if let code, !code.isEmpty { items.append(URLQueryItem(name: "code", value: code)) }
+        if let state, !state.isEmpty { items.append(URLQueryItem(name: "state", value: state)) }
+        if !items.isEmpty { url = url.appending(queryItems: items) }
         webView.load(URLRequest(url: url))
     }
 
+    private var pendingCache: [String: String] = [:]
+
     private func push(cacheKey: String, value: String) {
+        pendingCache[cacheKey] = value
         let js = "window.__bridgePush && window.__bridgePush(\(jsQuote(cacheKey)), \(jsQuote(value)))"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func replayPending() {
+        for (k, v) in pendingCache { push(cacheKey: k, value: v) }
     }
 
     private func reply(id: Int, value: String?) {
@@ -4952,12 +5105,18 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
     private func execMediaCommand(_ cmd: String) {
         let js = "window.__mediaCommand && window.__mediaCommand(\(jsQuote(cmd)))"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 
     private func refreshDownloadsCache() {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
-        let audio = names.filter { $0.hasSuffix(".m4a") || $0.hasSuffix(".mp4") || $0.hasSuffix(".webm") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg") }
+        // Solo canciones descargadas: fuera clips de arte (art-*.mp4), portadas cacheadas (art-*.jpg) y keepalive.
+        let audio = names.filter {
+            !$0.hasPrefix("art-") && $0 != "keepalive.wav" &&
+            ($0.hasSuffix(".m4a") || $0.hasSuffix(".webm") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg"))
+        }
         let objs: [[String: Any]] = audio.sorted().map { name in
             let size = (try? FileManager.default.attributesOfItem(atPath: MusSchemeHandler.musDir.appendingPathComponent(name).path)[.size] as? Int) ?? 0
             return ["name": name, "size": size]
@@ -4983,11 +5142,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private func handleOAuth(_ url: URL) {
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let code = comps?.queryItems?.first { $0.name == "code" }?.value ?? ""
+        let state = comps?.queryItems?.first { $0.name == "state" }?.value ?? ""
         guard !code.isEmpty else { return }
         push(cacheKey: "oauthCode", value: code)
         webView.evaluateJavaScript("window.__spotifyCode && window.__spotifyCode(\(jsQuote(code)))", completionHandler: nil)
-        // Igual que en Android: volver a la app con el código en la URL (boot lo lee sin puente).
-        loadApp(code: code)
+        // Igual que en Android: volver a la app con el código (y state, para verificarlo) en la URL.
+        loadApp(code: code, state: state.isEmpty ? nil : state)
     }
 
     // MARK: WKScriptMessageHandler
@@ -5012,9 +5172,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
         case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)))
         case "deleteDownload":
-            try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(s(0)))
+            if let safe = MusSchemeHandler.safeName(s(0)) {
+                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(safe))
+            }
             refreshDownloadsCache()
-        case "playLocalFileNative": player.play(fileName: s(0))
+        case "playLocalFileNative":
+            if let safe = MusSchemeHandler.safeName(s(0)) { player.play(fileName: safe) }
         case "pauseLocalNative": player.pause()
         case "resumeLocalNative": player.resume()
         case "seekLocalNative": player.seek(milliseconds: n(0))
@@ -5029,6 +5192,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     // MARK: WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // Los push hechos antes de que cargara la página se pierden en el shim:
+        // se repiten aquí (deviceModel, downloads, oauthCode, localState…).
+        push(cacheKey: "deviceModel", value: UIDevice.current.model)
+        refreshDownloadsCache()
+        replayPending()
+    }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.allow); return }
@@ -5071,6 +5242,9 @@ final class LocalPlayer: NSObject {
     var onMediaCommand: ((String) -> Void)?
     var onLocalState: ((String) -> Void)?
     var onDebug: ((String) -> Void)?
+    var onEnded: (() -> Void)?
+    var onError: ((String) -> Void)?
+    private var wasPlayingBeforeInterruption = false
     private var currentFile = ""
 
     private let player = AVPlayer()
@@ -5140,6 +5314,24 @@ final class LocalPlayer: NSObject {
             self.claimAudioSession()
             self.publish()
         }
+        // Interrupciones (llamada, Siri, otra app): pausar y reanudar si toca.
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self else { return }
+            guard let info = note.userInfo,
+                  let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+            if type == .began {
+                self.wasPlayingBeforeInterruption = self.isPlayingNow
+                if self.isPlayingNow { self.player.pause(); self.markPlaying(false) }
+            } else if type == .ended {
+                let optsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let opts = AVAudioSession.InterruptionOptions(rawValue: optsRaw)
+                if opts.contains(.shouldResume), self.wasPlayingBeforeInterruption {
+                    self.resume()
+                }
+                self.wasPlayingBeforeInterruption = false
+            }
+        }
     }
 
     // MARK: Sesión de audio
@@ -5167,8 +5359,27 @@ final class LocalPlayer: NSObject {
         configureAudioSession()
         setKeepAlive(false)
         currentFile = fileName
+        baseElapsed = 0
+        startedAt = nil
         let url = MusSchemeHandler.musDir.appendingPathComponent(fileName)
-        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        let item = AVPlayerItem(url: url)
+        player.replaceCurrentItem(with: item)
+        // Fin de pista -> el JS avanza a la siguiente (advanceAfterLocalEnded).
+        NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.markPlaying(false)
+            self.baseElapsed = 0
+            self.onEnded?()
+        }
+        NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
+            guard let self else { return }
+            var msg = "no se pudo reproducir el archivo"
+            if let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error {
+                msg = (err as NSError).localizedDescription
+            }
+            self.markPlaying(false)
+            self.onError?(msg)
+        }
         player.play()
         markPlaying(true)
         // La portada/pista se anuncia desde setMediaInfo (JS conoce título y artista).
@@ -5618,8 +5829,9 @@ final class DownloadManager {
     }
 
     func saveFile(name: String, base64: String) {
-        guard let data = Data(base64Encoded: base64) else { return }
-        let dest = MusSchemeHandler.musDir.appendingPathComponent(name)
+        guard let data = Data(base64Encoded: base64),
+              let safe = MusSchemeHandler.safeName(name) else { return }
+        let dest = MusSchemeHandler.musDir.appendingPathComponent(safe)
         try? data.write(to: dest)
     }
 
@@ -5897,6 +6109,10 @@ enum Innertube {
     }
 
     private static func better(_ a: AudioTrack, _ b: AudioTrack) -> Bool {
+        // AVPlayer no reproduce WebM/Opus: el AAC en mp4 manda siempre sobre webm.
+        let aAAC = a.mime.contains("mp4") && (a.mime.contains("mp4a") || a.mime.contains("aac"))
+        let bAAC = b.mime.contains("mp4") && (b.mime.contains("mp4a") || b.mime.contains("aac"))
+        if aAAC != bAAC { return aAAC }
         let aMp4 = a.mime.contains("mp4"), bMp4 = b.mime.contains("mp4")
         if aMp4 != bMp4 { return aMp4 }
         if aMp4 {
@@ -6128,6 +6344,7 @@ on:
     branches: [main]
     paths:
       - "ios/**"
+      - "index.html"
       - ".github/workflows/build-ios.yml"
 
 jobs:
@@ -6147,6 +6364,9 @@ jobs:
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
+
+      - name: Sincronizar web (la raíz manda, sin copia manual)
+        run: cp index.html ios/web/index.html && cp index.html android/app/src/main/assets/index.html
 
       - name: Instalar XcodeGen y generar el proyecto
         run: |
