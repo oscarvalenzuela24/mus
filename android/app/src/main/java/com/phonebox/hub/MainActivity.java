@@ -84,6 +84,7 @@ public class MainActivity extends Activity {
     private android.media.AudioFocusRequest focusRequest;
     private boolean pausedByFocusLoss = false;
     private boolean duckedByFocus = false;
+    private volatile String localStateCache = "none";
     private long lastWebRecoveryAt = 0;
     private final ConcurrentHashMap<Integer, String> dlStatus = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, String> searchResults = new ConcurrentHashMap<>();
@@ -156,6 +157,20 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    /** Estado del player local para el JS. SOLO hilo UI (callbacks del MediaPlayer). */
+    private String buildLocalState() {
+        try {
+            if (localPlayer == null || !localPrepared) return "none";
+            return (localPlayer.isPlaying() ? "true" : "false") + "|" + localPlayer.getCurrentPosition() + "|" + localPlayer.getDuration() + "|" + localFileName;
+        } catch (Exception e) {
+            return "none";
+        }
+    }
+
+    private void refreshLocalStateCache() {
+        localStateCache = buildLocalState();
     }
 
     /** Interfaz expuesta a JS como window.NativeBridge. */
@@ -527,11 +542,13 @@ public class MainActivity extends Activity {
                             @Override public void onPrepared(android.media.MediaPlayer mp) {
                                 localPrepared = true;
                                 mp.start();
+                                refreshLocalStateCache();
                                 webView.evaluateJavascript("window.__localNativeReady && window.__localNativeReady(" + mp.getDuration() + ")", null);
                             }
                         });
                         localPlayer.setOnCompletionListener(new android.media.MediaPlayer.OnCompletionListener() {
                             @Override public void onCompletion(android.media.MediaPlayer mp) {
+                                refreshLocalStateCache();
                                 webView.evaluateJavascript("window.__localNativeEnded && window.__localNativeEnded()", null);
                             }
                         });
@@ -542,6 +559,7 @@ public class MainActivity extends Activity {
                                 localPrepared = false;
                                 try { mp.release(); } catch (Exception ignored) {}
                                 if (localPlayer == mp) { localPlayer = null; localFileName = ""; }
+                                localStateCache = "none";
                                 webView.evaluateJavascript("window.__localNativeError && window.__localNativeError('native-" + what + "-" + extra + "')", null);
                                 return true;
                             }
@@ -565,6 +583,7 @@ public class MainActivity extends Activity {
                 @Override public void run() {
                     pausedByFocusLoss = false;
                     try { if (localPlayer != null && localPlayer.isPlaying()) localPlayer.pause(); } catch (Exception ignored) {}
+                    refreshLocalStateCache();
                 }
             });
         }
@@ -575,6 +594,7 @@ public class MainActivity extends Activity {
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     try { if (localPlayer != null && localPrepared && !localPlayer.isPlaying()) localPlayer.start(); } catch (Exception ignored) {}
+                    refreshLocalStateCache();
                 }
             });
         }
@@ -600,6 +620,7 @@ public class MainActivity extends Activity {
                         pausedByFocusLoss = false;
                         duckedByFocus = false;
                         localFileName = "";
+                        localStateCache = "none";
                         if (audioManager != null) {
                             if (Build.VERSION.SDK_INT >= 26 && focusRequest != null) audioManager.abandonAudioFocusRequest(focusRequest);
                             else if (focusListener != null) audioManager.abandonAudioFocus(focusListener);
@@ -612,21 +633,11 @@ public class MainActivity extends Activity {
         /** "playing|posMs|durMs|file" para sincronizar el modo música (lyrics/progreso). */
         @JavascriptInterface
         public String localState() {
-            final String[] out = {""};
-            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+            if (!isAppOrigin()) return "none";
             runOnUiThread(new Runnable() {
-                @Override public void run() {
-                    try {
-                        out[0] = localPlayer == null ? "none"
-                                : (localPlayer.isPlaying() ? "true" : "false") + "|" + localPlayer.getCurrentPosition() + "|" + localPlayer.getDuration() + "|" + localFileName;
-                    } catch (Exception e) {
-                        out[0] = "none";
-                    }
-                    latch.countDown();
-                }
+                @Override public void run() { refreshLocalStateCache(); }
             });
-            try { latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (Exception ignored) {}
-            return out[0];
+            return localStateCache;
         }
 
         /** Tras el login, el historial ya no debe poder volver a la página de autorización. */

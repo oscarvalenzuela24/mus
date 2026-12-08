@@ -2706,6 +2706,7 @@ function resumeSpotifyAfterLocal(){
 }
 function playLocalFile(fname){
   window.__ytToken = (window.__ytToken || 0) + 1;
+  if (window.__musIOS && /\.webm$/i.test(fname)) { toast('Este archivo es WebM y iOS no puede reproducirlo aqui; se usa Spotify', 4500, true); return; }
   if (window.NativeBridge && NativeBridge.playLocalFileNative) {
     if (localFile === fname && localNativeOn && !nativePaused) { NativeBridge.pauseLocalNative(); nativePaused = true; setPanelNote('Pausa: ' + fname); refreshLocalBadges(); return; }
     if (localFile === fname && localNativeOn && nativePaused) { NativeBridge.resumeLocalNative(); nativePaused = false; refreshLocalBadges(); return; }

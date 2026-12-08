@@ -55,6 +55,7 @@ final class DownloadManager {
             var outURL: URL?
             do {
                 let t = try Innertube.resolveAudio(videoId: videoId)
+                guard !t.mime.contains("webm") else { throw NSError(domain: "mus", code: -3, userInfo: [NSLocalizedDescriptionKey: "audio solo WebM (no playable en iOS)"]) }
                 let out = MusSchemeHandler.musDir.appendingPathComponent(base + Innertube.ext(t.mime))
                 let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + Innertube.ext(t.mime))
                 outURL = part

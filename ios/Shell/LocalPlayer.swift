@@ -60,7 +60,7 @@ final class LocalPlayer: NSObject {
             // iOS 27+: framework NowPlaying (sesión local que puede ser primaria
             // del sistema). No mezclar con MediaPlayer para la misma reproducción.
             let m = NowPlayingModel()
-            m.onCommand = { [weak self] cmd in self?.onMediaCommand?(cmd) }
+            m.onCommand = { [weak self] cmd in self?.handleRemoteCommand(cmd) }
             npModel = m
             let sess = MediaSession(m)
             npSession = sess
@@ -90,6 +90,10 @@ final class LocalPlayer: NSObject {
                     let d = item.duration.seconds.isFinite ? item.duration.seconds : self.durationSec
                     self.onLocalState?("\(self.isPlayingNow)|\(Int(self.elapsedNow() * 1000))|\(Int(d * 1000))|\(self.currentFile)")
                 }
+            }
+            if self.readyNotified, !self.interruptionActive, let item = self.player.currentItem, item.status == .readyToPlay {
+                let actual = self.player.timeControlStatus == .playing
+                if actual != self.isPlayingNow { self.markPlaying(actual) }
             }
             self.pushLocalState()
             self.refreshElapsed()
@@ -241,6 +245,14 @@ final class LocalPlayer: NSObject {
     }
 
     func pause() { wasPlayingBeforeInterruption = false; interruptionActive = false; player.pause(); markPlaying(false) }
+
+    /// Comandos del sistema: con fichero local se resuelven en nativo (el JS
+    /// puede estar suspendido con la pantalla bloqueada); el resto va al JS.
+    func handleRemoteCommand(_ cmd: String) {
+        if cmd == "play", !currentFile.isEmpty { resume(); return }
+        if cmd == "pause", !currentFile.isEmpty { pause(); return }
+        onMediaCommand?(cmd)
+    }
     func resume() {
         guard player.currentItem != nil else { markPlaying(false); return }
         player.play(); markPlaying(true)
@@ -250,8 +262,8 @@ final class LocalPlayer: NSObject {
         let durMs = durationSec > 0 ? durationSec * 1000 : (player.currentItem?.duration.seconds.isFinite == true ? (player.currentItem?.duration.seconds ?? 0) * 1000 : 0)
         let clamped = min(max(0, milliseconds), durMs > 0 ? durMs : max(0, milliseconds))
         let t = CMTime(seconds: clamped / 1000, preferredTimescale: 600)
-        player.seek(to: t) { [weak self] _ in
-            guard let self else { return }
+        player.seek(to: t) { [weak self] finished in
+            guard let self, finished else { return }
             self.baseElapsed = clamped / 1000
             self.startedAt = self.isPlayingNow ? Date() : nil
             self.refreshElapsed()
@@ -555,8 +567,8 @@ final class LocalPlayer: NSObject {
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             self?.onMediaCommand?("togglePlayPause"); return .success
         }
-        center.playCommand.addTarget { [weak self] _ in self?.onMediaCommand?("play"); return .success }
-        center.pauseCommand.addTarget { [weak self] _ in self?.onMediaCommand?("pause"); return .success }
+        center.playCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("play"); return .success }
+        center.pauseCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("pause"); return .success }
         center.nextTrackCommand.addTarget { [weak self] _ in self?.onMediaCommand?("next"); return .success }
         center.previousTrackCommand.addTarget { [weak self] _ in self?.onMediaCommand?("prev"); return .success }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
