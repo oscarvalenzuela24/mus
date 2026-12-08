@@ -963,7 +963,8 @@ const setPlay = () => { const h = M && M.playing ? PAUSE : PLAY; if ($('play').d
 
 /* ===== Navegación por D-pad (Fire TV) ===== */
 function navItems(){
-  const scope = panelOpen ? '#panel [data-nav]' : (homeOpen ? '#home [data-nav]' : '[data-nav]');
+  var loginScope = document.getElementById('tizenLoginHelp');
+  const scope = loginScope ? '#tizenLoginHelp [data-nav]' : (panelOpen ? '#panel [data-nav]' : (homeOpen ? '#home [data-nav]' : '[data-nav]'));
   return [...document.querySelectorAll(scope)].filter(e => e.getClientRects().length);
 }
 function restoreSel(){
@@ -1917,7 +1918,7 @@ function spotifyLoginCode(){
       '<div style="font-size:20px;line-height:1.5;color:rgba(255,255,255,.92)">1. Abre el enlace con el QR e inicia sesión en Spotify.</div>' +
       '<div style="font-size:20px;line-height:1.5;color:rgba(255,255,255,.92);margin-top:10px">2. Cuando Spotify te lleve a <b>mus://callback?code=…</b> (puede verse como error), copia solo el valor de <b>code=</b>.</div>' +
       '<div style="font-size:20px;line-height:1.5;color:rgba(255,255,255,.92);margin-top:10px">3. Pégalo abajo y pulsa <b>Conectar</b>.</div>' +
-      '<input id="tlCode" type="text" placeholder="Pega aquí el código (code=…)" autocomplete="off" style="width:100%;margin-top:18px;box-sizing:border-box;padding:14px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.08);color:#fff;font-size:20px">' +
+      '<input id="tlCode" type="text" data-nav="tlcode" placeholder="Pega aquí el código (code=…)" autocomplete="off" autocapitalize="none" spellcheck="false" style="width:100%;margin-top:18px;box-sizing:border-box;padding:14px 16px;border-radius:12px;border:1px solid rgba(255,255,255,.28);background:rgba(255,255,255,.08);color:#fff;font-size:20px">' +
       '<div style="display:flex;gap:12px;margin-top:16px;flex-wrap:wrap">' +
       '<button id="tlGo" data-nav="tllogin" style="padding:13px 22px;border-radius:99px;background:#1ed760;color:#04150a;font-weight:800;font-size:19px;border:0">Conectar</button>' +
       '<button id="tlCancel" data-nav="tlcancel" style="padding:13px 22px;border-radius:99px;background:rgba(255,255,255,.12);color:#fff;font-weight:700;font-size:19px;border:0">Cancelar</button>' +
@@ -1964,7 +1965,8 @@ function spotifyLoginCode(){
         if (ev.key === 'Enter') { ev.preventDefault(); if (go) go.click(); }
       });
     }
-    try { setFocus(go); } catch (e) {}
+    box._musClose = closeHelp;
+    try { setFocus(inp); } catch (e) {}
   });
 }
 $('spLocal').onclick = function(){ startSomewhere().then(function(ok){ if (!ok) noDeviceToast(); }); };
@@ -2783,7 +2785,12 @@ $('panelClose').onclick = function(){ setPanelOpen(false); restorePanelFocus(); 
 /* ===== Inicio: se ve todo (lo que suena + secciones para elegir) ===== */
 let homeTimer = null, homeLastPlayHtml = '', homeCache = { at: 0, recent: [], playlists: [] };
 function syncNativeOverlay(){ try { if (window.NativeBridge && NativeBridge.setPanelOpen) NativeBridge.setPanelOpen(panelOpen || homeOpen); } catch (e) {} }
-window.__closeTop = function(){ if (ownImeOpen) { closeKeyboard(); return; } if (panelOpen) window.__closePanel(); else if (homeOpen) closeHome(); };
+window.__closeTop = function(){
+  var lh = document.getElementById('tizenLoginHelp');
+  if (lh) { if (lh._musClose) lh._musClose(); else lh.remove(); try { setFocus($('spLoginCode')); } catch (e) {} return; }
+  if (ownImeOpen) { closeKeyboard(); return; }
+  if (panelOpen) window.__closePanel(); else if (homeOpen) closeHome();
+};
 function setHomeOpen(open){
   homeOpen = open;
   $('home').classList.toggle('open', open);
