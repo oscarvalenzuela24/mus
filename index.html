@@ -673,6 +673,15 @@ document.documentElement.classList.add('booting');
 const bootOff = () => { document.documentElement.classList.remove('booting'); requestAnimationFrame(function(){ document.documentElement.classList.add('ready'); }); };
 setTimeout(bootOff, 1100);
 if (TV) document.documentElement.classList.add('keynav');
+if (window.__musTizen) {
+  // Teclas del mando Samsung: sin registrarlas, Return/Back/Media no llegan como keydown.
+  var _tizenKeys = [10009, 101, 10252, 10253, 10254, 10255, 10257, 10258, 37, 38, 39, 40];
+  try {
+    _tizenKeys.forEach(function(k){ tizen.tvinputdevice.registerKey(k); });
+  } catch (e) {
+    try { tizen.tvinputdevice.registerKey('MediaPlayPause'); } catch (e2) {}
+  }
+}
 addEventListener('keydown', () => document.documentElement.classList.add('keynav'), true);
 addEventListener('pointerdown', () => { if (!TV) document.documentElement.classList.remove('keynav'); }, true);
 
@@ -998,6 +1007,7 @@ function moveDir(dir){
   }
   if (best) setFocus(best);
 }
+var dirKeys = false;
 function flash(el){ if (!el) return; el.classList.add('pressed'); setTimeout(() => el.classList.remove('pressed'), 160); }
 function activate(){
   if (!focusEl) return;
@@ -1007,6 +1017,7 @@ function activate(){
   flash(focusEl); focusEl.click();
 }
 document.addEventListener('keydown', e => {
+  if (!dirKeys) dirKeys = true;
   const tag = (e.target && e.target.tagName) || '';
   if (/INPUT|TEXTAREA|SELECT/.test(tag)) {
     /* Con el buscador: teclado abierto = las teclas son del IME; cerrado, Centro lo abre
@@ -1016,7 +1027,7 @@ document.addEventListener('keydown', e => {
     if (e.key === 'Enter') return;
   }
   const dir = { ArrowLeft:'left', ArrowRight:'right', ArrowUp:'up', ArrowDown:'down', Left:'left', Right:'right', Up:'up', Down:'down' }[e.key]
-    || { 19:'up', 20:'down', 21:'left', 22:'right' }[e.keyCode];
+    || { 19:'up', 20:'down', 21:'left', 22:'right', 37:'left', 38:'up', 39:'right', 40:'down' }[e.keyCode];
   if (dir) {
     e.preventDefault();
     if (focusEl && focusEl.id === 'volBar' && (dir === 'left' || dir === 'right')) {
@@ -1037,14 +1048,20 @@ document.addEventListener('keydown', e => {
     moveDir(dir);
     return;
   }
-  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Select' || e.key === 'OK' || e.key === 'Accept' || e.key === 'NumpadEnter' || e.keyCode === 13 || e.keyCode === 23) {
+  if (e.key === 'Enter' || e.key === ' ' || e.key === 'Select' || e.key === 'OK' || e.key === 'Accept' || e.key === 'NumpadEnter' || e.keyCode === 13 || e.keyCode === 23 || e.keyCode === 101) {
     if (focusEl) { e.preventDefault(); activate(); }
     return;
   }
-  if (e.key === 'MediaPlayPause' || e.keyCode === 85 || e.keyCode === 179) { e.preventDefault(); $('play').click(); return; }
-  if (e.key === 'MediaTrackNext' || e.keyCode === 87 || e.keyCode === 176) { e.preventDefault(); $('next').click(); return; }
-  if (e.key === 'MediaTrackPrevious' || e.keyCode === 88 || e.keyCode === 177) { e.preventDefault(); $('prev').click(); return; }
-  if (e.key === 'MediaStop') { e.preventDefault(); run('toggle'); return; }
+  if (dirKeys && (e.keyCode === 10009 || e.key === 'GoBack' || e.key === 'XF86Back')) { e.preventDefault(); window.__closeTop && window.__closeTop(); return; }
+  if (e.key === 'MediaPlayPause' || e.keyCode === 85 || e.keyCode === 179 || e.keyCode === 10252) { e.preventDefault(); $('play').click(); return; }
+  if (e.key === 'MediaTrackNext' || e.keyCode === 87 || e.keyCode === 176 || e.keyCode === 10253) { e.preventDefault(); $('next').click(); return; }
+  if (e.key === 'MediaTrackPrevious' || e.keyCode === 88 || e.keyCode === 177 || e.keyCode === 10254) { e.preventDefault(); $('prev').click(); return; }
+  if (e.key === 'MediaStop' || e.keyCode === 10255) { e.preventDefault(); run('toggle'); return; }
+  if (e.keyCode === 10257 || e.keyCode === 10258) { /* Rewind/Forward de mando Samsung: seek ±10 s */
+    e.preventDefault();
+    if (M && M.dur) seekTo(Math.max(0, Math.min(M.dur, now() + (e.keyCode === 10258 ? 10000 : -10000))));
+    return;
+  }
   if (e.key === 'Escape' || e.key === 'GoBack') { if (dbgOn) toggleDbg(false); return; }
   if (e.key === 'd' || e.key === 'D') toggleDbg();
 });

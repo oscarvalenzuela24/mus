@@ -5,16 +5,12 @@
   <name>mus</name>
   <icon src="icon.png"/>
   <content src="index.html"/>
-  <tizen:external-app>
-    <tizen:ui>
-      <tizen:category name="urn:tizen:category:music"/>
-    </tizen:ui>
-  </tizen:external-app>
   <tizen:setting screen-orientation="landscape" context-menu="disable"
                  background-support="disable" encryption="disable"
                  hwkey-event="enable" enable-scrolling="true"/>
   <tizen:profile name="tv-samsung"/>
   <tizen:privilege name="http://tizen.org/privilege/internet"/>
+  <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
   <access origin="*" subdomains="true"/>
   <access origin="https://accounts.spotify.com" subdomains="true"/>
   <access origin="https://api.spotify.com" subdomains="true"/>
@@ -26,5 +22,5 @@
   <access origin="https://*.piped.video" subdomains="true"/>
   <access origin="https://*.private.coffee" subdomains="true"/>
   <access origin="https://*.kavin.rocks" subdomains="true"/>
-  <tizen:allow-navigation>accounts.spotify.com api.spotify.com open.spotify.com *.spotify.com *.scdn.co</tizen:allow-navigation>
+  <tizen:content-security-policy>default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; script-src * data: blob: 'unsafe-inline' 'unsafe-eval'; style-src * 'unsafe-inline'; img-src * data: blob:; media-src * blob: data:; connect-src *; frame-src *; worker-src * blob:; font-src * data:;</tizen:content-security-policy>
 </widget>
