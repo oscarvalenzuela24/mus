@@ -1,3 +1,4 @@
+#if canImport(NowPlaying)
 import Foundation
 import NowPlaying
 import Observation
@@ -61,3 +62,4 @@ final class NowPlayingModel: MediaSessionRepresentable {
         ]
     }
 }
+#endif

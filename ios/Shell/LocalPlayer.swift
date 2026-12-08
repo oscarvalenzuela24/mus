@@ -44,6 +44,7 @@ final class LocalPlayer: NSObject {
 
     override init() {
         super.init()
+        #if canImport(NowPlaying)
         if #available(iOS 27.0, *) {
             // iOS 27+: framework NowPlaying (sesión local que puede ser primaria
             // del sistema). No mezclar con MediaPlayer para la misma reproducción.
@@ -57,6 +58,10 @@ final class LocalPlayer: NSObject {
             session = MPNowPlayingSession(players: [player])
             session.automaticallyPublishesNowPlayingInfo = false
         }
+        #else
+        session = MPNowPlayingSession(players: [player])
+        session.automaticallyPublishesNowPlayingInfo = false
+        #endif
         configureAudioSession()
         configureRemoteCommands()
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
@@ -203,14 +208,17 @@ final class LocalPlayer: NSObject {
 
     func clearMedia() {
         setKeepAlive(false)
+        #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
             m.title = ""; m.isPlaying = false; m.artworkImage = nil
         }
+        #endif
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         title = ""; artist = ""; coverRef = ""; artworkImage = nil
     }
 
+    #if canImport(NowPlaying)
     @available(iOS 27.0, *)
     private func syncModel27(_ m: NowPlayingModel) {
         m.title = title
@@ -229,12 +237,16 @@ final class LocalPlayer: NSObject {
         }
     }
 
+    #endif
+
     private func publish() {
+        #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
             syncModel27(m)
             onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category)")
             return
         }
+        #endif
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: artist,
