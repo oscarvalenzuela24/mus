@@ -555,6 +555,13 @@ html.ios.portrait #app.solo { padding-top:20px; padding-top:max(20px, calc(env(s
   .card.hero .cimg { padding-top: 47.62%; }
   .nowph { padding-top: 100%; height: 0; }
 }
+
+/* Rendimiento TV (Chromium ~76): las capas a pantalla completa se pintan una
+   sola vez; sin transiciones/animaciones/sombras/filtros por tecla. El fondo
+   #bgs pasa de 5 radial-gradients a 1 lineal con las mismas variables --pN. */
+html.tv *, html.tv *::before, html.tv *::after { transition: none !important; animation: none !important; box-shadow: none !important; text-shadow: none !important; filter: none !important; }
+html.tv #bgs { background: linear-gradient(135deg, var(--p1), var(--p2) 45%, var(--p4)) !important; }
+html.tv .mesh { display: none !important; }
 </style>
 <link rel="preconnect" href="https://lrclib.net">
 <link rel="preconnect" href="https://i.scdn.co">
@@ -1049,29 +1056,44 @@ function ensureFocus(){
     else preferred = items[0];
     focusEl = null;
     setFocus(preferred);
-    try { if (preferred && preferred.scrollIntoView) preferred.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+    try { if (preferred && preferred.scrollIntoView) preferred.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' }); } catch (e) {}
     return true;
   } catch (e) { return false; }
+}
+var _navRectCache = null;
+function navScrollKey(){
+  var pb = $('panelBody'), hs = $('homeScroll');
+  return [innerWidth, innerHeight, panelOpen ? 1 : 0, homeOpen ? 1 : 0,
+    pb ? pb.scrollTop : 0, pb ? pb.scrollLeft : 0,
+    hs ? hs.scrollTop : 0, hs ? hs.scrollLeft : 0].join('|');
+}
+function navRects(items){
+  var key = navScrollKey();
+  if (_navRectCache && _navRectCache.key === key && _navRectCache.items.length === items.length && _navRectCache.items[0] === items[0] && _navRectCache.items[_navRectCache.items.length - 1] === items[items.length - 1]) return _navRectCache.rects;
+  var rects = items.map(function(e){ var r = e.getBoundingClientRect(); return { left: r.left, top: r.top, width: r.width, height: r.height }; });
+  _navRectCache = { key: key, items: items.slice(), rects: rects };
+  return rects;
 }
 function moveDir(dir, itemsOpt){
   const items = itemsOpt || navItems(); if (!items.length) return;
   if (!focusEl || !items.includes(focusEl)) { setFocus(items.includes($('play')) ? $('play') : items[0]); return; }
-  const r0 = focusEl.getBoundingClientRect(), x0 = r0.left + r0.width/2, y0 = r0.top + r0.height/2;
+  const rects = navRects(items);
+  const r0 = rects[items.indexOf(focusEl)], x0 = r0.left + r0.width/2, y0 = r0.top + r0.height/2;
   let best = null, bestScore = Infinity;
-  for (const el of items) {
-    if (el === focusEl) continue;
-    const r = el.getBoundingClientRect(), dx = (r.left + r.width/2) - x0, dy = (r.top + r.height/2) - y0;
+  for (let idx2 = 0; idx2 < items.length; idx2++) {
+    if (items[idx2] === focusEl) continue;
+    const r = rects[idx2], dx = (r.left + r.width/2) - x0, dy = (r.top + r.height/2) - y0;
     let p = 0, sec = 0;
     if (dir === 'left')  { if (dx > -4) continue; p = -dx; sec = Math.abs(dy); }
     if (dir === 'right') { if (dx < 4) continue;  p = dx;  sec = Math.abs(dy); }
     if (dir === 'up')    { if (dy > -4) continue; p = -dy; sec = Math.abs(dx); }
     if (dir === 'down')  { if (dy < 4) continue;  p = dy;  sec = Math.abs(dx); }
     const score = p + sec * 1.7;
-    if (score < bestScore) { bestScore = score; best = el; }
+    if (score < bestScore) { bestScore = score; best = items[idx2]; }
   }
   if (best) {
     setFocus(best);
-    try { best.scrollIntoView({ block: 'nearest' }); } catch (e) {}
+    try { best.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' }); } catch (e) {}
   }
 }
 var dirKeys = false;
@@ -2243,7 +2265,7 @@ window.__closePanel = function(){
 };
 function setPanelTitle(t){ setTxt($('panelTitle'), t); }
 function setPanelNote(t){ setTxt($('panelNote'), t || ''); }
-function focusFirstRow(){ var r = $('panelBody').querySelector('.row'); if (r) { setFocus(r); r.scrollIntoView({ block: 'nearest' }); } }
+function focusFirstRow(){ var r = $('panelBody').querySelector('.row'); if (r) { setFocus(r); r.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'auto' }); } }
 function panelRow(opts){
   var b = document.createElement('button'); b.className = 'row'; b.setAttribute('data-nav', 'row');
   b.style.setProperty('--i', document.querySelectorAll('#panel .row').length);
