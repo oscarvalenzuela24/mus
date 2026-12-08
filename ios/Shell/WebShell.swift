@@ -154,6 +154,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         player.onDebug = { [weak self] s in self?.push(cacheKey: "nowPlayingDebug", value: s) }
         downloader.onStatus = { [weak self] id, status in self?.push(cacheKey: "dl:\(id)", value: status) }
         downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
+        downloader.onChanged = { [weak self] in self?.refreshDownloadsCache() }
         push(cacheKey: "deviceModel", value: UIDevice.current.model)
         refreshDownloadsCache()
         loadApp(code: nil)
@@ -197,9 +198,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private func refreshDownloadsCache() {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
         let audio = names.filter { $0.hasSuffix(".m4a") || $0.hasSuffix(".mp4") || $0.hasSuffix(".webm") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg") }
-        let json = (try? JSONSerialization.data(withJSONObject: audio.sorted())) ?? Data("[]".utf8)
+        let objs: [[String: Any]] = audio.sorted().map { name in
+            let size = (try? FileManager.default.attributesOfItem(atPath: MusSchemeHandler.musDir.appendingPathComponent(name).path)[.size] as? Int) ?? 0
+            return ["name": name, "size": size]
+        }
+        let json = (try? JSONSerialization.data(withJSONObject: objs)) ?? Data("[]".utf8)
         push(cacheKey: "downloads", value: String(data: json, encoding: .utf8) ?? "[]")
-        // TODO(iOS): el JS espera objetos {name,size}; ajustar formato al portar la lista.
     }
 
     // MARK: Login Spotify (ASWebAuthenticationSession, callback mus://)

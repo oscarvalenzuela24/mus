@@ -27,6 +27,7 @@ final class LocalPlayer: NSObject {
     private var durationSec: TimeInterval = 0
     private var artworkImage: UIImage?
     private var generatingHash: String?
+    private var keepAlivePlayer: AVPlayer?
     private var session: MPNowPlayingSession!
     private var lastClaimAt: Date = .distantPast
 
@@ -61,6 +62,7 @@ final class LocalPlayer: NSObject {
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.title.isEmpty else { return }
             self.lastClaimAt = .distantPast
+            self.claimAudioSession()
             self.publish()
         }
     }
@@ -88,6 +90,7 @@ final class LocalPlayer: NSObject {
 
     func play(fileName: String) {
         configureAudioSession()
+        setKeepAlive(false)
         currentFile = fileName
         let url = MusSchemeHandler.musDir.appendingPathComponent(fileName)
         player.replaceCurrentItem(with: AVPlayerItem(url: url))
@@ -108,6 +111,7 @@ final class LocalPlayer: NSObject {
     }
 
     func stop() {
+        setKeepAlive(false)
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentFile = ""
@@ -147,9 +151,44 @@ final class LocalPlayer: NSObject {
         startedAt = playing ? Date() : nil
         if changed { loadArtwork(cover: cover) }
         publish()
+        setKeepAlive(playing && currentFile.isEmpty)
+    }
+
+    /// Mantiene vivo el proceso en segundo plano mientras el SDK suena dentro
+    /// del WKWebView (sin esto iOS suspende el WebView y el audio se corta).
+    /// Reproduce un WAV de silencio en bucle a volumen 0 con la sesión .playback.
+    private func setKeepAlive(_ on: Bool) {
+        if !on { keepAlivePlayer?.pause(); return }
+        if keepAlivePlayer == nil {
+            let item = AVPlayerItem(url: silentWavURL())
+            let p = AVPlayer(playerItem: item)
+            p.volume = 0
+            keepAlivePlayer = p
+            NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak p] _ in
+                p?.seek(to: .zero); p?.play()
+            }
+        }
+        keepAlivePlayer?.play()
+    }
+
+    private func silentWavURL() -> URL {
+        let url = MusSchemeHandler.musDir.appendingPathComponent("keepalive.wav")
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        let rate = 44100, frames = rate
+        var d = Data()
+        func u32(_ v: UInt32) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 4)) }
+        func u16(_ v: UInt16) { var x = v.littleEndian; d.append(Data(bytes: &x, count: 2)) }
+        d.append("RIFF".data(using: .utf8)!); u32(UInt32(36 + frames * 2))
+        d.append("WAVEfmt ".data(using: .utf8)!); u32(16); u16(1); u16(1)
+        u32(UInt32(rate)); u32(UInt32(rate * 2)); u16(2); u16(16)
+        d.append("data".data(using: .utf8)!); u32(UInt32(frames * 2))
+        d.append(Data(count: frames * 2))
+        try? d.write(to: url)
+        return url
     }
 
     func clearMedia() {
+        setKeepAlive(false)
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         title = ""; artist = ""; coverRef = ""; artworkImage = nil
@@ -180,8 +219,6 @@ final class LocalPlayer: NSObject {
                 }
             }
         }
-        claimAudioSession()
-        session.becomeActiveIfPossible(completion: nil)
         session.nowPlayingInfoCenter.nowPlayingInfo = info
         onDebug?("active=\(session.isActive) can=\(session.canBecomeActive) titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category)")
     }

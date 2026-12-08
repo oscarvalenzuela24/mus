@@ -1,37 +1,351 @@
 import Foundation
 
-// Descargas YouTube (Innertube) en iOS — PENDIENTE DE PORTAR desde Java.
-// Android: Innertube.java (clientes VISIONOS/ANDROID_VR/TVHTML5 con
-// visitorData de sw.js_data, resolveAudio, descarga por chunks con Range
-// y verificación de tamaño). En iOS la lógica es la misma con URLSession;
-// las descargas por URL googlevideo desde JS/WKWebView no sirven por CORS,
-// por eso esto va en nativo. Hasta portarlo, download() publica un error
-// claro en vez de fingir éxito.
+// Descargas YouTube (Innertube) en iOS — port fiel de Innertube.java:
+// clientes VISIONOS/ANDROID_VR/TVHTML5 con visitorData de sw.js_data,
+// resolución de audio y descarga por chunks con Range + verificación.
 
 final class DownloadManager {
     var onStatus: ((Int, String) -> Void)?
     var onSearchResult: ((Int, String) -> Void)?
-    private var seq = 0
+    var onChanged: (() -> Void)?
+
+    private func sanitize(_ base: String) -> String {
+        let bad = CharacterSet(charactersIn: "/\\:?*\"<>|")
+        let s = base.unicodeScalars.map { bad.contains($0) ? "-" : Character($0) }
+        let cleaned = String(s).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? "mus" : cleaned
+    }
 
     func saveFile(name: String, base64: String) {
         guard let data = Data(base64Encoded: base64) else { return }
         let dest = MusSchemeHandler.musDir.appendingPathComponent(name)
         try? data.write(to: dest)
-        // TODO(iOS): si el nombre es la portada de la pista en curso,
-        // generar el clip de arte animado (ArtworkVideoMaker, ver README).
     }
 
     func search(query: String, id: Int) {
-        // TODO(iOS): portar Innertube.search (POST youtubei/v1/search,
-        // parsear compactVideoRenderer con lengthText como runs).
-        // Devolver JSON: [{id,title,author,durationSec}]
-        onSearchResult?(id, "[]")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            do {
+                let json = try Innertube.search(query)
+                self?.onSearchResult?(id, json)
+            } catch {
+                self?.onSearchResult?(id, "[]")
+            }
+        }
     }
 
     func download(videoId: String, baseName: String, id: Int) {
-        // TODO(iOS): portar Innertube.resolveAudio + download con Range,
-        // verificación Content-Range/Content-Length y borrado de parciales.
-        onStatus?(id, "error:port Innertube iOS pendiente")
-        _ = videoId; _ = baseName
+        let base = sanitize(baseName)
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.onStatus?(id, "working")
+            do {
+                let t = try Innertube.resolveAudio(videoId: videoId)
+                let out = MusSchemeHandler.musDir.appendingPathComponent(base + Innertube.ext(t.mime))
+                try Innertube.download(t, to: out)
+                self?.onStatus?(id, "done:" + out.lastPathComponent)
+                self?.onChanged?()
+            } catch {
+                let msg = (error as NSError).localizedDescription
+                self?.onStatus?(id, "error:" + msg)
+            }
+        }
+    }
+}
+
+enum Innertube {
+    private static let apiKey = "AIzaSyAO_FJ2SlqU8QSTEHLGCilw_Y9_11qcW8s"
+    private static let webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+    private static var visitorDataCache: String?
+
+    struct Cfg {
+        let name, version, ua, origin: String?
+        let num: Int
+        let fields: [String: String]
+        // origin libre de opcionales en uso: se pasa como String? abajo
+        let nameV, versionV, uaV: String
+        let originV: String?
+    }
+
+    struct AudioTrack {
+        let url: String
+        let mime: String
+        let bitrate: Int
+        let headers: [String: String]
+    }
+
+    private static let clients: [Cfg] = [
+        Cfg(name: nil, version: nil, ua: nil, origin: nil, num: 6,
+            fields: ["deviceMake": "Apple", "deviceModel": "Apple Vision Pro", "osName": "visionOS", "osVersion": "2.0", "platform": "MOBILE"],
+            nameV: "VISIONOS", versionV: "1.02",
+            uaV: "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 18_0 like Mac OS X;)", originV: nil),
+        Cfg(name: nil, version: nil, ua: nil, origin: nil, num: 28,
+            fields: ["deviceMake": "Oculus", "deviceModel": "Quest 3", "osName": "Android", "osVersion": "12L", "androidSdkVersion": "32"],
+            nameV: "ANDROID_VR", versionV: "1.65.10",
+            uaV: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", originV: nil),
+        Cfg(name: nil, version: nil, ua: nil, origin: nil, num: 7,
+            fields: ["deviceMake": "Samsung", "deviceModel": "SMART.TV", "osName": "Tizen", "osVersion": "4.0", "platform": "TV"],
+            nameV: "TVHTML5", versionV: "7.20260707.07.00",
+            uaV: "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
+            originV: "https://www.youtube.com"),
+    ]
+
+    private static func err(_ msg: String) -> NSError {
+        NSError(domain: "mus.innertube", code: -1, userInfo: [NSLocalizedDescriptionKey: msg])
+    }
+
+    // MARK: HTTP síncrono (semáforo) — corre en colas de fondo
+
+    private static func request(_ urlString: String, method: String = "GET", body: Data? = nil, headers: [String: String] = [:]) throws -> (Int, Data) {
+        guard let url = URL(string: urlString) else { throw err("URL inválida") }
+        var req = URLRequest(url: url, timeoutInterval: 30)
+        req.httpMethod = method
+        req.httpBody = body
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        var result: (Int, Data)?
+        var failure: Error?
+        let sem = DispatchSemaphore(value: 0)
+        URLSession.shared.dataTask(with: req) { data, resp, error in
+            if let error { failure = error }
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            result = (code, data ?? Data())
+            sem.signal()
+        }.resume()
+        sem.wait()
+        if let failure { throw failure }
+        return result ?? (-1, Data())
+    }
+
+    private static func httpGet(_ url: String, _ headers: [String: String]) throws -> String {
+        let (code, data) = try request(url, headers: headers)
+        let body = String(data: data, encoding: .utf8) ?? ""
+        guard (200..<300).contains(code) else { throw err("HTTP \(code) en \(url)") }
+        return body
+    }
+
+    private static func httpPost(_ url: String, _ json: [String: Any], _ headers: [String: String]) throws -> String {
+        let body = try JSONSerialization.data(withJSONObject: json)
+        let (code, data) = try request(url, method: "POST", body: body, headers: headers)
+        let text = String(data: data, encoding: .utf8) ?? ""
+        guard (200..<300).contains(code) else { throw err("HTTP \(code) en player") }
+        return text
+    }
+
+    // MARK: visitorData
+
+    static func ensureVisitorData() throws -> String {
+        if let v = visitorDataCache { return v }
+        let body = try httpGet("https://www.youtube.com/sw.js_data", ["User-Agent": webUA])
+        guard let s = body.firstIndex(where: { $0 == "{" || $0 == "[" }) else { throw err("sw.js_data sin JSON") }
+        let jsonText = String(body[s...])
+        guard let data = jsonText.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) else { throw err("sw.js_data ilegible") }
+        guard let vd = findVisitorData(root) else { throw err("visitorData no encontrado en sw.js_data") }
+        visitorDataCache = vd
+        return vd
+    }
+
+    private static func findVisitorData(_ el: Any) -> String? {
+        if let arr = el as? [Any] {
+            for x in arr { if let r = findVisitorData(x) { return r } }
+        } else if let dict = el as? [String: Any] {
+            for (_, v) in dict { if let r = findVisitorData(v) { return r } }
+        } else if let s = el as? String {
+            if s.hasPrefix("Cg"), s.count >= 42,
+               s.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "%" || $0 == "-" }) { return s }
+        }
+        return nil
+    }
+
+    private static func buildClient(_ c: Cfg, _ vd: String) -> [String: Any] {
+        var client: [String: Any] = ["clientName": c.nameV, "clientVersion": c.versionV, "hl": "en", "gl": "US", "visitorData": vd]
+        for (k, v) in c.fields { client[k] = v }
+        return client
+    }
+
+    private static func headers(_ c: Cfg, _ vd: String) -> [String: String] {
+        var h = [
+            "Content-Type": "application/json",
+            "User-Agent": c.uaV,
+            "X-YouTube-Client-Name": String(c.num),
+            "X-YouTube-Client-Version": c.versionV,
+            "X-Goog-Visitor-Id": vd,
+        ]
+        if let origin = c.originV { h["Origin"] = origin; h["Referer"] = origin + "/" }
+        return h
+    }
+
+    // MARK: Search
+
+    static func search(_ query: String) throws -> String {
+        let vd = try ensureVisitorData()
+        let c = clients[0]
+        let body: [String: Any] = ["context": ["client": buildClient(c, vd)], "query": query]
+        let resp = try httpPost("https://www.youtube.com/youtubei/v1/search?key=\(apiKey)&prettyPrint=false", body, headers(c, vd))
+        guard let data = resp.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw err("search ilegible") }
+        var out: [[String: Any]] = []
+        collectVideos(root, into: &out, limit: 10)
+        let outData = try JSONSerialization.data(withJSONObject: out)
+        return String(data: outData, encoding: .utf8) ?? "[]"
+    }
+
+    private static func collectVideos(_ el: Any, into out: inout [[String: Any]], limit: Int) {
+        if out.count >= limit { return }
+        if let dict = el as? [String: Any] {
+            if let vr = dict["videoRenderer"] as? [String: Any] ?? dict["compactVideoRenderer"] as? [String: Any] {
+                let vid = vr["videoId"] as? String ?? ""
+                if !vid.isEmpty && !out.contains(where: { ($0["id"] as? String) == vid }) {
+                    out.append([
+                        "id": vid,
+                        "title": textOf(vr["title"] as? [String: Any]),
+                        "author": byline(vr),
+                        "durationSec": parseLength(vr["lengthText"] as? [String: Any]),
+                    ])
+                }
+                return
+            }
+            for (_, v) in dict { collectVideos(v, into: &out, limit: limit); if out.count >= limit { return } }
+        } else if let arr = el as? [Any] {
+            for x in arr { collectVideos(x, into: &out, limit: limit); if out.count >= limit { return } }
+        }
+    }
+
+    private static func textOf(_ t: [String: Any]?) -> String {
+        guard let t else { return "" }
+        if let s = t["simpleText"] as? String, !s.isEmpty { return s }
+        guard let runs = t["runs"] as? [[String: Any]] else { return "" }
+        return runs.compactMap { $0["text"] as? String }.joined()
+    }
+
+    private static func byline(_ vr: [String: Any]) -> String {
+        for key in ["longBylineText", "ownerText"] {
+            if let lb = vr[key] as? [String: Any],
+               let runs = lb["runs"] as? [[String: Any]], let first = runs.first?["text"] as? String {
+                return first
+            }
+        }
+        return ""
+    }
+
+    private static func parseLength(_ lt: [String: Any]?) -> Int {
+        guard let lt else { return 0 }
+        var s = lt["simpleText"] as? String ?? ""
+        if s.isEmpty, let runs = lt["runs"] as? [[String: Any]] {
+            s = runs.compactMap { $0["text"] as? String }.joined()
+        }
+        var sec = 0
+        for p in s.split(separator: ":") {
+            guard let n = Int(p.trimmingCharacters(in: .whitespaces)) else { return 0 }
+            sec = sec * 60 + n
+        }
+        return sec
+    }
+
+    // MARK: Resolve + download
+
+    static func resolveAudio(videoId: String) throws -> AudioTrack {
+        var lastError: Error?
+        for attempt in 0..<2 {
+            let vd = try ensureVisitorData()
+            for c in clients {
+                do {
+                    let body: [String: Any] = [
+                        "context": ["client": buildClient(c, vd)],
+                        "videoId": videoId,
+                        "playbackContext": ["contentPlaybackContext": ["vis": 0, "lmt": 0]],
+                        "racyCheckOk": true,
+                        "contentCheckOk": true,
+                    ]
+                    let resp = try httpPost("https://www.youtube.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false", body, headers(c, vd))
+                    guard let data = resp.data(using: .utf8),
+                          let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
+                    let ps = d["playabilityStatus"] as? [String: Any]
+                    let status = ps?["status"] as? String ?? ""
+                    if status != "OK" {
+                        lastError = err("\(c.nameV): \(status) \(ps?["reason"] as? String ?? "")")
+                        continue
+                    }
+                    let sd = d["streamingData"] as? [String: Any]
+                    let fmts = sd?["adaptiveFormats"] as? [[String: Any]] ?? []
+                    var best: AudioTrack?
+                    for f in fmts {
+                        let mime = f["mimeType"] as? String ?? ""
+                        let url = f["url"] as? String ?? ""
+                        guard mime.hasPrefix("audio/"), !url.isEmpty else { continue }
+                        let t = AudioTrack(url: url, mime: mime, bitrate: f["bitrate"] as? Int ?? 0, headers: [:])
+                        if best == nil || better(t, best!) { best = t }
+                    }
+                    if var best {
+                        var h = ["User-Agent": c.uaV]
+                        if let origin = c.originV { h["Origin"] = origin; h["Referer"] = origin + "/" }
+                        best = AudioTrack(url: best.url, mime: best.mime, bitrate: best.bitrate, headers: h)
+                        return best
+                    }
+                    lastError = err("\(c.nameV): sin URLs de audio directas")
+                } catch {
+                    lastError = error
+                }
+            }
+            if attempt == 0 { visitorDataCache = nil }
+        }
+        throw lastError ?? err("ningún cliente Innertube respondió")
+    }
+
+    private static func better(_ a: AudioTrack, _ b: AudioTrack) -> Bool {
+        let aMp4 = a.mime.contains("mp4"), bMp4 = b.mime.contains("mp4")
+        if aMp4 != bMp4 { return aMp4 }
+        if aMp4 {
+            let aOk = a.bitrate <= 200_000, bOk = b.bitrate <= 200_000
+            if aOk != bOk { return aOk }
+        }
+        return a.bitrate > b.bitrate
+    }
+
+    static func download(_ t: AudioTrack, to out: URL) throws {
+        let chunk = 1024 * 1024
+        var written = 0
+        var expected = -1
+        if FileManager.default.fileExists(atPath: out.path) { try FileManager.default.removeItem(at: out) }
+        FileManager.default.createFile(atPath: out.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: out)
+        defer { try? handle.close() }
+        while true {
+            guard let url = URL(string: t.url) else { throw err("URL inválida") }
+            var req = URLRequest(url: url, timeoutInterval: 60)
+            for (k, v) in t.headers { req.setValue(v, forHTTPHeaderField: k) }
+            req.setValue("bytes=\(written)-\(written + chunk - 1)", forHTTPHeaderField: "Range")
+            var result: (Int, Data, HTTPURLResponse?)?
+            var failure: Error?
+            let sem = DispatchSemaphore(value: 0)
+            URLSession.shared.dataTask(with: req) { data, resp, error in
+                if let error { failure = error }
+                result = ((resp as? HTTPURLResponse)?.statusCode ?? -1, data ?? Data(), resp as? HTTPURLResponse)
+                sem.signal()
+            }.resume()
+            sem.wait()
+            if let failure { throw failure }
+            guard let (code, data, resp) = result else { throw err("sin respuesta") }
+            if code == 416 { break }
+            guard code == 200 || code == 206 else { throw err("HTTP \(code) al descargar") }
+            if code == 200, written > 0 { throw err("HTTP 200 inesperado tras el primer chunk") }
+            if let cr = resp?.value(forHTTPHeaderField: "Content-Range"), let slash = cr.lastIndex(of: "/") {
+                expected = Int(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) ?? expected
+            }
+            if expected < 0, code == 200, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
+                expected = Int(cl.trimmingCharacters(in: .whitespaces)) ?? -1
+            }
+            if !data.isEmpty { try handle.write(contentsOf: data) }
+            written += data.count
+            if code == 200 { break }
+            if data.count < chunk { break }
+        }
+        if written == 0 { throw err("descarga vacía") }
+        if expected > 0, written != expected { throw err("descarga incompleta (\(written)/\(expected) bytes)") }
+    }
+
+    static func ext(_ mime: String) -> String {
+        if mime.contains("webm") { return ".webm" }
+        if mime.contains("mpeg") { return ".mp3" }
+        if mime.contains("ogg") { return ".ogg" }
+        return ".m4a"
     }
 }
