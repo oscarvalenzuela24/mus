@@ -225,7 +225,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
         switch m {
         case "openAuth": openAuth(urlString: s(0))
-        case "clearHistory": webView.back(); webView.forward()
+        case "clearHistory": break // WKWebView no expone clearHistory público; el ?code= ya se limpió en JS
         case "setKeepAwake": UIApplication.shared.isIdleTimerDisabled = n(0) > 0
         case "setFullscreen", "setPanelOpen", "showKeyboard", "hideKeyboard": break // iOS gestiona teclado/sistema
         case "openExternal":
@@ -235,7 +235,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
         case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)))
         case "deleteDownload":
-            try? FileManager.default.removeItem(MusSchemeHandler.musDir.appendingPathComponent(s(0)))
+            try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(s(0)))
             refreshDownloadsCache()
         case "playLocalFileNative": player.play(fileName: s(0))
         case "pauseLocalNative": player.pause()
