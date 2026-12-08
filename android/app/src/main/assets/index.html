@@ -1304,9 +1304,9 @@ function hasNative(){ return !!(window.NativeBridge && NativeBridge.openAuth); }
 function spotifyRedirect(){
   // iOS (shell WKWebView): redirect propio mus://callback (registrarlo en el dashboard).
   if (window.__musIOS) return 'mus://callback';
-  // Samsung Tizen: la app servida por HTTPS usa su propia URL como redirect
-  // (registrarla en el dashboard de Spotify); ver tizen/README.md.
-  if (window.__musTizen) return location.origin + location.pathname;
+  // Samsung Tizen empaquetado (file://): la vuelta es por Application Control
+  // con el esquema mus://callback; si algún día se sirve por HTTPS, usar su URL.
+  if (window.__musTizen) return location.protocol === 'file:' ? 'mus://callback' : location.origin + location.pathname;
   // En el WebView de la app el redirect válido es siempre el nativo: si el puente no
   // estuviera disponible en ese instante, devolver la URL https no registrada daría 400.
   if (hasNative() || location.host === 'appassets.androidplatform.net') return SP.nativeRedirect;
@@ -1416,7 +1416,16 @@ function spotifyLogin(){
   sha256B64(verifier).then(function(challenge){
     var q = new URLSearchParams({ client_id: SP.clientId, response_type: 'code', redirect_uri: spotifyRedirect(), scope: SP.scopes, code_challenge_method: 'S256', code_challenge: challenge, state: oauthState });
     var url = 'https://accounts.spotify.com/authorize?' + q.toString();
-    if (hasNative()) { setHubStatus('Conectando…', 'Completa el inicio de sesión de Spotify', '…'); NativeBridge.openAuth(url); }
+    if (window.__musTizen) {
+      // En Tizen la página de Spotify debe ser la página PRINCIPAL (no iframe):
+      // el mando no puede enfocar un iframe cross-origin. Se guarda el verifier
+      // en localStorage (persiste entre documentos de la misma app) y se navega;
+      // la vuelta llega por Application Control mus://callback o por ?code=.
+      setHubStatus('Conectando…', 'Escribe tu cuenta en la página de Spotify', '…');
+      try { localStorage.setItem('sp_tizen_login', '1'); } catch (e) {}
+      location.href = url;
+    }
+    else if (hasNative()) { setHubStatus('Conectando…', 'Completa el inicio de sesión de Spotify', '…'); NativeBridge.openAuth(url); }
     else location.href = url;
   });
 }
@@ -2896,6 +2905,23 @@ applyQuality(qualityPref);
 $('spLogout').onclick = function(){ logoutSpotify(); };
 (function bootSpotify(){
   try {
+    // Tizen: la vuelta del login puede llegar como Application Control
+    // mus://callback?code=…&state=… (getRequestedAppControl). Se procesa igual
+    // que un ?code= en la URL y, si entra, el verifier se limpia tras el intercambio.
+    if (window.__musTizen && window.tizen && tizen.application && tizen.application.getCurrentApplication) {
+      try {
+        var app = tizen.application.getCurrentApplication();
+        var req = app.getRequestedAppControl && app.getRequestedAppControl();
+        var uri = req && req.appControl && req.appControl.uri || '';
+        var m = /[?&](code|state)=([^&]+)/g, mm, found = {};
+        while ((mm = m.exec(uri))) found[mm[1]] = decodeURIComponent(mm[2]);
+        if (found.code) {
+          try { localStorage.removeItem('sp_tizen_login'); } catch (e) {}
+          spotifyExchange(found.code);
+          return;
+        }
+      } catch (e) {}
+    }
     var q = new URLSearchParams(location.search), code = q.get('code');
     var stParam = q.get('state'), stSaved = null;
     try { stSaved = localStorage.getItem('sp_oauth_state'); } catch (e) {}
@@ -2915,6 +2941,10 @@ $('spLogout').onclick = function(){ logoutSpotify(); };
     if (err) toast('Spotify: ' + err, 5000, true);
   } catch (e) {}
   try { if (window.NativeBridge && NativeBridge.consumeCode) { var nc = NativeBridge.consumeCode(); if (nc) { spotifyExchange(nc); return; } } } catch (e) {}
+  if (window.__musTizen) {
+    // Si el usuario vuelve con Back desde Spotify sin completar: limpiar la marca.
+    try { localStorage.removeItem('sp_tizen_login'); } catch (e) {}
+  }
   if (isLogged()) afterLogin();
   else { showLogin(true); setHubStatus('Sin conexión', 'Conecta tu Spotify Premium para empezar', 'sin señal'); }
 })();
