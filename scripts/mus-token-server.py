@@ -74,6 +74,8 @@ def minimal(data: dict) -> bytes:
         "refresh_token": data["refresh_token"],
         "expires_in": _expires_int(data.get("expires_in", 3600)),
     }
+    if data.get("scope"):
+        out["scope"] = data["scope"]
     return json.dumps(out).encode()
 
 
@@ -92,13 +94,15 @@ def load_tokens(path: Path) -> bytes:
     return minimal(data)
 
 
-def persist(path: Path, access: str, refresh: str, expires) -> None:
+def persist(path: Path, access: str, refresh: str, expires, scope: str = "") -> None:
     out = {
         "access_token": access,
         "refresh_token": refresh,
         "expires_in": _expires_int(expires),
         "token_type": "Bearer",
     }
+    if scope:
+        out["scope"] = scope
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".mus-tokens-", suffix=".tmp")
     tmp = Path(tmp_name)
     try:
@@ -206,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(presented, self._current_refresh()):
             self._send(403, b"forbidden")
             return
-        persist(self.file_path, access, refresh, expires)
+        persist(self.file_path, access, refresh, expires, (qs.get("scope") or [""])[0])
         self.tokens = minimal({"access_token": access, "refresh_token": refresh, "expires_in": expires})
         self._send(200, b'{"ok":true}', "application/json", {"Access-Control-Allow-Origin": "*"})
         print("Par rotado persistido desde la TV.", flush=True)

@@ -1500,6 +1500,7 @@ function storeTokens(j){
   try {
     localStorage.setItem('sp_access', j.access_token);
     if (j.refresh_token) localStorage.setItem('sp_refresh', j.refresh_token);
+    if (j.scope) localStorage.setItem('sp_scope', j.scope);
     localStorage.setItem('sp_expires', String(Date.now() + ((j.expires_in || 3600) * 1000)));
   } catch (e) {}
 }
@@ -1518,7 +1519,7 @@ function takeLanSession(){
       .then(function(j){
         if (to) clearTimeout(to);
         if (!j || !j.access_token || !j.refresh_token) throw new Error('sesion incompleta');
-        var token = { access_token: j.access_token, refresh_token: j.refresh_token, expires_in: j.expires_in || 3600, mus_update_secret: j.mus_update_secret || '' };
+        var token = { access_token: j.access_token, refresh_token: j.refresh_token, expires_in: j.expires_in || 3600, scope: j.scope || '', mus_update_secret: j.mus_update_secret || '' };
         storeTokens(token);
         try { localStorage.setItem('sp_lan', '1'); localStorage.setItem('sp_lan_secret', token.mus_update_secret || ''); } catch (e) {}
         try { localStorage.removeItem('sp_verifier'); localStorage.removeItem('sp_oauth_state'); } catch (e) {}
@@ -1539,9 +1540,9 @@ function takeLanSession(){
 function isLogged(){ try { return !!localStorage.getItem('sp_refresh'); } catch (e) { return false; } }
 var refreshP = null;
 let tokenFails = 0;
-function forceRelogin(){
+function forceRelogin(bypassDefer){
   tokenFails = 0;
-  if (M && M.playing) { window.__pendingRelogin = true; return; }
+  if (!bypassDefer && M && M.playing) { window.__pendingRelogin = true; return; }
   window.__pendingRelogin = false;
   try { if (panelOpen) setPanelOpen(false); } catch (e) {}
   try { if (homeOpen) setHomeOpen(false); } catch (e) {}
@@ -1549,7 +1550,7 @@ function forceRelogin(){
   try { sdkPlayer = null; sdkReady = false; window.__sdkInitStarted = false; } catch (e) {}
   try { clearTimeout(pollTimer); } catch (e) {}
   try { homeCache = { at: 0, ok: false, recent: [], playlists: [], status: 0 }; } catch (e) {}
-  try { ['sp_access', 'sp_refresh', 'sp_expires', 'sp_verifier', 'sp_oauth_state', 'sp_tizen_login_url', 'sp_tizen_login', 'sp_lan', 'sp_lan_secret'].forEach(function(k){ localStorage.removeItem(k); }); } catch (e) {}
+  try { ['sp_access', 'sp_refresh', 'sp_expires', 'sp_verifier', 'sp_oauth_state', 'sp_tizen_login_url', 'sp_tizen_login', 'sp_lan', 'sp_lan_secret', 'sp_scope'].forEach(function(k){ localStorage.removeItem(k); }); } catch (e) {}
   showLogin(true);
   setHubStatus('Sesión caducada', 'Vuelve a conectar tu Spotify', 'sin señal');
   toast('Tu sesión de Spotify caducó: vuelve a conectarte', 5000, true);
@@ -1577,7 +1578,7 @@ function spotifyToken(force){
         if (res.j && res.j.access_token) { tokenFails = 0; storeTokens(res.j);
           try {
             if (window.__musTizen && localStorage.getItem('sp_lan') === '1' && res.j.refresh_token) {
-              fetch('http://192.168.3.193:18766/mus-update.json?access_token=' + encodeURIComponent(res.j.access_token) + '&refresh_token=' + encodeURIComponent(res.j.refresh_token) + '&presented_refresh=' + encodeURIComponent(rt) + '&update_secret=' + encodeURIComponent(localStorage.getItem('sp_lan_secret') || '') + '&expires_in=' + encodeURIComponent(res.j.expires_in || 3600), { cache: 'no-store' }).catch(function(){});
+              fetch('http://192.168.3.193:18766/mus-update.json?access_token=' + encodeURIComponent(res.j.access_token) + '&refresh_token=' + encodeURIComponent(res.j.refresh_token) + '&presented_refresh=' + encodeURIComponent(rt) + '&update_secret=' + encodeURIComponent(localStorage.getItem('sp_lan_secret') || '') + '&scope=' + encodeURIComponent(res.j.scope || '') + '&expires_in=' + encodeURIComponent(res.j.expires_in || 3600), { cache: 'no-store' }).catch(function(){});
             }
           } catch (e) {}
           return res.j.access_token; }
@@ -1999,6 +2000,7 @@ function syncKeepAwake(on){
 }
 function initSdk(){
   if (sdkPlayer || window.__sdkInitStarted || !isLogged()) return;
+  try { var sc0 = localStorage.getItem('sp_scope'); if (sc0 && sc0.indexOf('streaming') < 0) { toast('Tu sesión no incluye streaming. Vuelve a conectar Spotify.', 6000, true); forceRelogin(true); return; } } catch (e) {}
   window.__sdkInitStarted = true;
   sdkState = 'cargando…';
   window.onSpotifyWebPlaybackSDKReady = function(){
@@ -2057,6 +2059,12 @@ function initSdk(){
     sdkPlayer.addListener('initialization_error', function(e){ sdkState = 'error: ' + ((e && e.message) || 'inicialización'); console.log('sdk init', e); });
     sdkPlayer.addListener('authentication_error', function(e){
       sdkState = 'error de token' + (e && e.message ? ': ' + String(e.message).slice(0, 60) : ''); console.log('sdk auth', e);
+      if (e && String(e.message || '').toLowerCase().indexOf('scope') >= 0) {
+        try { localStorage.removeItem('sp_scope'); } catch (err) {}
+        toast('Tu sesión no incluye el permiso de reproducción local (streaming). Vuelve a conectar Spotify.', 6000, true);
+        forceRelogin(true);
+        return;
+      }
       if (Date.now() - (window.__sdkAuthRetryAt || 0) > 10000) {
         window.__sdkAuthRetryAt = Date.now();
         spotifyToken(true).then(function(t){ if (t && sdkPlayer) { try { sdkPlayer.connect(); } catch (err) {} } }).catch(function(){});
@@ -3139,7 +3147,7 @@ function logoutSpotify(){
   try { if (sdkPlayer && sdkPlayer.disconnect) sdkPlayer.disconnect(); } catch (e) {}
   sdkPlayer = null; sdkReady = false; localDeviceId = ''; localActive = false; extDevice = null;
   clearTimeout(pollTimer);
-  try { ['sp_access', 'sp_refresh', 'sp_expires', 'sp_verifier', 'sp_oauth_state', 'sp_tizen_login_url', 'sp_tizen_login', 'sp_lan', 'sp_lan_secret'].forEach(function(k){ localStorage.removeItem(k); }); } catch (e) {}
+  try { ['sp_access', 'sp_refresh', 'sp_expires', 'sp_verifier', 'sp_oauth_state', 'sp_tizen_login_url', 'sp_tizen_login', 'sp_lan', 'sp_lan_secret', 'sp_scope'].forEach(function(k){ localStorage.removeItem(k); }); } catch (e) {}
   setPanelOpen(false);
   onState({ media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false } });
   showLogin(true);
