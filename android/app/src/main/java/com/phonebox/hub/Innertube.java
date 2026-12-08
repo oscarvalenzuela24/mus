@@ -309,45 +309,65 @@ final class Innertube {
         final int CHUNK = 1024 * 1024;
         long written = 0;
         long expected = -1;
-        while (true) {
-            HttpURLConnection c = (HttpURLConnection) new URL(t.url).openConnection();
-            c.setInstanceFollowRedirects(true);
-            c.setConnectTimeout(20000);
-            c.setReadTimeout(60000);
-            for (Map.Entry<String, String> e : t.headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
-            c.setRequestProperty("Range", "bytes=" + written + "-" + (written + CHUNK - 1));
-            int code = c.getResponseCode();
-            if (code == 416) break;
-            if (code != 200 && code != 206) throw new Exception("HTTP " + code + " al descargar");
-            if (code == 200 && written > 0) throw new Exception("HTTP 200 inesperado tras el primer chunk");
-            String cr = c.getHeaderField("Content-Range");
-            if (cr != null) {
-                int slash = cr.lastIndexOf('/');
-                if (slash >= 0) {
-                    try { expected = Long.parseLong(cr.substring(slash + 1).trim()); } catch (Exception ignored) {}
+        boolean done = false;
+        while (!done) {
+            // Reintentos del mismo tramo (reanuda desde `written`), streams siempre cerrados.
+            Exception lastErr = null;
+            boolean rangeEnd = false;
+            for (int attempt = 0; attempt < 3 && !rangeEnd; attempt++) {
+                HttpURLConnection c = null;
+                InputStream in = null;
+                OutputStream fos = null;
+                try {
+                    c = (HttpURLConnection) new URL(t.url).openConnection();
+                    c.setInstanceFollowRedirects(true);
+                    c.setConnectTimeout(20000);
+                    c.setReadTimeout(60000);
+                    for (Map.Entry<String, String> e : t.headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
+                    c.setRequestProperty("Range", "bytes=" + written + "-" + (written + CHUNK - 1));
+                    int code = c.getResponseCode();
+                    if (code == 416) { rangeEnd = true; break; }
+                    if (code != 200 && code != 206) throw new Exception("HTTP " + code + " al descargar");
+                    boolean restart = (code == 200 && written > 0);
+                    if (restart) { written = 0; expected = -1; }
+                    String cr = c.getHeaderField("Content-Range");
+                    if (cr != null) {
+                        int slash = cr.lastIndexOf('/');
+                        if (slash >= 0) {
+                            try { expected = Long.parseLong(cr.substring(slash + 1).trim()); } catch (Exception ignored) {}
+                        }
+                    }
+                    if (expected < 0 && code == 200) {
+                        String cl = c.getHeaderField("Content-Length");
+                        if (cl != null) {
+                            try { expected = Long.parseLong(cl.trim()); } catch (Exception ignored) {}
+                        }
+                    }
+                    long before = written;
+                    in = c.getInputStream();
+                    fos = new FileOutputStream(out, written > 0);
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        written += n;
+                    }
+                    if (code == 200) rangeEnd = true;
+                    else if (written - before < CHUNK) rangeEnd = true;
+                    break;
+                } catch (Exception e) {
+                    lastErr = e;
+                    if (attempt < 2) {
+                        try { Thread.sleep(600); } catch (Exception ignored) {}
+                    }
+                } finally {
+                    try { if (fos != null) fos.close(); } catch (Exception ignored) {}
+                    try { if (in != null) in.close(); } catch (Exception ignored) {}
+                    try { if (c != null) c.disconnect(); } catch (Exception ignored) {}
                 }
             }
-            if (expected < 0 && code == 200) {
-                String cl = c.getHeaderField("Content-Length");
-                if (cl != null) {
-                    try { expected = Long.parseLong(cl.trim()); } catch (Exception ignored) {}
-                }
-            }
-            InputStream in = c.getInputStream();
-            OutputStream fos = new FileOutputStream(out, written > 0);
-            byte[] buf = new byte[16384];
-            int n;
-            long chunkBytes = 0;
-            while ((n = in.read(buf)) > 0) {
-                fos.write(buf, 0, n);
-                chunkBytes += n;
-            }
-            fos.close();
-            in.close();
-            c.disconnect();
-            written += chunkBytes;
-            if (code == 200) break; // el servidor ignoró Range: ya vino entero
-            if (chunkBytes < CHUNK) break;
+            if (rangeEnd) { done = true; break; }
+            if (lastErr != null) throw lastErr;
         }
         if (written == 0) throw new Exception("descarga vacía");
         if (expected > 0 && written != expected) throw new Exception("descarga incompleta (" + written + "/" + expected + " bytes)");

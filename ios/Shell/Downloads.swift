@@ -17,8 +17,9 @@ final class DownloadManager {
     }
 
     func saveFile(name: String, base64: String) {
-        guard let data = Data(base64Encoded: base64) else { return }
-        let dest = MusSchemeHandler.musDir.appendingPathComponent(name)
+        guard let data = Data(base64Encoded: base64),
+              let safe = MusSchemeHandler.safeName(name) else { return }
+        let dest = MusSchemeHandler.musDir.appendingPathComponent(safe)
         try? data.write(to: dest)
     }
 
@@ -296,6 +297,10 @@ enum Innertube {
     }
 
     private static func better(_ a: AudioTrack, _ b: AudioTrack) -> Bool {
+        // AVPlayer no reproduce WebM/Opus: el AAC en mp4 manda siempre sobre webm.
+        let aAAC = a.mime.contains("mp4") && (a.mime.contains("mp4a") || a.mime.contains("aac"))
+        let bAAC = b.mime.contains("mp4") && (b.mime.contains("mp4a") || b.mime.contains("aac"))
+        if aAAC != bAAC { return aAAC }
         let aMp4 = a.mime.contains("mp4"), bMp4 = b.mime.contains("mp4")
         if aMp4 != bMp4 { return aMp4 }
         if aMp4 {

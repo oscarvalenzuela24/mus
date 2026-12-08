@@ -11,6 +11,7 @@ on:
     branches: [main]
     paths:
       - "ios/**"
+      - "index.html"
       - ".github/workflows/build-ios.yml"
 
 jobs:
@@ -30,6 +31,9 @@ jobs:
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
+
+      - name: Sincronizar web (la raíz manda, sin copia manual)
+        run: cp index.html ios/web/index.html && cp index.html android/app/src/main/assets/index.html
 
       - name: Instalar XcodeGen y generar el proyecto
         run: |

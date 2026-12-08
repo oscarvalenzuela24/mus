@@ -15,6 +15,9 @@ final class LocalPlayer: NSObject {
     var onMediaCommand: ((String) -> Void)?
     var onLocalState: ((String) -> Void)?
     var onDebug: ((String) -> Void)?
+    var onEnded: (() -> Void)?
+    var onError: ((String) -> Void)?
+    private var wasPlayingBeforeInterruption = false
     private var currentFile = ""
 
     private let player = AVPlayer()
@@ -84,6 +87,24 @@ final class LocalPlayer: NSObject {
             self.claimAudioSession()
             self.publish()
         }
+        // Interrupciones (llamada, Siri, otra app): pausar y reanudar si toca.
+        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            guard let self else { return }
+            guard let info = note.userInfo,
+                  let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+            if type == .began {
+                self.wasPlayingBeforeInterruption = self.isPlayingNow
+                if self.isPlayingNow { self.player.pause(); self.markPlaying(false) }
+            } else if type == .ended {
+                let optsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                let opts = AVAudioSession.InterruptionOptions(rawValue: optsRaw)
+                if opts.contains(.shouldResume), self.wasPlayingBeforeInterruption {
+                    self.resume()
+                }
+                self.wasPlayingBeforeInterruption = false
+            }
+        }
     }
 
     // MARK: Sesión de audio
@@ -111,8 +132,27 @@ final class LocalPlayer: NSObject {
         configureAudioSession()
         setKeepAlive(false)
         currentFile = fileName
+        baseElapsed = 0
+        startedAt = nil
         let url = MusSchemeHandler.musDir.appendingPathComponent(fileName)
-        player.replaceCurrentItem(with: AVPlayerItem(url: url))
+        let item = AVPlayerItem(url: url)
+        player.replaceCurrentItem(with: item)
+        // Fin de pista -> el JS avanza a la siguiente (advanceAfterLocalEnded).
+        NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.markPlaying(false)
+            self.baseElapsed = 0
+            self.onEnded?()
+        }
+        NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
+            guard let self else { return }
+            var msg = "no se pudo reproducir el archivo"
+            if let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error {
+                msg = (err as NSError).localizedDescription
+            }
+            self.markPlaying(false)
+            self.onError?(msg)
+        }
         player.play()
         markPlaying(true)
         // La portada/pista se anuncia desde setMediaInfo (JS conoce título y artista).

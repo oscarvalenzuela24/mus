@@ -15,6 +15,7 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
 import android.webkit.ValueCallback;
@@ -137,8 +138,8 @@ public class MainActivity extends Activity {
     private boolean deviceIsTv() {
         if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)) return true;
         String model = Build.MODEL == null ? "" : Build.MODEL.toUpperCase(Locale.US);
-        String maker = Build.MANUFACTURER == null ? "" : Build.MANUFACTURER.toUpperCase(Locale.US);
-        return model.startsWith("AFT") || maker.contains("AMAZON") || model.contains("BRAVIA") || model.contains("TV");
+        // OJO: las tablets Fire (KF*) son AMAZON pero NO son TV.
+        return model.startsWith("AFT") || model.contains("BRAVIA") || model.contains("TV");
     }
 
     /** Interfaz expuesta a JS como window.NativeBridge. */
@@ -191,17 +192,22 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public boolean showKeyboard() {
+            final boolean[] out = {false};
+            final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
             runOnUiThread(new Runnable() {
                 @Override public void run() {
-                    if (webView != null) webView.requestFocus();
+                    try {
+                        if (webView != null) webView.requestFocus();
+                        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                        out[0] = imm != null && webView != null && imm.showSoftInput(webView, InputMethodManager.SHOW_FORCED);
+                    } catch (Exception e) {
+                        out[0] = false;
+                    }
+                    latch.countDown();
                 }
             });
-            try {
-                InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-                return imm != null && imm.showSoftInput(webView, InputMethodManager.SHOW_FORCED);
-            } catch (Exception e) {
-                return false;
-            }
+            try { latch.await(500, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (Exception ignored) {}
+            return out[0];
         }
 
         @JavascriptInterface
@@ -251,7 +257,13 @@ public class MainActivity extends Activity {
                                 wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "mus:playback");
                                 wakeLock.setReferenceCounted(false);
                             }
-                            if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(4 * 60 * 60 * 1000L);
+                            if (wakeLock != null) {
+                                // Renovar la expiración: el JS llama setKeepAwake seguido,
+                                // si solo adquiriéramos una vez, a las 4 h el lock caduca en silencio.
+                                try { if (wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
+                                wakeLock.acquire(4 * 60 * 60 * 1000L);
+                            }
+                            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                             try {
                                 WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
                                 if (wifiLock == null && wm != null) {
@@ -263,6 +275,7 @@ public class MainActivity extends Activity {
                             }
                         } else {
                             if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                             try {
                                 if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
                             } catch (Exception ignored) {
@@ -553,7 +566,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("hub", MODE_PRIVATE);
         fullscreenOn = !"0".equals(prefs.getString("sp_fs", "1"));
 
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Sin FLAG_KEEP_SCREEN_ON permanente: lo activa setKeepAwake() solo reproduciendo.
         if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 101);
         }
@@ -573,8 +586,16 @@ public class MainActivity extends Activity {
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setTextZoom(100);
 
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            WebView.setWebContentsDebuggingEnabled(true);
+        }
         webView.addJavascriptInterface(new Bridge(), "NativeBridge");
         webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(ConsoleMessage msg) {
+                try { Log.d("mus-web", msg.message() + " (" + msg.sourceId() + ":" + msg.lineNumber() + ")"); } catch (Exception ignored) {}
+                return true;
+            }
             // CLAVE para el local: sin conceder RESOURCE_PROTECTED_MEDIA_ID, el WebView
             // deniega requestMediaKeySystemAccess en silencio (Widevine -> NotSupportedError)
             // y el Spotify Web Playback SDK nunca registra el dispositivo local.

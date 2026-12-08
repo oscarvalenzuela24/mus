@@ -71,8 +71,20 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("mus", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var d = dir
+        var vals = URLResourceValues()
+        vals.isExcludedFromBackup = true
+        try? d.setResourceValues(vals)
         return dir
     }()
+
+    /// Nombre plano seguro: sin rutas, sin "..", sin "/" (los ficheros de mus son planos).
+    static func safeName(_ raw: String) -> String? {
+        let dec = raw.removingPercentEncoding ?? raw
+        let last = (dec as NSString).lastPathComponent
+        if last.isEmpty || last == "." || last == ".." || last.contains("/") || last.contains("\\") { return nil }
+        return last
+    }
 
     func webView(_ webView: WKWebView, start urlSchemeHandlerTask: WKURLSchemeTask) {
         guard let url = urlSchemeHandlerTask.request.url else {
@@ -83,7 +95,11 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         let fileURL: URL?
         let mime: String
         if path.hasPrefix("/local/") {
-            let name = String(path.dropFirst("/local/".count))
+            let rawName = String(path.dropFirst("/local/".count))
+            guard let name = Self.safeName(rawName) else {
+                urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 403))
+                return
+            }
             fileURL = Self.musDir.appendingPathComponent(name)
             mime = Self.mime(for: name)
         } else {
@@ -141,7 +157,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // Sin esto el SDK de Spotify no tiene gesto para autoplay en iOS;
         // aun así, construir el Player en un gesto del usuario (ver README).
         config.userContentController.addUserScript(
-            WKUserScript(source: bridgeShim, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            WKUserScript(source: bridgeShim, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController.add(self, name: "musBridge")
 
         webView = WKWebView(frame: view.bounds, configuration: config)
@@ -150,6 +166,17 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         view.addSubview(webView)
 
         player.onMediaCommand = { [weak self] cmd in self?.execMediaCommand(cmd) }
+        player.onEnded = { [weak self] in
+            guard let self else { return }
+            DispatchQueue.main.async {
+                self.webView.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()", completionHandler: nil)
+            }
+        }
+        player.onError = { [weak self] msg in
+            guard let self else { return }
+            let js = "window.__localNativeError && window.__localNativeError(\(jsQuote(msg)))"
+            DispatchQueue.main.async { self.webView.evaluateJavaScript(js, completionHandler: nil) }
+        }
         player.onLocalState = { [weak self] s in self?.push(cacheKey: "localState", value: s) }
         player.onDebug = { [weak self] s in self?.push(cacheKey: "nowPlayingDebug", value: s) }
         downloader.onStatus = { [weak self] id, status in self?.push(cacheKey: "dl:\(id)", value: status) }
@@ -171,17 +198,27 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         })
     }
 
-    private func loadApp(code: String?) {
+    private func loadApp(code: String?, state: String? = nil) {
         var url = URL(string: "musapp://app/index.html")!
-        if let code, !code.isEmpty {
-            url = url.appending(queryItems: [URLQueryItem(name: "code", value: code)])
-        }
+        var items: [URLQueryItem] = []
+        if let code, !code.isEmpty { items.append(URLQueryItem(name: "code", value: code)) }
+        if let state, !state.isEmpty { items.append(URLQueryItem(name: "state", value: state)) }
+        if !items.isEmpty { url = url.appending(queryItems: items) }
         webView.load(URLRequest(url: url))
     }
 
+    private var pendingCache: [String: String] = [:]
+
     private func push(cacheKey: String, value: String) {
+        pendingCache[cacheKey] = value
         let js = "window.__bridgePush && window.__bridgePush(\(jsQuote(cacheKey)), \(jsQuote(value)))"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func replayPending() {
+        for (k, v) in pendingCache { push(cacheKey: k, value: v) }
     }
 
     private func reply(id: Int, value: String?) {
@@ -192,12 +229,18 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
     private func execMediaCommand(_ cmd: String) {
         let js = "window.__mediaCommand && window.__mediaCommand(\(jsQuote(cmd)))"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 
     private func refreshDownloadsCache() {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
-        let audio = names.filter { $0.hasSuffix(".m4a") || $0.hasSuffix(".mp4") || $0.hasSuffix(".webm") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg") }
+        // Solo canciones descargadas: fuera clips de arte (art-*.mp4), portadas cacheadas (art-*.jpg) y keepalive.
+        let audio = names.filter {
+            !$0.hasPrefix("art-") && $0 != "keepalive.wav" &&
+            ($0.hasSuffix(".m4a") || $0.hasSuffix(".webm") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg"))
+        }
         let objs: [[String: Any]] = audio.sorted().map { name in
             let size = (try? FileManager.default.attributesOfItem(atPath: MusSchemeHandler.musDir.appendingPathComponent(name).path)[.size] as? Int) ?? 0
             return ["name": name, "size": size]
@@ -223,11 +266,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private func handleOAuth(_ url: URL) {
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let code = comps?.queryItems?.first { $0.name == "code" }?.value ?? ""
+        let state = comps?.queryItems?.first { $0.name == "state" }?.value ?? ""
         guard !code.isEmpty else { return }
         push(cacheKey: "oauthCode", value: code)
         webView.evaluateJavaScript("window.__spotifyCode && window.__spotifyCode(\(jsQuote(code)))", completionHandler: nil)
-        // Igual que en Android: volver a la app con el código en la URL (boot lo lee sin puente).
-        loadApp(code: code)
+        // Igual que en Android: volver a la app con el código (y state, para verificarlo) en la URL.
+        loadApp(code: code, state: state.isEmpty ? nil : state)
     }
 
     // MARK: WKScriptMessageHandler
@@ -252,9 +296,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
         case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)))
         case "deleteDownload":
-            try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(s(0)))
+            if let safe = MusSchemeHandler.safeName(s(0)) {
+                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(safe))
+            }
             refreshDownloadsCache()
-        case "playLocalFileNative": player.play(fileName: s(0))
+        case "playLocalFileNative":
+            if let safe = MusSchemeHandler.safeName(s(0)) { player.play(fileName: safe) }
         case "pauseLocalNative": player.pause()
         case "resumeLocalNative": player.resume()
         case "seekLocalNative": player.seek(milliseconds: n(0))
@@ -269,6 +316,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     // MARK: WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        // Los push hechos antes de que cargara la página se pierden en el shim:
+        // se repiten aquí (deviceModel, downloads, oauthCode, localState…).
+        push(cacheKey: "deviceModel", value: UIDevice.current.model)
+        refreshDownloadsCache()
+        replayPending()
+    }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.allow); return }

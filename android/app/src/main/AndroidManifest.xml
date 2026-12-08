@@ -33,7 +33,7 @@
             android:exported="true"
             android:label="mus"
             android:launchMode="singleTask"
-            android:screenOrientation="sensorLandscape">
+            android:screenOrientation="unspecified">
 
             <!-- Launcher normal (móvil) y de TV (Fire TV / Android TV) -->
             <intent-filter>
