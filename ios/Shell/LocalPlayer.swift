@@ -25,6 +25,8 @@ final class LocalPlayer: NSObject {
     private var durationSec: TimeInterval = 0
     private var artworkImage: UIImage?
     private var generatingHash: String?
+    private var session: MPNowPlayingSession!
+    private var lastClaimAt: Date = .distantPast
 
     /// Hash estable (djb2) — el `hashValue` de Swift cambia entre ejecuciones
     /// y rompería la caché de clips/portadas entre sesiones.
@@ -36,6 +38,8 @@ final class LocalPlayer: NSObject {
 
     override init() {
         super.init()
+        session = MPNowPlayingSession(players: [player])
+        session.automaticallyPublishesNowPlayingInfo = false
         configureAudioSession()
         configureRemoteCommands()
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
@@ -54,9 +58,21 @@ final class LocalPlayer: NSObject {
 
     // MARK: Sesión de audio
 
-    private func configureAudioSession() {
+    private func configureAudioSession() { claimAudioSession() }
+
+    /// Reclama la sesión de audio `.playback` (sin opciones) y la sesión Now Playing.
+    /// Sin esto, en dispositivo el sistema nunca elige a la app como fuente Now Playing
+    /// y manda la sesión automática del WKWebView ("Spotify Embedded Player").
+    /// WebKit puede volver a agarrar la categoría, por eso se re-afirma (throttle 10 s)
+    /// en cada publicación. NUNCA tocar `playbackState` por KVC: en dispositivo altera
+    /// la elección de la app.
+    private func claimAudioSession() {
+        let now = Date()
+        guard now.timeIntervalSince(lastClaimAt) > 10 else { return }
+        lastClaimAt = now
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
         try? AVAudioSession.sharedInstance().setActive(true)
+        session?.becomeActiveIfPossible(nil)
     }
 
     // MARK: Reproducción local (mismos nombres que el puente Android)
@@ -92,7 +108,6 @@ final class LocalPlayer: NSObject {
         if playing && !isPlayingNow { startedAt = Date() }
         if !playing && isPlayingNow { baseElapsed = elapsedNow(); startedAt = nil }
         isPlayingNow = playing
-        MPNowPlayingInfoCenter.default().playbackState = playing ? .playing : .paused
         pushLocalState()
     }
 
@@ -128,6 +143,7 @@ final class LocalPlayer: NSObject {
     }
 
     func clearMedia() {
+        session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         title = ""; artist = ""; coverRef = ""; artworkImage = nil
     }
@@ -157,14 +173,19 @@ final class LocalPlayer: NSObject {
                 }
             }
         }
+        claimAudioSession()
+        session.nowPlayingInfoCenter.nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     private func refreshElapsed() {
-        guard var info = MPNowPlayingInfoCenter.default().nowPlayingInfo, !title.isEmpty else { return }
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedNow()
-        info[MPNowPlayingInfoPropertyPlaybackRate] = isPlayingNow ? 1.0 : 0.0
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        guard !title.isEmpty else { return }
+        for center in [session.nowPlayingInfoCenter, MPNowPlayingInfoCenter.default()] {
+            guard var info = center.nowPlayingInfo else { continue }
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedNow()
+            info[MPNowPlayingInfoPropertyPlaybackRate] = isPlayingNow ? 1.0 : 0.0
+            center.nowPlayingInfo = info
+        }
     }
 
     // MARK: Arte
@@ -179,11 +200,15 @@ final class LocalPlayer: NSObject {
         }
         guard let url = URL(string: cover) else { publish(); return }
         let dest = MusSchemeHandler.musDir.appendingPathComponent("art-" + Self.stableHash(cover) + ".jpg")
+        let hash = Self.stableHash(cover)
         Task {
             if let data = try? await URLSession.shared.data(from: url).0 {
                 try? data.write(to: dest)
                 if let img = UIImage(data: data) {
-                    await MainActor.run { self.artworkImage = img; self.publish(); self.ensureAnimatedClips() }
+                    await MainActor.run { [weak self] in
+                        guard let self, Self.stableHash(self.coverRef) == hash else { return }
+                        self.artworkImage = img; self.publish(); self.ensureAnimatedClips()
+                    }
                 }
             }
         }
@@ -229,7 +254,11 @@ final class LocalPlayer: NSObject {
     // MARK: Comandos del sistema (Lock Screen / Control Center / auriculares)
 
     private func configureRemoteCommands() {
-        let center = MPRemoteCommandCenter.shared()
+        registerCommands(MPRemoteCommandCenter.shared())
+        registerCommands(session.remoteCommandCenter)
+    }
+
+    private func registerCommands(_ center: MPRemoteCommandCenter) {
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             self?.onMediaCommand?("togglePlayPause"); return .success
         }
