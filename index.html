@@ -1749,6 +1749,7 @@ function pollPlayer(){
     if (r.status === 200 && r.json) {
       localActive = !!(localDeviceId && r.json.device && r.json.device.id === localDeviceId);
       if (!localActive && r.json.device && r.json.device.id !== localDeviceId) window.__preferLocal = false;
+      if (localActive) window.__localBlockAt = 0;
       currentDeviceName = (r.json.device && r.json.device.name) || '';
       curShuffle = !!r.json.shuffle_state; curRepeat = r.json.repeat_state || 'off';
       if (r.json.device && r.json.device.volume_percent != null) currentVolume = r.json.device.volume_percent;
@@ -1868,7 +1869,7 @@ function spotifyControl(role, v){
 }
 function activateSdk(){ try { if (sdkPlayer && sdkPlayer.activateElement) sdkPlayer.activateElement(); } catch (e) {} }
 function transferLocal(){
-  if (!localDeviceId) { toast('Este equipo aún no puede reproducir localmente', 3500, true); return Promise.resolve(false); }
+  if (!localDeviceId) { toast('Este equipo aún no puede reproducir localmente (' + sdkState + ')', 4500, true); return Promise.resolve(false); }
   activateSdk();
   return spotifyApi('/me/player', { method: 'PUT', json: { device_ids: [localDeviceId], play: true } }).then(function(r){
     if (r.status >= 200 && r.status < 300) { window.__preferLocal = true; localActive = true; updateLocalBtn(); toast('Sonando en esta pantalla'); pollSoon(); return true; }
@@ -1917,9 +1918,14 @@ function startSomewhere(){
   if (localDeviceId) return transferLocal();
   if (window.__preferLocal && sdkPlayer) {
     try { sdkPlayer.connect(); } catch (e) {}
-    toast('El reproductor de esta pantalla se esta reconectando…', 3000, true);
-    pollSoon();
-    return Promise.resolve(false);
+    var nowB = Date.now();
+    if (!window.__localBlockAt) window.__localBlockAt = nowB;
+    if (nowB - window.__localBlockAt < 8000) {
+      toast('El reproductor de esta pantalla se esta reconectando…', 3000, true);
+      pollSoon();
+      return Promise.resolve(false);
+    }
+    window.__localBlockAt = 0;
   }
   return findExternalDevice().then(function(d){
     extDevice = d; updateLocalBtn();
@@ -2015,7 +2021,7 @@ function initSdk(){
       });
     } catch (e) { return; }
     sdkPlayer.addListener('ready', function(d){
-      sdkReady = true; sdkState = 'listo'; localDeviceId = d.device_id; updateLocalBtn();
+      sdkReady = true; sdkState = 'listo'; localDeviceId = d.device_id; window.__localBlockAt = 0; updateLocalBtn();
       if (window.__sdkWasLocalPlaying) { window.__sdkWasLocalPlaying = false; try { transferLocal(); } catch (e) {} }
       toast('Este equipo ya puede reproducir audio');
       pollSoon();
