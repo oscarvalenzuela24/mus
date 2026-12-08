@@ -56,6 +56,13 @@ final class LocalPlayer: NSObject {
             guard let self, !self.title.isEmpty else { return }
             self.publish()
         }
+        // Al bloquearse/pasar a segundo plano, WebKit puede recuperar la sesión:
+        // reclamar de nuevo justo en ese momento para que mande la nuestra.
+        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, !self.title.isEmpty else { return }
+            self.lastClaimAt = .distantPast
+            self.publish()
+        }
     }
 
     // MARK: Sesión de audio
@@ -174,14 +181,14 @@ final class LocalPlayer: NSObject {
             }
         }
         claimAudioSession()
+        session.becomeActiveIfPossible(completion: nil)
         session.nowPlayingInfoCenter.nowPlayingInfo = info
-        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         onDebug?("active=\(session.isActive) can=\(session.canBecomeActive) titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category)")
     }
 
     private func refreshElapsed() {
         guard !title.isEmpty else { return }
-        for center in [session.nowPlayingInfoCenter, MPNowPlayingInfoCenter.default()] {
+        for center in [session.nowPlayingInfoCenter] {
             guard var info = center.nowPlayingInfo else { continue }
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedNow()
             info[MPNowPlayingInfoPropertyPlaybackRate] = isPlayingNow ? 1.0 : 0.0

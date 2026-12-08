@@ -391,7 +391,9 @@ html.tv #lines { transition-duration: .35s; }
   transition: opacity .5s, transform .5s, filter .5s; cursor: pointer; text-wrap: balance;
   text-shadow: 0 2px 18px rgba(0,0,0,.5); }
 .l.on { transform: none; opacity: 1; }
-.l.sel { background: rgba(255,255,255,.10); border-radius: 10px; }
+.l.sel { background: rgba(0,0,0,.38); box-shadow: inset 0 0 0 1px rgba(255,255,255,.16); border-radius: 10px; }
+#lyr, .l { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+#app { -webkit-touch-callout: none; }
 .l.d { height: 1.6em; display: flex; align-items: center; }
 .l.d i { width: .36em; height: .36em; border-radius: 50%; background: #fff; margin-right: .32em; opacity: .5; }
 html:not(.lite) .l.d.on i { animation: p 1.5s ease-in-out infinite; }
@@ -2526,8 +2528,13 @@ async function renderDevices(){
   function diagLine(k, v){ var row = document.createElement('div'); var s = document.createElement('span'); s.textContent = k; var b = document.createElement('b'); b.textContent = v; row.appendChild(s); row.appendChild(b); diag.appendChild(row); }
   diagLine('WebView / Chrome', chromeM ? chromeM[1] : '—');
   diagLine('Contexto seguro', window.isSecureContext ? 'sí' : 'no');
-  diagLine('Widevine (audio)', eme.ok ? 'sí (' + eme.why + ')' : 'no (' + eme.why + ')');
-  diagLine('Códecs MSE', (function(){ var tests = [['AAC', 'audio/mp4;codecs="mp4a.40.2"'], ['HE-AAC', 'audio/mp4;codecs="mp4a.40.5"'], ['Opus/WebM', 'audio/webm;codecs="opus"'], ['Vorbis/WebM', 'audio/webm;codecs="vorbis"'], ['Opus/OGG', 'audio/ogg;codecs="opus"']]; var ok = []; tests.forEach(function(t){ try { if (window.MediaSource && MediaSource.isTypeSupported(t[1])) ok.push(t[0]); } catch (e) {} }); return ok.length ? ok.join(' · ') : 'ninguno'; })());
+  if (window.__musIOS) {
+    diagLine('DRM (audio)', 'FairPlay (iOS)');
+    diagLine('Códecs MSE', '— (iOS)');
+  } else {
+    diagLine('Widevine (audio)', eme.ok ? 'sí (' + eme.why + ')' : 'no (' + eme.why + ')');
+    diagLine('Códecs MSE', (function(){ var tests = [['AAC', 'audio/mp4;codecs="mp4a.40.2"'], ['HE-AAC', 'audio/mp4;codecs="mp4a.40.5"'], ['Opus/WebM', 'audio/webm;codecs="opus"'], ['Vorbis/WebM', 'audio/webm;codecs="vorbis"'], ['Opus/OGG', 'audio/ogg;codecs="opus"']]; var ok = []; tests.forEach(function(t){ try { if (window.MediaSource && MediaSource.isTypeSupported(t[1])) ok.push(t[0]); } catch (e) {} }); return ok.length ? ok.join(' · ') : 'ninguno'; })());
+  }
   diagLine('Reproductor local', (sdkReady ? 'listo' : 'no listo (' + (!eme.ok ? 'sin Widevine' : sdkState) + ')') + (fbCount ? ' · rescates YT: ' + fbCount : ''));
   diagLine('Último error SDK', lastSdkError || 'ninguno');
   diagLine('Último intento de login', (function(){ try { return localStorage.getItem('sp_login_error') || 'ninguno'; } catch (e) { return 'ninguno'; } })());
