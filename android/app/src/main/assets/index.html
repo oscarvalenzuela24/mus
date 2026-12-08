@@ -658,7 +658,9 @@ const ORIGIN = window.__musIOS ? 'musapp://app' : 'https://appassets.androidplat
 const UA = navigator.userAgent || '';
 const TV_NATIVE = !!(window.NativeBridge && NativeBridge.isTv && NativeBridge.isTv());
 if (window.__musIOS) document.documentElement.classList.add('ios');
-const TV = TV_NATIVE || /TV|AFT|Fire|BRAVIA|Android TV|Google TV/i.test(UA);
+window.__musTizen = !!(window.tizen || /Tizen|SMART-TV|SamsungBrowser/i.test(UA));
+if (window.__musTizen) document.documentElement.classList.add('tv');
+const TV = TV_NATIVE || /TV|AFT|Fire|BRAVIA|Android TV|Google TV|Tizen|SMART-TV|SamsungBrowser/i.test(UA);
 const GPU = (function(){ try { var c = document.createElement('canvas'); var gl = c.getContext('webgl2') || c.getContext('webgl'); if (!gl) return ''; var ext = gl.getExtension('WEBGL_debug_renderer_info'); return ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : ''; } catch (e) { return ''; } })();
 const WEAK_GPU = /Mali-T|Mali-G31|Mali-G52|PowerVR|Adreno [34]\d\d/i.test(GPU);
 const LITE = TV || WEAK_GPU || (navigator.hardwareConcurrency || 8) <= 2 || (navigator.deviceMemory && navigator.deviceMemory <= 2);
@@ -1270,6 +1272,9 @@ function hasNative(){ return !!(window.NativeBridge && NativeBridge.openAuth); }
 function spotifyRedirect(){
   // iOS (shell WKWebView): redirect propio mus://callback (registrarlo en el dashboard).
   if (window.__musIOS) return 'mus://callback';
+  // Samsung Tizen: la app servida por HTTPS usa su propia URL como redirect
+  // (registrarla en el dashboard de Spotify); ver tizen/README.md.
+  if (window.__musTizen) return location.origin + location.pathname;
   // En el WebView de la app el redirect válido es siempre el nativo: si el puente no
   // estuviera disponible en ese instante, devolver la URL https no registrada daría 400.
   if (hasNative() || location.host === 'appassets.androidplatform.net') return SP.nativeRedirect;
@@ -2598,6 +2603,9 @@ async function renderDevices(){
   if (window.__musIOS) {
     diagLine('DRM (audio)', 'FairPlay (iOS)');
     diagLine('Códecs MSE', '— (iOS)');
+  } else if (window.__musTizen) {
+    diagLine('DRM (audio)', eme.ok ? 'sí (' + eme.why + ')' : 'no (' + eme.why + ')');
+    diagLine('Códecs MSE', (function(){ var tests = [['AAC', 'audio/mp4;codecs="mp4a.40.2"'], ['HE-AAC', 'audio/mp4;codecs="mp4a.40.5"'], ['Opus/WebM', 'audio/webm;codecs="opus"'], ['Vorbis/WebM', 'audio/webm;codecs="vorbis"'], ['Opus/OGG', 'audio/ogg;codecs="opus"']]; var ok = []; tests.forEach(function(t){ try { if (window.MediaSource && MediaSource.isTypeSupported(t[1])) ok.push(t[0]); } catch (e) {} }); return ok.length ? ok.join(' · ') : 'ninguno'; })());
   } else {
     diagLine('Widevine (audio)', eme.ok ? 'sí (' + eme.why + ')' : 'no (' + eme.why + ')');
     diagLine('Códecs MSE', (function(){ var tests = [['AAC', 'audio/mp4;codecs="mp4a.40.2"'], ['HE-AAC', 'audio/mp4;codecs="mp4a.40.5"'], ['Opus/WebM', 'audio/webm;codecs="opus"'], ['Vorbis/WebM', 'audio/webm;codecs="vorbis"'], ['Opus/OGG', 'audio/ogg;codecs="opus"']]; var ok = []; tests.forEach(function(t){ try { if (window.MediaSource && MediaSource.isTypeSupported(t[1])) ok.push(t[0]); } catch (e) {} }); return ok.length ? ok.join(' · ') : 'ninguno'; })());

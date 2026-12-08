@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=1920, initial-scale=1.0">
+<title>mus</title>
+<style>
+  html,body{margin:0;height:100%;background:#050608;overflow:hidden}
+  #mus{position:fixed;inset:0;width:100%;height:100%;border:0}
+  #err{position:fixed;inset:0;display:none;place-items:center;color:#fff;background:#050608;
+       font:500 20px system-ui,sans-serif;text-align:center;padding:24px}
+</style>
+</head>
+<body>
+<iframe id="mus" allowfullscreen allow="encrypted-media; autoplay; fullscreen"></iframe>
+<div id="err">No se pudo abrir mus. Revisa tu conexión a internet.</div>
+<script>
+  // Carcasa Tizen: la UI real (index.html de mus) se sirve por HTTPS desde un
+  // host compatible (ver README.md). Como app empaquetada corre en file://
+  // sin contexto seguro y el SDK de Spotify no puede sonar ahí.
+  var MUS_URL = "https://MUS_HOST/index.html";
+  var f = document.getElementById('mus');
+  f.src = MUS_URL;
+  f.onerror = function(){ document.getElementById('err').style.display = 'grid'; };
+</script>
+</body>
+</html>
