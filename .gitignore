@@ -12,6 +12,16 @@ ios/DerivedData/
 *.xcuserstate
 xcuserdata/
 
+# Paquetes generados (se reconstruyen con tizen/build-*.sh)
+mus-debug.apk
+mus-local.wgt
+mus-tizen.wgt
+
+__pycache__/
+*.pyc
+*.ipa
+Payload/
+
 # Sistema
 .DS_Store
 Thumbs.db

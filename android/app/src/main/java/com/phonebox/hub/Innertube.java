@@ -307,6 +307,8 @@ final class Innertube {
 
     static void download(AudioTrack t, File out) throws Exception {
         final int CHUNK = 1024 * 1024;
+        final long MAX_BYTES = 250L * 1024 * 1024;
+        final long deadline = System.currentTimeMillis() + 10 * 60 * 1000L;
         long written = 0;
         long expected = -1;
         boolean done = false;
@@ -351,6 +353,8 @@ final class Innertube {
                     while ((n = in.read(buf)) > 0) {
                         fos.write(buf, 0, n);
                         written += n;
+                        if (written > MAX_BYTES) throw new Exception("descarga demasiado grande");
+                        if (System.currentTimeMillis() > deadline) throw new Exception("descarga excedio el tiempo");
                     }
                     if (code == 200) rangeEnd = true;
                     else if (written - before < CHUNK) rangeEnd = true;
@@ -375,31 +379,37 @@ final class Innertube {
 
     private static String httpGet(String url, Map<String, String> headers) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(30000);
-        for (Map.Entry<String, String> e : headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
-        int code = c.getResponseCode();
-        String body = readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
-        c.disconnect();
-        if (code < 200 || code >= 300) throw new Exception("HTTP " + code + " en " + url);
-        return body;
+        try {
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            for (Map.Entry<String, String> e : headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
+            int code = c.getResponseCode();
+            String body = readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
+            if (code < 200 || code >= 300) throw new Exception("HTTP " + code + " en " + url);
+            return body;
+        } finally {
+            c.disconnect();
+        }
     }
 
     private static String httpPost(String url, String json, Map<String, String> headers) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setRequestMethod("POST");
-        c.setDoOutput(true);
-        c.setConnectTimeout(15000);
-        c.setReadTimeout(30000);
-        for (Map.Entry<String, String> e : headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
-        OutputStream os = c.getOutputStream();
-        os.write(json.getBytes(StandardCharsets.UTF_8));
-        os.close();
-        int code = c.getResponseCode();
-        String body = readAll(code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream());
-        c.disconnect();
-        if (code < 200 || code >= 300) throw new Exception("HTTP " + code + " en player");
-        return body;
+        try {
+            c.setRequestMethod("POST");
+            c.setDoOutput(true);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            for (Map.Entry<String, String> e : headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
+            OutputStream os = c.getOutputStream();
+            os.write(json.getBytes(StandardCharsets.UTF_8));
+            os.close();
+            int code = c.getResponseCode();
+            String body = readAll(code >= 200 && code < 200 + 100 ? c.getInputStream() : c.getErrorStream());
+            if (code < 200 || code >= 300) throw new Exception("HTTP " + code + " en player");
+            return body;
+        } finally {
+            c.disconnect();
+        }
     }
 
     private static String readAll(InputStream in) throws Exception {
@@ -407,9 +417,17 @@ final class Innertube {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
-        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-        in.close();
-        return bos.toString("UTF-8");
+        long total = 0;
+        try {
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > 5 * 1024 * 1024) throw new Exception("respuesta demasiado grande");
+                bos.write(buf, 0, n);
+            }
+            return bos.toString("UTF-8");
+        } finally {
+            in.close();
+        }
     }
 
     static String extForMime(String mime) {

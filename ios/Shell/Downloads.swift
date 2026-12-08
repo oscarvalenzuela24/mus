@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 // Descargas YouTube (Innertube) en iOS — port fiel de Innertube.java:
 // clientes VISIONOS/ANDROID_VR/TVHTML5 con visitorData de sw.js_data,
@@ -8,6 +9,10 @@ final class DownloadManager {
     var onStatus: ((Int, String) -> Void)?
     var onSearchResult: ((Int, String) -> Void)?
     var onChanged: (() -> Void)?
+    private var cancelledIDs: Set<Int> = []
+    private let cancelLock = NSLock()
+    func cancelDownload(id: Int) { cancelLock.lock(); cancelledIDs.insert(id); cancelLock.unlock() }
+    func isCancelled(id: Int) -> Bool { cancelLock.lock(); defer { cancelLock.unlock() }; return cancelledIDs.contains(id) }
 
     private func sanitize(_ base: String) -> String {
         let bad = CharacterSet(charactersIn: "/\\:?*\"<>|")
@@ -16,11 +21,12 @@ final class DownloadManager {
         return cleaned.isEmpty ? "mus" : cleaned
     }
 
-    func saveFile(name: String, base64: String) {
-        guard let data = Data(base64Encoded: base64),
-              let safe = MusSchemeHandler.safeName(name) else { return }
+    @discardableResult func saveFile(name: String, base64: String) -> Bool {
+        guard let data = Data(base64Encoded: base64), data.count <= 2 * 1024 * 1024,
+              let safe = MusSchemeHandler.safeName(name),
+              safe.lowercased().hasSuffix(".jpg") || safe.lowercased().hasSuffix(".jpeg") else { return false }
         let dest = MusSchemeHandler.musDir.appendingPathComponent(safe)
-        try? data.write(to: dest)
+        return (try? data.write(to: dest, options: .atomic)) != nil
     }
 
     func search(query: String, id: Int) {
@@ -35,15 +41,26 @@ final class DownloadManager {
     }
 
     func download(videoId: String, baseName: String, id: Int) {
+        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "mus-download-\(id)") { [weak self] in
+            self?.cancelDownload(id: id)
+        }
         let base = sanitize(baseName)
         DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                if bgTask != .invalid {
+                    DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(bgTask) }
+                }
+            }
             self?.onStatus?(id, "working")
             var outURL: URL?
             do {
                 let t = try Innertube.resolveAudio(videoId: videoId)
                 let out = MusSchemeHandler.musDir.appendingPathComponent(base + Innertube.ext(t.mime))
-                outURL = out
-                try Innertube.download(t, to: out)
+                let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + Innertube.ext(t.mime))
+                outURL = part
+                try Innertube.download(t, to: part, shouldCancel: { [weak self] in self?.isCancelled(id: id) == true })
+                if FileManager.default.fileExists(atPath: out.path) { try FileManager.default.removeItem(at: out) }
+                try FileManager.default.moveItem(at: part, to: out)
                 self?.onStatus?(id, "done:" + out.lastPathComponent)
                 self?.onChanged?()
             } catch {
@@ -61,6 +78,7 @@ enum Innertube {
     private static let apiKey = "AIzaSyAO_FJ2SlqU8QSTEHLGCilw_Y9_11qcW8s"
     private static let webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
     private static var visitorDataCache: String?
+    private static let visitorLock = NSLock()
 
     struct Cfg {
         let name, version, ua, origin: String?
@@ -138,6 +156,8 @@ enum Innertube {
     // MARK: visitorData
 
     static func ensureVisitorData() throws -> String {
+        visitorLock.lock()
+        defer { visitorLock.unlock() }
         if let v = visitorDataCache { return v }
         let body = try httpGet("https://www.youtube.com/sw.js_data", ["User-Agent": webUA])
         guard let s = body.firstIndex(where: { $0 == "{" || $0 == "[" }) else { throw err("sw.js_data sin JSON") }
@@ -149,11 +169,12 @@ enum Innertube {
         return vd
     }
 
-    private static func findVisitorData(_ el: Any) -> String? {
+    private static func findVisitorData(_ el: Any, depth: Int = 0) -> String? {
+        if depth > 64 { return nil }
         if let arr = el as? [Any] {
-            for x in arr { if let r = findVisitorData(x) { return r } }
+            for x in arr { if let r = findVisitorData(x, depth: depth + 1) { return r } }
         } else if let dict = el as? [String: Any] {
-            for (_, v) in dict { if let r = findVisitorData(v) { return r } }
+            for (_, v) in dict { if let r = findVisitorData(v, depth: depth + 1) { return r } }
         } else if let s = el as? String {
             if s.hasPrefix("Cg"), s.count >= 42,
                s.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" || $0 == "%" || $0 == "-" }) { return s }
@@ -194,7 +215,8 @@ enum Innertube {
         return String(data: outData, encoding: .utf8) ?? "[]"
     }
 
-    private static func collectVideos(_ el: Any, into out: inout [[String: Any]], limit: Int) {
+    private static func collectVideos(_ el: Any, into out: inout [[String: Any]], limit: Int, depth: Int = 0) {
+        if depth > 64 { return }
         if out.count >= limit { return }
         if let dict = el as? [String: Any] {
             if let vr = dict["videoRenderer"] as? [String: Any] ?? dict["compactVideoRenderer"] as? [String: Any] {
@@ -209,9 +231,9 @@ enum Innertube {
                 }
                 return
             }
-            for (_, v) in dict { collectVideos(v, into: &out, limit: limit); if out.count >= limit { return } }
+            for (_, v) in dict { collectVideos(v, into: &out, limit: limit, depth: depth + 1); if out.count >= limit { return } }
         } else if let arr = el as? [Any] {
-            for x in arr { collectVideos(x, into: &out, limit: limit); if out.count >= limit { return } }
+            for x in arr { collectVideos(x, into: &out, limit: limit, depth: depth + 1); if out.count >= limit { return } }
         }
     }
 
@@ -291,7 +313,7 @@ enum Innertube {
                     lastError = error
                 }
             }
-            if attempt == 0 { visitorDataCache = nil }
+            if attempt == 0 { visitorLock.lock(); visitorDataCache = nil; visitorLock.unlock() }
         }
         throw lastError ?? err("ningún cliente Innertube respondió")
     }
@@ -310,15 +332,18 @@ enum Innertube {
         return a.bitrate > b.bitrate
     }
 
-    static func download(_ t: AudioTrack, to out: URL) throws {
+    static func download(_ t: AudioTrack, to out: URL, shouldCancel: (() -> Bool)? = nil) throws {
         let chunk = 1024 * 1024
         var written = 0
         var expected = -1
+        let downloadDeadline = Date().addingTimeInterval(600)
+        let maxBytes = 250 * 1024 * 1024
         if FileManager.default.fileExists(atPath: out.path) { try FileManager.default.removeItem(at: out) }
         FileManager.default.createFile(atPath: out.path, contents: nil)
         let handle = try FileHandle(forWritingTo: out)
         defer { try? handle.close() }
         while true {
+            if shouldCancel?() == true { throw err("cancelled") }
             guard let url = URL(string: t.url) else { throw err("URL inválida") }
             var req = URLRequest(url: url, timeoutInterval: 60)
             for (k, v) in t.headers { req.setValue(v, forHTTPHeaderField: k) }
@@ -346,12 +371,20 @@ enum Innertube {
                     if attempt < 3 { Thread.sleep(forTimeInterval: 0.6); continue chunkFetch }
                     throw err("sin respuesta")
                 }
+                if r.0 != 200 && r.0 != 206 && r.0 != 416 && attempt < 3 && (r.0 == 403 || r.0 == 429 || r.0 >= 500) {
+                    Thread.sleep(forTimeInterval: 0.6)
+                    continue chunkFetch
+                }
                 code = r.0; data = r.1; resp = r.2
                 break chunkFetch
             }
             if code == 416 { break }
             guard code == 200 || code == 206 else { throw err("HTTP \(code) al descargar") }
-            if code == 200, written > 0 { throw err("HTTP 200 inesperado tras el primer chunk") }
+            if code == 200, written > 0 {
+                try handle.truncate(atOffset: 0)
+                written = 0
+                expected = -1
+            }
             if let cr = resp?.value(forHTTPHeaderField: "Content-Range"), let slash = cr.lastIndex(of: "/") {
                 expected = Int(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) ?? expected
             }
@@ -360,6 +393,8 @@ enum Innertube {
             }
             if !data.isEmpty { try handle.write(contentsOf: data) }
             written += data.count
+            if written > maxBytes { throw err("descarga demasiado grande") }
+            if Date() > downloadDeadline { throw err("descarga excedio el tiempo") }
             if code == 200 { break }
             if data.count < chunk { break }
         }

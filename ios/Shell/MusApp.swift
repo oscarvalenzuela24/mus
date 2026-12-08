@@ -10,6 +10,9 @@ struct MusApp: App {
         WindowGroup {
             WebShellView()
                 .ignoresSafeArea()
+                .onOpenURL { url in
+                    WKWebViewController.shared?.handleOAuth(url)
+                }
         }
     }
 }

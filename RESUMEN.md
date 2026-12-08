@@ -3946,7 +3946,7 @@ import java.util.regex.Pattern;
  */
 final class Innertube {
 
-    private static final String API_KEY = "AIzaSyAO_FJ2SlqU8QSTEHLGCilw_Y9_11qcW8s";
+    private static final String API_KEY = "[CLAVE INNERTUBE: restringir/rotar en Google Cloud]";
     private static final String WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
     private static final Pattern VISITOR_RE = Pattern.compile("Cg[A-Za-z0-9_%-]{40,}");
 

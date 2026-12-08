@@ -26,7 +26,9 @@ enum ArtworkVideoMaker {
         }
         guard let cgImage = norm.cgImage else { return }
 
-        guard let writer = try? AVAssetWriter(outputURL: out, fileType: .mp4) else { return }
+        let tmpOut = out.deletingPathExtension().appendingExtension("tmp.mp4")
+        try? fm.removeItem(at: tmpOut)
+        guard let writer = try? AVAssetWriter(outputURL: tmpOut, fileType: .mp4) else { return }
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: size.width,
@@ -54,8 +56,16 @@ enum ArtworkVideoMaker {
         var fillW = size.width, fillH = size.height
         if aspect > targetAspect { fillW = fillH * aspect } else { fillH = fillW / aspect }
 
+        var framesWritten = 0
+        var abortRender = false
         for f in 0..<frames {
-            while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.002) }
+            var waitTicks = 0
+            while !input.isReadyForMoreMediaData {
+                waitTicks += 1
+                if waitTicks > 1000 || writer.status != .writing { abortRender = true; break }
+                Thread.sleep(forTimeInterval: 0.002)
+            }
+            if abortRender { break }
             let phase = Double(f) / Double(frames)
             let zoom = 1.0 + 0.08 * (0.5 - 0.5 * cos(2 * Double.pi * phase))
             let drawW = fillW * CGFloat(zoom), drawH = fillH * CGFloat(zoom)
@@ -76,12 +86,17 @@ enum ArtworkVideoMaker {
             ctx.translateBy(x: 0, y: size.height)
             ctx.scaleBy(x: 1, y: -1)
             ctx.draw(cgImage, in: rect)
-            _ = adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(f), timescale: Int32(fps)))
+            if adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(f), timescale: Int32(fps))) { framesWritten += 1 }
         }
         input.markAsFinished()
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting { sem.signal() }
-        sem.wait()
-        if writer.status != .completed { try? fm.removeItem(at: out) }
+        _ = sem.wait(timeout: .now() + 10)
+        if writer.status == .completed && framesWritten == frames && !abortRender {
+            try? fm.removeItem(at: out)
+            try? fm.moveItem(at: tmpOut, to: out)
+        } else {
+            try? fm.removeItem(at: tmpOut)
+        }
     }
 }

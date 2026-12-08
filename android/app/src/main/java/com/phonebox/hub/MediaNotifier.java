@@ -34,7 +34,7 @@ final class MediaNotifier {
     private static final String CHANNEL_ID = "mus_playback";
     private static final String ACTION_CMD = "com.phonebox.hub.MEDIA_CMD";
     private static final int NOTIF_ID = 1001;
-    static Notification latestNotification;
+    static volatile Notification latestNotification;
 
     private final MainActivity activity;
     private final NotificationManager nm;
@@ -185,6 +185,7 @@ final class MediaNotifier {
                 if (name.contains("/") || name.contains("..")) return null;
                 File f = new File(activity.musDir(), name);
                 if (!f.exists()) return null;
+                if (!new File(activity.musDir().getCanonicalPath()).equals(f.getCanonicalFile().getParentFile())) return null;
                 in = new FileInputStream(f);
             } else {
                 return null;
@@ -192,7 +193,12 @@ final class MediaNotifier {
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
-            while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            long totalRead = 0;
+            while ((n = in.read(buf)) > 0) {
+                totalRead += n;
+                if (totalRead > 2 * 1024 * 1024) { in.close(); return null; }
+                bos.write(buf, 0, n);
+            }
             in.close();
             byte[] bytes = bos.toByteArray();
             BitmapFactory.Options bounds = new BitmapFactory.Options();

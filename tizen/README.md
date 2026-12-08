@@ -40,6 +40,16 @@ Tizen Studio → Certificate Manager (cuenta Samsung gratis).
 
 ## Login en modo local
 
+Ruta real en la TV (file://): al pulsar **Conectar** en Tizen se abre el
+panel QR (`spotifyLoginCode`): el teléfono completa el login de Spotify con
+redirect `http://127.0.0.1:8766/callback` (registrado en el dashboard) y el
+`code=` de la dirección de error se pega en la TV. Alternativa en la misma
+red: botón **Tomar sesión de la PC** (one-shot LAN en la PC). El overlay con
+iframe de Spotify no sirve como camino feliz: el clic de "Agree" no puede
+sintetizarse dentro de un documento cross-origin y enfocar el iframe deja
+sordo al control remoto del padre; el fallback a pantalla completa cae en
+el loopback de la propia TV. Esas rutas quedan solo como código residual.
+
 La versión local usa `mus://callback` como redirect (registrarlo en el
 dashboard de Spotify). Spotify todavía acepta esquemas personalizados en
 proyectos anteriores a abril 2025, pero reportes recientes muestran
@@ -51,6 +61,34 @@ proyectos anteriores a abril 2025, pero reportes recientes muestran
 - **Host HTTPS local** (tu PC): `mus-tizen.wgt` con tu PC sirviendo HTTPS
   válido en la red de casa. Sin subir nada a internet, pero con certificado
   confiable por la TV.
+
+### Sesión LAN desde la PC (one-shot, con el servidor del repo)
+
+`scripts/mus-token-server.py` entrega la sesión guardada en la PC
+(en `/tmp/opencode/spotify-tokens.json` por defecto) **una sola vez**:
+no sirve nada hasta pulsar Enter en la PC, expira a los 120 s y se apaga
+tras la entrega. Sirve solo `access_token`/`refresh_token`/`expires_in`.
+
+```bash
+python3 scripts/mus-token-server.py --keepalive-seconds 1800   # escucha y espera el Enter
+# En la TV: mus > Conectar > Tomar sesion de la PC, y en la PC pulsa Enter.
+```
+
+Con `--keepalive-seconds`, tras entregar el servidor acepta solo
+actualizaciones del par ya entregado (`/mus-update.json`, IPs privadas) y
+persiste el archivo: como Spotify rota el `refresh_token` en cada
+refresco, mus en la TV empuja el par nuevo y el archivo de la PC nunca
+queda con un refresh muerto. Sin esa bandera, el servidor se apaga tras
+la entrega (one-shot clasico) y la copia de la PC puede morir si la TV
+refresca primero.
+
+El cliente (`takeLanSession` en `index.html`) apunta a
+`http://192.168.3.193:18766/mus-token.json`, con timeout de 4 s por intento
+y exige `refresh_token`. No usar el prototipo viejo de `/tmp` (servia
+siempre y con flag persistente).
+
+> El `mus-tizen.wgt` viejo de la raiz se elimino: traia el paquete invalido
+> `mus.phonebox` (12 caracteres). Regeneralo con `tizen/build-wgt.sh <host>`.
 
 ## Qué probar primero (en este orden)
 

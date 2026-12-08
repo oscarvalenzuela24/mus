@@ -35,7 +35,7 @@ if (!window.NativeBridge) {
     deviceModel: function(){ return __cache.deviceModel || 'iPhone'; },
     openAuth: function(u){ call('openAuth', [u]); },
     clearHistory: function(){ call('clearHistory'); },
-    consumeCode: function(){ return __cache.oauthCode || ''; },
+    consumeCode: function(){ var v = __cache.oauthCode || ''; __cache.oauthCode = ''; return v; },
     setKeepAwake: function(on){ call('setKeepAwake', [on ? 1 : 0]); },
     setFullscreen: function(f){ call('setFullscreen', [f ? 1 : 0]); },
     setPanelOpen: function(o){ call('setPanelOpen', [o ? 1 : 0]); },
@@ -94,6 +94,7 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         let path = url.path
         let fileURL: URL?
         let mime: String
+        var isIndex = false
         if path.hasPrefix("/local/") {
             let rawName = String(path.dropFirst("/local/".count))
             guard let name = Self.safeName(rawName) else {
@@ -102,16 +103,31 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             fileURL = Self.musDir.appendingPathComponent(name)
             mime = Self.mime(for: name)
-        } else {
+        } else if path == "/" || path.hasSuffix("/index.html") {
             fileURL = Bundle.main.url(forResource: "index", withExtension: "html")
             mime = "text/html; charset=utf-8"
+            isIndex = true
+        } else if path.hasSuffix("favicon.ico") {
+            if let resp = HTTPURLResponse(url: url, statusCode: 204, httpVersion: "HTTP/1.1", headerFields: ["Content-Length": "0"]) {
+                urlSchemeHandlerTask.didReceive(resp)
+                urlSchemeHandlerTask.didReceive(Data())
+                urlSchemeHandlerTask.didFinish()
+            }
+            return
+        } else {
+            urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 404))
+            return
         }
         guard let fileURL, let data = try? Data(contentsOf: fileURL) else {
             urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 404))
             return
         }
-        let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
-                                   headerFields: ["Content-Type": mime, "Content-Length": "\(data.count)"])!
+        var headers = ["Content-Type": mime, "Content-Length": "\(data.count)", "X-Content-Type-Options": "nosniff"]
+        if isIndex { headers["Cache-Control"] = "no-cache" }
+        guard let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) else {
+            urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 500))
+            return
+        }
         urlSchemeHandlerTask.didReceive(resp)
         urlSchemeHandlerTask.didReceive(data)
         urlSchemeHandlerTask.didFinish()
@@ -127,6 +143,10 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         if p.hasSuffix(".ogg") { return "audio/ogg" }
         if p.hasSuffix(".jpg") || p.hasSuffix(".jpeg") { return "image/jpeg" }
         if p.hasSuffix(".png") { return "image/png" }
+        if p.hasSuffix(".wav") { return "audio/wav" }
+        if p.hasSuffix(".webp") { return "image/webp" }
+        if p.hasSuffix(".gif") { return "image/gif" }
+        if p.hasSuffix(".svg") { return "image/svg+xml" }
         return "application/octet-stream"
     }
 }
@@ -138,6 +158,9 @@ struct WebShellView: UIViewControllerRepresentable {
         WKWebViewController()
     }
     func updateUIViewController(_ uiViewController: WKWebViewController, context: Context) {}
+    static func dismantleUIViewController(_ uiViewController: WKWebViewController, coordinator: ()) {
+        uiViewController.teardownBridge()
+    }
 }
 
 final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate {
@@ -146,14 +169,17 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private let player = LocalPlayer()
     private let downloader = DownloadManager()
     private var authSession: ASWebAuthenticationSession?
+    static weak var shared: WKWebViewController?
 
     override func viewDidLoad() {
         super.viewDidLoad()
+        WKWebViewController.shared = self
         let config = WKWebViewConfiguration()
         config.setURLSchemeHandler(scheme, forURLScheme: "musapp")
         config.websiteDataStore = .default() // localStorage persistente (tokens mus)
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        config.dataDetectorTypes = []
         // Sin esto el SDK de Spotify no tiene gesto para autoplay en iOS;
         // aun así, construir el Player en un gesto del usuario (ver README).
         config.userContentController.addUserScript(
@@ -187,6 +213,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         loadApp(code: nil)
     }
 
+    func teardownBridge() {
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "musBridge")
+    }
+
+    deinit {
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "musBridge")
+    }
+
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
         coordinator.animate(alongsideTransition: { [weak self] _ in
@@ -208,12 +242,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private var pendingCache: [String: String] = [:]
+    private var lastRecoverAt: Date = .distantPast
 
     private func push(cacheKey: String, value: String) {
-        pendingCache[cacheKey] = value
-        let js = "window.__bridgePush && window.__bridgePush(\(jsQuote(cacheKey)), \(jsQuote(value)))"
         DispatchQueue.main.async { [weak self] in
-            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+            guard let self else { return }
+            self.pendingCache[cacheKey] = value
+            let js = "window.__bridgePush && window.__bridgePush(\(jsQuote(cacheKey)), \(jsQuote(value)))"
+            self.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
     }
 
@@ -238,7 +274,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
         // Solo canciones descargadas: fuera clips de arte (art-*.mp4), portadas cacheadas (art-*.jpg) y keepalive.
         let audio = names.filter {
-            !$0.hasPrefix("art-") && $0 != "keepalive.wav" &&
+            !$0.hasPrefix("art-") && $0 != "keepalive.wav" && !$0.contains(".part") &&
             ($0.hasSuffix(".m4a") || $0.hasSuffix(".webm") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg"))
         }
         let objs: [[String: Any]] = audio.sorted().map { name in
@@ -252,31 +288,38 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     // MARK: Login Spotify (ASWebAuthenticationSession, callback mus://)
 
     private func openAuth(urlString: String) {
-        guard let url = URL(string: urlString) else { return }
+        guard authSession == nil, let url = URL(string: urlString) else { return }
         let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "mus") { [weak self] callback, error in
-            guard let self else { return }
-            if let callback { handleOAuth(callback) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.authSession = nil
+                if let callback { self.handleOAuth(callback) }
+            }
         }
         session.presentationContextProvider = self
         session.prefersEphemeralWebBrowserSession = false
         authSession = session
-        session.start()
+        if !session.start() { authSession = nil }
     }
 
-    private func handleOAuth(_ url: URL) {
+    func handleOAuth(_ url: URL) {
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let code = comps?.queryItems?.first { $0.name == "code" }?.value ?? ""
         let state = comps?.queryItems?.first { $0.name == "state" }?.value ?? ""
         guard !code.isEmpty else { return }
         push(cacheKey: "oauthCode", value: code)
-        webView.evaluateJavaScript("window.__spotifyCode && window.__spotifyCode(\(jsQuote(code)))", completionHandler: nil)
-        // Igual que en Android: volver a la app con el código (y state, para verificarlo) en la URL.
-        loadApp(code: code, state: state.isEmpty ? nil : state)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let wv = self.webView else { return }
+            wv.evaluateJavaScript("window.__spotifyCode && window.__spotifyCode(\(jsQuote(code)),\(jsQuote(state)))", completionHandler: nil)
+        }
     }
 
     // MARK: WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.frameInfo.isMainFrame,
+              message.frameInfo.securityOrigin.scheme == "musapp",
+              message.frameInfo.securityOrigin.host == "app" else { return }
         guard let body = message.body as? [String: Any],
               let m = body["m"] as? String else { return }
         let id = body["id"] as? Int ?? 0
@@ -286,11 +329,18 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
         switch m {
         case "openAuth": openAuth(urlString: s(0))
+        case "consumeCode": pendingCache.removeValue(forKey: "oauthCode")
+        case "clearCookies":
+            WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
+                for c in cookies where c.domain.contains("spotify") {
+                    WKWebsiteDataStore.default().httpCookieStore.delete(c) {}
+                }
+            }
         case "clearHistory": break // WKWebView no expone clearHistory público; el ?code= ya se limpió en JS
         case "setKeepAwake": UIApplication.shared.isIdleTimerDisabled = n(0) > 0
         case "setFullscreen", "setPanelOpen", "showKeyboard", "hideKeyboard": break // iOS gestiona teclado/sistema
         case "openExternal":
-            if let u = URL(string: s(0)) { UIApplication.shared.open(u) }
+            if let u = URL(string: s(0)), let sch = u.scheme, (sch == "http" || sch == "https") { UIApplication.shared.open(u) }
         case "listDownloads": refreshDownloadsCache()
         case "saveFile": downloader.saveFile(name: s(0), base64: s(1))
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
@@ -325,9 +375,27 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         replayPending()
     }
 
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { recoverWebContent() }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if webView.url == nil { recoverWebContent() }
+    }
+    func webView(_ webView: WKWebView, webContentProcessDidTerminate _: WKWebView) { recoverWebContent() }
+
+    private func recoverWebContent() {
+        let now = Date()
+        guard now.timeIntervalSince(lastRecoverAt) > 5 else { return }
+        lastRecoverAt = now
+        loadApp(code: nil)
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.allow); return }
         if url.scheme == "mus" { handleOAuth(url); decisionHandler(.cancel); return }
+        if navigationAction.targetFrame?.isMainFrame ?? true, url.scheme != "musapp" {
+            if url.scheme == "http" || url.scheme == "https" { UIApplication.shared.open(url) }
+            decisionHandler(.cancel)
+            return
+        }
         decisionHandler(.allow)
     }
 }

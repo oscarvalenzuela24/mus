@@ -15,6 +15,7 @@
 #   4. tizen install -n mus-local.wgt -t <device>
 set -euo pipefail
 cd "$(dirname "$0")"
+TIZEN_DIR="$(pwd)"
 
 PROFILE="${1:-}"
 OUT="$(mktemp -d)"
@@ -25,9 +26,17 @@ cp ../index.html "$OUT/pkg/index.html"
 
 if [ -n "$PROFILE" ]; then
   tizen package -t wgt -s "$PROFILE" -- "$OUT/pkg"
-  mv *.wgt ../mus-local.wgt 2>/dev/null || true
+  # Sin || true silencioso: si hay 0 o >1 .wgt debe fallar, no dejar el viejo.
+  set -- ./*.wgt
+  [ -f "$1" ] || { echo "FALLA: tizen package no genero ningun .wgt" >&2; exit 1; }
+  [ "$#" -eq 1 ] || { echo "FALLA: hay varios .wgt en tizen/ ($*); limpia y reintenta" >&2; exit 1; }
+  mv -v "$1" ../mus-local.wgt
 else
-  (cd "$OUT/pkg" && zip -qr "$OLDPWD/../mus-local.wgt" .)
+  # Orden fijo y determinista: config.xml primero. Se escribe en $OUT y se
+  # mueve al final (atomico): zip sobre un archivo existente ACTUALIZA y
+  # conserva el orden viejo, y una interrupcion dejaria un .wgt corrupto.
+  (cd "$OUT/pkg" && zip -qr "$OUT/out.wgt" config.xml index.html icon.png)
+  mv -v "$OUT/out.wgt" "$TIZEN_DIR/../mus-local.wgt"
   echo "OJO: paquete SIN firmar (la TV requiere firma para instalar)."
 fi
 echo "OK: $(cd .. && pwd)/mus-local.wgt"

@@ -85,7 +85,9 @@ probar en PC/móvil y como vía de login alternativa.
    ```
    https://<tu-subdominio>.pages.dev/
    http://127.0.0.1:8080/
+   http://127.0.0.1:8766/callback
    phoneboxhub://callback
+   mus://callback
    ```
 
 3. En *APIs used*: marca **Web API** (y **Web Playback SDK** si aparece).
@@ -119,8 +121,8 @@ Java del sistema es solo JRE sin `javac`), Android SDK.
 ```bash
 cd android
 JAVA_HOME=$HOME/development/jdk-21.0.12+8 ./gradlew :app:assembleDebug
-# APK en app/build/outputs/apk/debug/app-debug.apk  (minSdk 25 = Android 8,
-# cubre también Fire OS 6/Android 7.1; targetSdk 34)
+# APK en app/build/outputs/apk/debug/app-debug.apk  (minSdk 25 = Android 7.1,
+# cubre Android 8 y Fire OS 6; targetSdk 34)
 
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
@@ -131,6 +133,30 @@ de “send files to TV” o `adb connect <ip-del-firetv>:5555` + `adb install`.
 
 La tarea Gradle `syncWeb` copia `../index.html` a `assets/` antes de
 empaquetar: **edita siempre el `index.html` de la raíz**, no el de assets.
+
+## Orden del proyecto
+
+La raíz solo tiene código fuente y artefactos finales ignorados por git:
+
+```text
+index.html                 # ÚNICA fuente web (raíz manda)
+android/                   # APK Fire TV/Android (WebView + Java)
+ios/                       # Shell Swift + WKWebView (IPA por CI)
+tizen/                     # Samsung Tizen .wgt (local y host HTTPS)
+.github/workflows/         # Build iOS en macOS
+scripts/
+  sync-web.sh              # copia raíz -> android/assets e ios/web, verifica hash
+  verify.sh [all|android|tizen|ios-web]
+```
+
+Después de editar `index.html`:
+
+```bash
+./scripts/sync-web.sh
+./scripts/verify.sh          # JS + Android + Tizen (sin instalar nada)
+```
+
+Los `.apk`/`.wgt` de la raíz son salidas regenerables; no se versionan.
 
 ## Probar en PC (desarrollo)
 

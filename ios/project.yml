@@ -19,6 +19,10 @@ targets:
       properties:
         UIBackgroundModes:
           - audio
+        CFBundleURLTypes:
+          - CFBundleURLName: com.phonebox.mus
+            CFBundleURLSchemes:
+              - mus
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UILaunchStoryboardName: ""

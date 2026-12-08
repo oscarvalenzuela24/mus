@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<widget xmlns:tizen="http://tizen.org/ns/widgets" xmlns="http://www.w3.org/ns/widgets" id="http://mus.local/phonebox" version="1.0.0" viewmodes="fullscreen">
+<widget xmlns:tizen="http://tizen.org/ns/widgets" xmlns="http://www.w3.org/ns/widgets" id="http://mus.local/phonebox" version="1.0.1" viewmodes="fullscreen">
     <access origin="*" subdomains="true"></access>
     <tizen:application id="phonebox01.mus" package="phonebox01" required_version="2.3"/>
     <author href="http://mus.local" email="mus@mus.local">mus</author>
@@ -8,7 +8,6 @@
     <feature name="http://tizen.org/feature/screen.size.all"/>
     <icon src="icon.png"/>
     <name>mus</name>
-    <tizen:privilege name="http://developer.samsung.com/privilege/productinfo"/>
     <tizen:privilege name="http://developer.samsung.com/privilege/tv.inputdevice"/>
     <tizen:profile name="tv"/>
     <tizen:app-control>
@@ -17,7 +16,7 @@
         <tizen:uri name="mus"/>
         <tizen:mime name="text/html"/>
     </tizen:app-control>
-    <tizen:setting screen-orientation="auto-rotation" context-menu="enable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
-    <tizen:allow-navigation>accounts.spotify.com api.spotify.com open.spotify.com *.spotify.com *.scdn.co mus</tizen:allow-navigation>
-    <tizen:content-security-policy>default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; script-src * 'unsafe-inline' 'unsafe-eval' data: blob:; style-src * 'unsafe-inline'; img-src * data: blob:; media-src * blob: data:; connect-src *; frame-src *</tizen:content-security-policy>
+    <tizen:setting screen-orientation="auto-rotation" context-menu="disable" background-support="enable" encryption="disable" install-location="auto" hwkey-event="enable"/>
+    <tizen:allow-navigation>accounts.spotify.com api.spotify.com open.spotify.com *.spotify.com *.scdn.co mus 127.0.0.1</tizen:allow-navigation>
+    <tizen:content-security-policy>default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; script-src * 'unsafe-inline' 'unsafe-eval' data: blob:; style-src * 'unsafe-inline'; img-src * data: blob:; media-src * blob: data:; connect-src *; frame-src *; object-src 'none'; base-uri 'self'; form-action 'self'</tizen:content-security-policy>
 </widget>

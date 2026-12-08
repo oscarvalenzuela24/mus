@@ -18,6 +18,8 @@ import android.view.inputmethod.InputMethodManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.WebResourceError;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -65,11 +67,11 @@ public class MainActivity extends Activity {
 
     private WebView webView;
     private SharedPreferences prefs;
-    private String currentUrl = "";
-    private boolean tvImeOpen = false;
-    private boolean panelOpenNative = false;
+    private volatile String currentUrl = "";
+    private volatile boolean tvImeOpen = false;
+    private volatile boolean panelOpenNative = false;
     private boolean backLatch = false;
-    private boolean fullscreenOn = true;
+    private volatile boolean fullscreenOn = true;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private PowerManager.WakeLock dlWakeLock;
@@ -80,6 +82,9 @@ public class MainActivity extends Activity {
     private android.media.AudioManager audioManager;
     private android.media.AudioManager.OnAudioFocusChangeListener focusListener;
     private android.media.AudioFocusRequest focusRequest;
+    private boolean pausedByFocusLoss = false;
+    private boolean duckedByFocus = false;
+    private long lastWebRecoveryAt = 0;
     private final ConcurrentHashMap<Integer, String> dlStatus = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Integer, String> searchResults = new ConcurrentHashMap<>();
     private int searchSeq = 0;
@@ -142,6 +147,17 @@ public class MainActivity extends Activity {
         return model.startsWith("AFT") || model.contains("BRAVIA") || model.contains("TV");
     }
 
+    /** El puente nativo solo debe responder en la pagina de la app, nunca en
+     *  paginas externas cargadas en el mismo WebView (login, enlaces). */
+    private boolean isAppOrigin() {
+        try {
+            String h = Uri.parse(currentUrl == null ? "" : currentUrl).getHost();
+            return ASSET_HOST.equals(h);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
     /** Interfaz expuesta a JS como window.NativeBridge. */
     public class Bridge {
         @JavascriptInterface
@@ -153,17 +169,26 @@ public class MainActivity extends Activity {
         public void openAuth(String url) {
             final String u = url;
             runOnUiThread(new Runnable() {
-                @Override public void run() { webView.loadUrl(u); }
+                @Override public void run() {
+                    try {
+                        Uri au = Uri.parse(u == null ? "" : u);
+                        if (!"https".equals(au.getScheme()) || !"accounts.spotify.com".equals(au.getHost())
+                                || au.getPath() == null || !au.getPath().startsWith("/authorize")) return;
+                        if (webView != null) webView.loadUrl(u);
+                    } catch (Exception ignored) {}
+                }
             });
         }
 
         @JavascriptInterface
         public void setPanelOpen(boolean open) {
+            if (!isAppOrigin()) return;
             panelOpenNative = open;
         }
 
         @JavascriptInterface
         public void setFullscreen(final boolean fs) {
+            if (!isAppOrigin()) return;
             fullscreenOn = fs;
             prefs.edit().putString("sp_fs", fs ? "1" : "0").commit();
             runOnUiThread(new Runnable() {
@@ -182,16 +207,19 @@ public class MainActivity extends Activity {
         /** Actualiza la notificación multimedia (carátula + controles + seekbar). */
         @JavascriptInterface
         public void setMediaInfo(String title, String artist, String coverUrl, long durMs, int playing, long posMs, String colorHex) {
+            if (!isAppOrigin()) return;
             if (notifier != null) notifier.update(title, artist, coverUrl, durMs, playing == 1, posMs, colorHex);
         }
 
         @JavascriptInterface
         public void clearMedia() {
+            if (!isAppOrigin()) return;
             if (notifier != null) notifier.clear();
         }
 
         @JavascriptInterface
         public boolean showKeyboard() {
+            if (!isAppOrigin()) return false;
             final boolean[] out = {false};
             final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
             runOnUiThread(new Runnable() {
@@ -212,10 +240,14 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void openExternal(final String url) {
+            if (!isAppOrigin()) return;
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     try {
-                        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+                        Uri eu = Uri.parse(url == null ? "" : url);
+                        String es = eu.getScheme();
+                        if (!"https".equals(es) && !"market".equals(es)) return;
+                        Intent i = new Intent(Intent.ACTION_VIEW, eu);
                         i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                         startActivity(i);
                     } catch (Exception e) {
@@ -235,7 +267,7 @@ public class MainActivity extends Activity {
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-                    if (imm != null) imm.hideSoftInputFromWindow(webView.getWindowToken(), 0);
+                    if (imm != null && webView != null) imm.hideSoftInputFromWindow(webView.getWindowToken(), 0);
                 }
             });
         }
@@ -248,6 +280,7 @@ public class MainActivity extends Activity {
         /** Mantiene CPU+WiFi despiertos mientras suena en local (tablets que duermen la red y cortan el audio). */
         @JavascriptInterface
         public void setKeepAwake(final boolean on) {
+            if (!isAppOrigin()) return;
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     try {
@@ -270,7 +303,7 @@ public class MainActivity extends Activity {
                                     wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL, "mus:wifi");
                                     wifiLock.setReferenceCounted(false);
                                 }
-                                if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
+                                if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire(); /* WifiLock no tiene acquire(timeout); se libera en setKeepAwake(false) */
                             } catch (Exception ignored) {
                             }
                         } else {
@@ -290,13 +323,24 @@ public class MainActivity extends Activity {
         /** Descarga el audio de un vídeo de YouTube (Innertube) a Música/mus. Devuelve id de tarea. */
         @JavascriptInterface
         public int ytDownload(final String videoId, final String baseName) {
+            if (!isAppOrigin()) return -1;
             final int id;
-            synchronized (dlStatus) { id = ++dlSeq; }
+            synchronized (dlStatus) {
+                id = ++dlSeq;
+                if (dlStatus.size() > 100) {
+                    java.util.Iterator<java.util.Map.Entry<Integer, String>> it = dlStatus.entrySet().iterator();
+                    while (it.hasNext()) {
+                        java.util.Map.Entry<Integer, String> e = it.next();
+                        if (e.getValue().startsWith("done:") || e.getValue().startsWith("error:")) it.remove();
+                    }
+                }
+            }
             dlStatus.put(id, "working");
             final String safeBase = sanitizeBase(baseName);
             new Thread(new Runnable() {
                 @Override public void run() {
                     File out = null;
+                    File part = null;
                     try {
                         // Que la pantalla no duerma la CPU a mitad de descarga (tablets Android 8); contador para descargas en paralelo
                         try {
@@ -312,11 +356,17 @@ public class MainActivity extends Activity {
                         } catch (Exception ignored) {
                         }
                         Innertube.AudioTrack t = Innertube.resolveAudio(videoId);
-                        out = new File(musDir(), safeBase + Innertube.extForMime(t.mime));
-                        Innertube.download(t, out);
+                        String ext = Innertube.extForMime(t.mime);
+                        out = new File(musDir(), safeBase + ext);
+                        part = new File(musDir(), safeBase + ".part-" + id + ext);
+                        Innertube.download(t, part);
+                        if (!part.renameTo(out)) {
+                            if (out.exists()) out.delete();
+                            if (!part.renameTo(out)) throw new java.io.IOException("rename download fallido");
+                        }
                         dlStatus.put(id, "done:" + out.getName());
                     } catch (Exception e) {
-                        try { if (out != null && out.exists()) out.delete(); } catch (Exception ignored) {}
+                        try { if (part != null && part.exists()) part.delete(); } catch (Exception ignored) {}
                         String m = e.getMessage() == null ? String.valueOf(e) : e.getMessage();
                         if (m.length() > 180) m = m.substring(0, 180);
                         dlStatus.put(id, "error:" + m);
@@ -345,6 +395,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String listDownloads() {
+            if (!isAppOrigin()) return "[]";
             try {
                 JSONArray arr = new JSONArray();
                 File[] fs = musDir().listFiles();
@@ -372,6 +423,7 @@ public class MainActivity extends Activity {
         /** Búsqueda Innertube asíncrona (respaldo si Piped cae); resultado con ytSearchResult(id). */
         @JavascriptInterface
         public int ytSearchAsync(final String query) {
+            if (!isAppOrigin()) return -1;
             final int id;
             synchronized (searchResults) { id = ++searchSeq; }
             new Thread(new Runnable() {
@@ -397,7 +449,7 @@ public class MainActivity extends Activity {
             try {
                 if (filename == null || filename.contains("/") || filename.contains("..")) return false;
                 File f = new File(musDir(), filename);
-                if (!f.getCanonicalPath().startsWith(musDir().getCanonicalPath())) return false;
+                if (!new File(musDir().getCanonicalPath()).equals(f.getCanonicalFile().getParentFile())) return false;
                 return f.exists() && f.delete();
             } catch (Exception e) {
                 return false;
@@ -407,23 +459,39 @@ public class MainActivity extends Activity {
         /** Guarda un archivo (carátula) en Música/mus desde base64. */
         @JavascriptInterface
         public boolean saveFile(String filename, String base64) {
+            if (!isAppOrigin()) return false;
+            java.io.FileOutputStream fos = null;
+            File tmp = null;
             try {
-                if (filename == null || filename.contains("/") || filename.contains("..")) return false;
+                if (filename == null || base64 == null || filename.contains("/") || filename.contains("\\") || filename.contains("..")) return false;
+                String low = filename.toLowerCase(java.util.Locale.US);
+                if (!(low.endsWith(".jpg") || low.endsWith(".jpeg"))) return false;
+                if (base64.length() > 3000000) return false;
                 File f = new File(musDir(), filename);
-                if (!f.getCanonicalPath().startsWith(musDir().getCanonicalPath())) return false;
+                if (!new File(musDir().getCanonicalPath()).equals(f.getCanonicalFile().getParentFile())) return false;
                 byte[] data = android.util.Base64.decode(base64, android.util.Base64.DEFAULT);
-                java.io.FileOutputStream fos = new java.io.FileOutputStream(f);
+                tmp = new File(musDir(), filename + ".part-save");
+                fos = new java.io.FileOutputStream(tmp);
                 fos.write(data);
                 fos.close();
+                fos = null;
+                if (!tmp.renameTo(f)) {
+                    if (f.exists()) f.delete();
+                    if (!tmp.renameTo(f)) return false;
+                }
                 return true;
             } catch (Exception e) {
                 return false;
+            } finally {
+                try { if (fos != null) fos.close(); } catch (Exception ignored) {}
+                try { if (tmp != null && tmp.exists()) tmp.delete(); } catch (Exception ignored) {}
             }
         }
 
         /** Reproducción local con MediaPlayer nativo (fiable en Android 8, sin depender del stack de media del WebView). */
         @JavascriptInterface
         public boolean playLocalFileNative(final String filename) {
+            if (!isAppOrigin()) return false;
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     try {
@@ -436,7 +504,13 @@ public class MainActivity extends Activity {
                             localPlayer = null;
                             localPrepared = false;
                         }
-                        File f = new File(musDir(), filename);
+                        File f = new File(musDir(), filename == null ? "" : filename);
+                        if (filename == null || filename.contains("/") || filename.contains("\\") || filename.contains("..")
+                                || !new File(musDir().getCanonicalPath()).equals(f.getCanonicalFile().getParentFile())
+                                || !f.isFile()) {
+                            if (webView != null) webView.evaluateJavascript("window.__localNativeError && window.__localNativeError('no-existe')", null);
+                            return;
+                        }
                         if (!f.exists()) {
                             webView.evaluateJavascript("window.__localNativeError && window.__localNativeError('no-existe')", null);
                             return;
@@ -463,12 +537,20 @@ public class MainActivity extends Activity {
                         });
                         localPlayer.setOnErrorListener(new android.media.MediaPlayer.OnErrorListener() {
                             @Override public boolean onError(android.media.MediaPlayer mp, int what, int extra) {
+                                pausedByFocusLoss = false;
+                                duckedByFocus = false;
+                                localPrepared = false;
+                                try { mp.release(); } catch (Exception ignored) {}
+                                if (localPlayer == mp) { localPlayer = null; localFileName = ""; }
                                 webView.evaluateJavascript("window.__localNativeError && window.__localNativeError('native-" + what + "-" + extra + "')", null);
                                 return true;
                             }
                         });
                         localPlayer.prepareAsync();
                     } catch (Exception e) {
+                        localPrepared = false;
+                        try { if (localPlayer != null) { localPlayer.release(); localPlayer = null; } } catch (Exception ignored) {}
+                        localFileName = "";
                         webView.evaluateJavascript("window.__localNativeError && window.__localNativeError('prepare')", null);
                     }
                 }
@@ -478,8 +560,10 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void pauseLocalNative() {
+            if (!isAppOrigin()) return;
             runOnUiThread(new Runnable() {
                 @Override public void run() {
+                    pausedByFocusLoss = false;
                     try { if (localPlayer != null && localPlayer.isPlaying()) localPlayer.pause(); } catch (Exception ignored) {}
                 }
             });
@@ -487,6 +571,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void resumeLocalNative() {
+            if (!isAppOrigin()) return;
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     try { if (localPlayer != null && localPrepared && !localPlayer.isPlaying()) localPlayer.start(); } catch (Exception ignored) {}
@@ -496,6 +581,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void seekLocalNative(final int ms) {
+            if (!isAppOrigin()) return;
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     try { if (localPlayer != null) localPlayer.seekTo(ms); } catch (Exception ignored) {}
@@ -505,11 +591,14 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void stopLocalNative() {
+            if (!isAppOrigin()) return;
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     try {
                         if (localPlayer != null) { localPlayer.release(); localPlayer = null; }
                         localPrepared = false;
+                        pausedByFocusLoss = false;
+                        duckedByFocus = false;
                         localFileName = "";
                         if (audioManager != null) {
                             if (Build.VERSION.SDK_INT >= 26 && focusRequest != null) audioManager.abandonAudioFocusRequest(focusRequest);
@@ -543,6 +632,7 @@ public class MainActivity extends Activity {
         /** Tras el login, el historial ya no debe poder volver a la página de autorización. */
         @JavascriptInterface
         public void clearHistory() {
+            if (!isAppOrigin()) return;
             runOnUiThread(new Runnable() {
                 @Override public void run() {
                     if (webView != null) webView.clearHistory();
@@ -552,6 +642,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String consumeCode() {
+            if (!isAppOrigin()) return "";
             String code = prefs.getString("oauth_code", "");
             if (!code.isEmpty()) {
                 prefs.edit().remove("oauth_code").commit();
@@ -593,7 +684,9 @@ public class MainActivity extends Activity {
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onConsoleMessage(ConsoleMessage msg) {
-                try { Log.d("mus-web", msg.message() + " (" + msg.sourceId() + ":" + msg.lineNumber() + ")"); } catch (Exception ignored) {}
+                if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+                    try { Log.d("mus-web", msg.message() + " (" + msg.sourceId() + ":" + msg.lineNumber() + ")"); } catch (Exception ignored) {}
+                }
                 return true;
             }
             // CLAVE para el local: sin conceder RESOURCE_PROTECTED_MEDIA_ID, el WebView
@@ -602,7 +695,12 @@ public class MainActivity extends Activity {
             @Override
             public void onPermissionRequest(PermissionRequest request) {
                 try {
-                    request.grant(new String[]{PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID});
+                    Uri origin = request.getOrigin();
+                    if (origin != null && ASSET_HOST.equals(origin.getHost())) {
+                        request.grant(new String[]{PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID});
+                    } else {
+                        request.deny();
+                    }
                 } catch (Exception e) {
                     try { request.deny(); } catch (Exception ignored) {}
                 }
@@ -613,6 +711,7 @@ public class MainActivity extends Activity {
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 currentUrl = url == null ? "" : url;
                 tvImeOpen = false;
+                try { if (!ASSET_HOST.equals(Uri.parse(url == null ? "" : url).getHost())) panelOpenNative = false; } catch (Exception ignored) {}
                 // El puente NO se retira en la página de login: en WebViews viejos (Android 8)
                 // la reinyección en onPageStarted llega tarde para el script de arranque y
                 // el login dejaba de llegar a tiempo (error 400 / sin conectar). El puente se
@@ -638,11 +737,51 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                long now = System.currentTimeMillis();
+                if (now - lastWebRecoveryAt < 30000) return true;
+                lastWebRecoveryAt = now;
+                try { view.destroy(); } catch (Exception ignored) {}
+                if (webView == view) webView = null;
+                recreate();
+                return true;
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                super.onReceivedError(view, request, error);
+                try {
+                    if (request != null && request.isForMainFrame() && ASSET_HOST.equals(request.getUrl().getHost())) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastWebRecoveryAt >= 10000) {
+                            lastWebRecoveryAt = now;
+                            view.postDelayed(new Runnable() {
+                                @Override public void run() { if (webView != null) webView.loadUrl(ASSET_URL); }
+                            }, 800);
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 if (REDIRECT_SCHEME.equals(uri.getScheme())) {
                     handleOAuthUri(uri);
                     return true;
+                }
+                String scheme = uri.getScheme();
+                if ("http".equals(scheme) || "https".equals(scheme)) {
+                    String host = uri.getHost();
+                    boolean okHost = ASSET_HOST.equals(host) || (host != null && (host.equals("accounts.spotify.com") || host.endsWith(".spotify.com")));
+                    if (!okHost) {
+                        try {
+                            Intent ext = new Intent(Intent.ACTION_VIEW, uri);
+                            ext.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(ext);
+                        } catch (Exception ignored) {}
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -697,6 +836,13 @@ public class MainActivity extends Activity {
             java.util.Map<String, String> hdrs = new java.util.HashMap<>();
             hdrs.put("Cache-Control", "no-cache, must-revalidate");
             hdrs.put("Pragma", "no-cache");
+            hdrs.put("X-Content-Type-Options", "nosniff");
+            if (path.equals("index.html")) {
+                hdrs.put("Content-Security-Policy",
+                        "default-src 'self' data: blob: https: http://192.168.3.193:*; "
+                        + "script-src 'self' 'unsafe-inline' https://sdk.scdn.co https://cdnjs.cloudflare.com; "
+                        + "style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'self'");
+            }
             resp.setResponseHeaders(hdrs);
             return resp;
         } catch (Exception e) {
@@ -719,13 +865,16 @@ public class MainActivity extends Activity {
             String encoded = uri.getEncodedPath();
             if (encoded == null) return notFoundResp();
             String name = URLDecoder.decode(encoded.substring("/local/".length()), "UTF-8");
-            if (name.contains("/") || name.contains("..")) return notFoundResp();
+            if (name.contains("/") || name.contains("\\") || name.contains("..")) return notFoundResp();
+            String lowN = name.toLowerCase(java.util.Locale.US);
+            if (!(lowN.endsWith(".m4a") || lowN.endsWith(".webm") || lowN.endsWith(".mp3") || lowN.endsWith(".ogg") || lowN.endsWith(".jpg") || lowN.endsWith(".jpeg") || lowN.endsWith(".png"))) return notFoundResp();
             File f = new File(musDir(), name);
             if (!f.exists() || !f.isFile()) return notFoundResp();
-            if (!f.getCanonicalPath().startsWith(musDir().getCanonicalPath())) return notFoundResp();
+            if (!new File(musDir().getCanonicalPath()).equals(f.getCanonicalFile().getParentFile())) return notFoundResp();
             WebResourceResponse r = new WebResourceResponse(mimeFor(name), "UTF-8", new FileInputStream(f));
             java.util.Map<String, String> hdrs = new java.util.HashMap<>();
             hdrs.put("Cache-Control", "no-cache");
+            hdrs.put("X-Content-Type-Options", "nosniff");
             hdrs.put("Content-Length", String.valueOf(f.length()));
             r.setResponseHeaders(hdrs);
             return r;
@@ -791,10 +940,25 @@ public class MainActivity extends Activity {
             if (focusListener == null) {
                 focusListener = new android.media.AudioManager.OnAudioFocusChangeListener() {
                     @Override public void onAudioFocusChange(int change) {
-                        if (change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
-                                || change == android.media.AudioManager.AUDIOFOCUS_LOSS) {
-                            try { if (localPlayer != null && localPlayer.isPlaying()) localPlayer.pause(); } catch (Exception ignored) {}
-                        }
+                        try {
+                            if (change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                                    || change == android.media.AudioManager.AUDIOFOCUS_LOSS) {
+                                if (change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+                                        && localPlayer != null && localPlayer.isPlaying()) {
+                                    pausedByFocusLoss = true;
+                                }
+                                if (change == android.media.AudioManager.AUDIOFOCUS_LOSS) pausedByFocusLoss = false;
+                                if (localPlayer != null && localPlayer.isPlaying()) localPlayer.pause();
+                            } else if (change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                                if (localPlayer != null) { localPlayer.setVolume(0.2f, 0.2f); duckedByFocus = true; }
+                            } else if (change == android.media.AudioManager.AUDIOFOCUS_GAIN) {
+                                if (localPlayer != null && duckedByFocus) { localPlayer.setVolume(1.0f, 1.0f); duckedByFocus = false; }
+                                if (pausedByFocusLoss && localPrepared && localPlayer != null && !localPlayer.isPlaying()) {
+                                    localPlayer.start();
+                                }
+                                pausedByFocusLoss = false;
+                            }
+                        } catch (Exception ignored) {}
                     }
                 };
             }
@@ -819,28 +983,44 @@ public class MainActivity extends Activity {
     /** Comandos de la notificación/sesión multimedia -> handler JS window.__mediaCommand. */
     void execMediaCommand(String cmd) {
         if (webView != null) {
-            webView.evaluateJavascript("window.__mediaCommand && window.__mediaCommand(" + JSONObject.quote(cmd) + ")", null);
+            final String c = cmd;
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (webView != null) webView.evaluateJavascript("window.__mediaCommand && window.__mediaCommand(" + JSONObject.quote(c) + ")", null);
+                }
+            });
         }
     }
 
     /** Recibe phoneboxhub://callback?code=... (login en WebView o en navegador) y se lo pasa al JS. */
     private void handleOAuthUri(Uri uri) {
+        try { String gh = uri.getHost(); if (gh != null && !"callback".equals(gh)) return; } catch (Exception ignored) {}
         String code = uri.getQueryParameter("code");
-        String current = webView.getUrl();
+        String state = uri.getQueryParameter("state");
+        String error = uri.getQueryParameter("error");
+        String current = webView == null ? null : webView.getUrl();
+        if (error != null && !error.isEmpty()) {
+            if (current != null && current.contains("accounts.spotify.com")) webView.loadUrl(ASSET_URL + "?error=" + Uri.encode(error));
+            return;
+        }
         if (code == null || code.isEmpty()) {
             if (current != null && current.contains("accounts.spotify.com")) webView.loadUrl(ASSET_URL);
             return;
         }
         // Persistir primero: si el proceso muere, bootSpotify() lo recoge con consumeCode()
-        prefs.edit().putString("oauth_code", code).commit();
-        // Si el JS de la app está vivo (p. ej. el login abrió el navegador), entregarlo ya
-        webView.evaluateJavascript(
-                "window.__spotifyCode && window.__spotifyCode(" + JSONObject.quote(code) + ")", null);
+        SharedPreferences.Editor ed = prefs.edit().putString("oauth_code", code);
+        if (state != null && !state.isEmpty()) ed.putString("oauth_state", state);
+        ed.commit();
+        // Si el JS de la app está vivo (p. ej. el login abrió el navegador), entregarlo ya (con state)
+        if (webView != null) {
+            webView.evaluateJavascript(
+                    "window.__spotifyCode && window.__spotifyCode(" + JSONObject.quote(code) + "," + JSONObject.quote(state == null ? "" : state) + ")", null);
+        }
         // Si estábamos en la página de login de Spotify, volver a la app (bootSpotify recoge el código).
-        // El código viaja también en la URL (?code=) para que el arranque no dependa de que
+        // El código viaja también en la URL (?code=&state=) para que el arranque no dependa de que
         // el puente nativo esté disponible en el primer instante de la página.
-        if (current == null || current.contains("accounts.spotify.com")) {
-            webView.loadUrl(ASSET_URL + "?code=" + Uri.encode(code));
+        if (webView != null && (current == null || current.contains("accounts.spotify.com"))) {
+            webView.loadUrl(ASSET_URL + "?code=" + Uri.encode(code) + (state != null && !state.isEmpty() ? "&state=" + Uri.encode(state) : ""));
         }
     }
 
@@ -930,7 +1110,7 @@ public class MainActivity extends Activity {
             return super.dispatchKeyEvent(event);
         }
         // Teclas multimedia del mando Fire TV -> evento JS (el WebView no siempre las traduce)
-        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
             String key = null;
             switch (event.getKeyCode()) {
                 case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE: key = "MediaPlayPause"; break;
@@ -995,6 +1175,12 @@ public class MainActivity extends Activity {
         try { if (dlWakeLock != null && dlWakeLock.isHeld()) dlWakeLock.release(); } catch (Exception ignored) {}
         try { if (notifier != null) notifier.release(); } catch (Exception ignored) {}
         try { if (localPlayer != null) { localPlayer.release(); localPlayer = null; } } catch (Exception ignored) {}
+        try {
+            if (audioManager != null) {
+                if (Build.VERSION.SDK_INT >= 26 && focusRequest != null) audioManager.abandonAudioFocusRequest(focusRequest);
+                else if (focusListener != null) audioManager.abandonAudioFocus(focusListener);
+            }
+        } catch (Exception ignored) {}
         try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) {}
         if (webView != null) {
             webView.removeJavascriptInterface("NativeBridge");

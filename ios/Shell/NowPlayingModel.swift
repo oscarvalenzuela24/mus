@@ -7,12 +7,16 @@ import UIKit
 // Modelo para el framework NowPlaying de iOS 27+ (sesión local).
 // Apple pide NO mezclarlo con MPNowPlayingInfoCenter para la misma
 // reproducción: en iOS 27+ manda esta sesión; en <27 se usa la ruta clásica.
+// El arte animado extendido del Lock Screen va en `animatedArtwork`
+// (clips locales generados por ArtworkVideoMaker, 1:1 y 3:4).
 
 @available(iOS 27.0, *)
 @MainActor
 @Observable
 final class NowPlayingModel: MediaSessionRepresentable {
     nonisolated let id = "mus.nowplaying"
+
+    nonisolated static let transparentPNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=") ?? Data()
 
     var onCommand: ((String) -> Void)?
 
@@ -24,25 +28,57 @@ final class NowPlayingModel: MediaSessionRepresentable {
     var isPlaying = false
     var artworkImage: UIImage?
     var artworkID = "mus-art"
+    var clipSquareURL: URL?
+    var clipTallURL: URL?
+    var animatedArtworkID = ""
+
+    private static func previewData(_ img: UIImage, tall: Bool) -> Data {
+        let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
+        guard img.size.width > 0, img.size.height > 0 else { return transparentPNG }
+        let rendered = UIGraphicsImageRenderer(size: size).image { _ in
+            let scale = max(size.width / img.size.width, size.height / img.size.height)
+            let dw = img.size.width * scale, dh = img.size.height * scale
+            img.draw(in: CGRect(x: (size.width - dw) / 2, y: (size.height - dh) / 2, width: dw, height: dh))
+        }
+        return rendered.jpegData(compressionQuality: 0.85) ?? transparentPNG
+    }
 
     var content: (any MediaContentRepresentable)? {
         guard !title.isEmpty else { return nil }
         let img = artworkImage
         let artID = artworkID
+        let sq = clipSquareURL
+        let tall = clipTallURL
+        let animID = animatedArtworkID.isEmpty ? "mus-anim-\(artID)" : animatedArtworkID
         return MusicContent(
             id: "mus-\(artID)",
             songTitle: title,
             artistName: artist,
             albumName: "",
             type: .audio,
-            duration: durationSec > 0 ? .finite(durationSec) : .continuous,
-            isExplicit: false,
+            duration: .finite(max(0, durationSec)),
             artwork: Artwork(id: artID) { _ in
                 if let img, let d = img.jpegData(compressionQuality: 0.85) {
                     return try ArtworkRepresentation(data: d)
                 }
-                return try ArtworkRepresentation(data: Data())
-            })
+                return try ArtworkRepresentation(data: Self.transparentPNG)
+            },
+            animatedArtwork: AnimatedArtwork(
+                id: animID,
+                supportedAspectRatios: [.square, .tall],
+                preview: { _, ratio in
+                    if let img {
+                        return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall))
+                    }
+                    return try ArtworkRepresentation(data: Self.transparentPNG)
+                },
+                video: { _, ratio in
+                    let u = ratio == .tall ? tall : sq
+                    guard let u, FileManager.default.fileExists(atPath: u.path) else {
+                        throw NSError(domain: "mus", code: 1, userInfo: [NSLocalizedDescriptionKey: "clip de arte no listo"])
+                    }
+                    return u
+                }))
     }
 
     var playbackSnapshot: MediaPlaybackSnapshot? {
@@ -59,6 +95,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
             .pause { [weak self] in self?.onCommand?("pause") },
             .next { [weak self] in self?.onCommand?("next") },
             .previous { [weak self] in self?.onCommand?("prev") },
+            .seekToPosition { [weak self] t in self?.onCommand?("seek:\(Int(t * 1000))") },
         ]
     }
 }

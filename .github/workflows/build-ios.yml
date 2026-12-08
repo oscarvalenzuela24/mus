@@ -5,6 +5,9 @@ name: Build IPA (iOS, sin firmar)
 # tu Apple ID (Sideloadly/AltStore, caduca a los 7 días con cuenta gratuita)
 # o con una cuenta Apple Developer activa.
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
   push:
@@ -16,7 +19,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -27,13 +30,13 @@ jobs:
           xcodebuild -version || true
           ls /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/ 2>/dev/null || true
 
-      - name: Elegir Xcode reciente (SDK iOS 26+ para el arte animado)
+      - name: Elegir Xcode reciente (runner xcode-27, SDK iOS 27 + framework NowPlaying)
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
 
       - name: Sincronizar web (la raíz manda, sin copia manual)
-        run: cp index.html ios/web/index.html && cp index.html android/app/src/main/assets/index.html
+        run: ./scripts/sync-web.sh
 
       - name: Instalar XcodeGen y generar el proyecto
         run: |
@@ -66,3 +69,4 @@ jobs:
           name: mus-ios-ipa-sin-firmar
           path: ios/mus-unsigned.ipa
           if-no-files-found: error
+          retention-days: 7
