@@ -354,6 +354,7 @@ html.paused #meta, html.paused #times { display: none; }
 #title { font-size: calc(13.5px * var(--u)); font-weight: 700; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; transition: opacity .25s; }
 #artist { font-size: calc(12px * var(--u)); font-weight: 500; color: rgba(255,255,255,.72); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+.devline { font-size: calc(11px * var(--u)); color: var(--text-tertiary); text-align: center; min-height: calc(14px * var(--u)); }
 #times { display: flex; align-items: center; gap: calc(10px * var(--u)); font-size: calc(10px * var(--u)); color: rgba(255,255,255,.65); font-variant-numeric: tabular-nums; font-weight: 500; }
 #bar { flex: 1; height: calc(4px * var(--u)); border-radius: calc(4px * var(--u)); background: rgba(255,255,255,.22); overflow: hidden; cursor: pointer; touch-action: none; position: relative; }
 #bar::before { content: ""; position: absolute; inset: calc(-12px * var(--u)) 0; }
@@ -578,7 +579,7 @@ html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-to
     <div id="cw"><div id="cover" tabindex="0" data-nav="cover" role="button" aria-label="Cambiar entre letras y reloj">♪<img class="cv" id="cvA" alt="" decoding="async"><img class="cv" id="cvB" alt="" decoding="async"></div></div>
     <div id="cardSlot">
     <div id="card">
-      <div id="meta"><div id="title">Sin canción</div><div id="artist">Reproduce algo en tu PC</div></div>
+      <div id="meta"><div id="title">Sin canción</div><div id="artist">Reproduce algo en tu PC</div><div id="devLine" class="devline"></div></div>
       <div id="times"><span id="cur">0:00</span><div id="bar" tabindex="0" data-nav="bar" role="slider" aria-label="Progreso de la canción" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="fill"></div></div><span id="dur">0:00</span></div>
       <div id="ctl">
         <button id="fav" class="sm" data-nav="fav" aria-label="Favorito"><svg viewBox="0 0 24 24"><path d="M12 20.5s-7.8-4.7-9.4-9.6C1.5 7.600 3.400 4.500 6.600 4.500c2.100 0 3.700 1.200 5.400 3.200 1.700-2 3.300-3.200 5.400-3.200 3.200 0 5.100 3.100 4 6.400-1.600 4.900-9.400 9.600-9.400 9.600z"/></svg></button>
@@ -590,6 +591,7 @@ html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-to
       </div>
     </div>
     </div>
+  <button id="spLibraryPlay" class="sp-btn ghost" data-nav="libplay" aria-label="Explorar musica">Explorar musica</button>
   </section>
   <section id="lyr" tabindex="0" data-nav="lyr" aria-label="Letras"><div id="lines"></div><div id="note">Esperando canción…</div></section>
 </div>
@@ -611,6 +613,7 @@ html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-to
         <button id="homeSearchBtn" class="tab on" data-nav="homesearchbtn">Buscar</button>
       </div>
       <div id="homeNote" class="sheet-note"></div>
+      <button id="homeRetry" class="tab on" data-nav="homeretry" style="display:none">Reconectar Spotify</button>
       <div class="home-sec">Seguir escuchando</div>
       <div id="homeRecent" class="shelf"></div>
       <div class="home-sec" id="homeDlSec" style="display:none">Tu música descargada</div>
@@ -766,7 +769,7 @@ function vivid(hx){
 }
 function hashPal(s){
   let h = 7; for (const ch of s) h = (h*31 + ch.charCodeAt(0)) >>> 0; h %= 360;
-  const cols = [h, h+34, h+180, h+212, h+300].map((x, i) => 'hsl(' + (x % 360) + ' ' + (84 + i*2) + '% ' + [48,62,54,66,42][i] + '%)');
+  const cols = [h, h+34, h+180, h+212, h+300].map((x, i) => 'hsl(' + (x % 360) + ', ' + (84 + i*2) + '%, ' + [48,62,54,66,42][i] + '%)');
   setVars(cols, cols[1], null);
   const spots = ANCH.map((a, i) => 'radial-gradient(' + (82 + i*7) + '% ' + (82 + i*7) + '% at ' + (a[0]*100) + '% ' + (a[1]*100) + '%, ' + cols[i] + ', transparent 70%)');
   setMesh(spots.join(',') + ', linear-gradient(135deg, ' + cols[4] + ', ' + cols[0] + ' 40%, ' + cols[2] + ' 72%, ' + cols[3] + '), #050608');
@@ -823,7 +826,7 @@ function setCover(url){
   const show = () => { if (myTok !== setCoverTok) return; im.classList.add('on'); old.classList.remove('on'); E.cover.firstChild.nodeValue = ''; if (typeof extractPalette === 'function') extractPalette(url);
     var cb = document.getElementById('coverbg'); if (cb && document.documentElement.classList.contains('rich')) { cb.style.backgroundImage = 'url("' + String(url).replace(/"/g, '') + '")'; cb.classList.add('on'); } };
   if (im.getAttribute('src') === url && im.complete && im.naturalWidth) return show();
-  im.onload = show; im.onerror = () => {}; im.src = url;
+  im.onload = show; im.onerror = () => { if (!im._retry) { im._retry = true; im.src = url; } }; im._retry = false; im.src = url;
 }
 function clearCover(){ CV[0].classList.remove('on'); CV[1].classList.remove('on'); E.cover.firstChild.nodeValue = '♪'; var cb = document.getElementById('coverbg'); if (cb) cb.classList.remove('on'); }
 
@@ -1706,6 +1709,7 @@ function pollPlayer(){
       syncKeepAwake(localActive && !!r.json.is_playing);
       updateLocalBtn();
       onState(spotifyToState(r.json));
+      try { setTxt($('devLine'), localActive ? 'Sonando en esta pantalla' : (currentDeviceName ? 'Sonando en: ' + currentDeviceName : '')); } catch (e) {}
       if (window.__pendingRelogin && !r.json.is_playing) forceRelogin();
       schedulePoll(r.json.is_playing ? (localActive ? 12000 : 3000) : 12000);
     } else if (r.status === 204) {
@@ -1713,6 +1717,7 @@ function pollPlayer(){
       if (!bootHomeDone) { bootHomeDone = true; openHome(true); }
       if (expectTrack && Date.now() - expectTrack.at > 12000) { var et3 = expectTrack.track; expectTrack = null; toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et3); }
       onState({ media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false } });
+      try { setTxt($('devLine'), ''); } catch (e) {}
       if (window.__pendingRelogin) forceRelogin();
       refreshExtDevice();
       schedulePoll(12000);
@@ -2014,7 +2019,7 @@ function showLogin(show){
   var lb = $('spLoginLan');
   if (lb) { var showLan = !!show && !isLogged() && !!window.__musTizen; lb.style.display = showLan ? 'flex' : 'none'; lb.classList.toggle('show', showLan); }
   var lg = isLogged();
-  ['spDevices', 'spLibrary', 'spLogout'].forEach(function(id){ var el = $(id); if (el) el.classList.toggle('show', lg); });
+  ['spDevices', 'spLibrary', 'spLogout', 'spLibraryPlay'].forEach(function(id){ var el = $(id); if (el) el.classList.toggle('show', lg); });
   if (!lg) { var l = $('spLocal'); if (l) l.classList.remove('show'); }
   // En TV sin sesión el foco inicial debe caer en «Conectar Spotify»:
   // si no, el D-pad arranca en el reproductor y el botón queda inalcanzable.
@@ -3034,6 +3039,7 @@ function openPanel(tab){
   setFocus(panelTab === 'dev' ? $('tabDev') : panelTab === 'queue' ? $('tabQueue') : $('tabLib'));
 }
 $('lib').onclick = function(){ openHome(); };
+$('spLibraryPlay').onclick = function(){ openHome(); };
 $('spLibrary').onclick = function(){ openHome(); };
 $('spDevices').onclick = function(){ openPanel('dev'); };
 $('tabLib').onclick = function(){ if (panelTab !== 'lib') renderLibHome(); };
@@ -3100,8 +3106,8 @@ function homeCard(opts){
   if (opts.onclick) b.addEventListener('click', opts.onclick);
   return b;
 }
-async function loadHomeData(){
-  if (homeCache.at && homeCache.ok && Date.now() - homeCache.at < 60000) { renderHomeCards(); return homeCache; }
+async function loadHomeData(force){
+  if (!force && homeCache.at && homeCache.ok && Date.now() - homeCache.at < 60000) { renderHomeCards(); return homeCache; }
   var st = 0;
   try {
     var rr = await spotifyApi('/me/player/recently-played?limit=10');
@@ -3118,6 +3124,7 @@ async function loadHomeData(){
   return homeCache;
 }
 function renderHomeCards(){
+  try { var hr = $('homeRetry'); if (hr) hr.style.display = (homeCache.ok === false && !(homeCache.recent || []).length && !(homeCache.playlists || []).length) ? '' : 'none'; } catch (e) {}
   var hs = homeCache.status || fetchStatus || 0;
   setTxt($('homeNote'), homeCache.ok === false && !(homeCache.recent || []).length && !(homeCache.playlists || []).length
     ? (hs === 403 ? 'Faltan permisos de playlists: desconéctate y vuelve a conectarte.' : 'No se pudo cargar tu música' + (hs ? ' (' + hs + ')' : '') + '. Espera unos segundos y vuelve a abrir Explorar.')
@@ -3202,6 +3209,7 @@ $('homeNext').onclick = function(){ $('next').click(); };
 $('homePlay').onclick = function(){ $('play').click(); };
 $('homeFav').onclick = function(){ $('fav').click(); };
 $('homeClose').onclick = function(){ closeHome(); };
+$('homeRetry').onclick = function(){ loadHomeData(true); };
 $('homeDevChip').onclick = function(){ openPanel('dev'); };
 $('homeTabDev').onclick = function(){ openPanel('dev'); };
 $('homeTabInicio').onclick = function(){ if (panelOpen && panelTab === 'dev') { setPanelOpen(false); restorePanelFocus(); } try { setFocus($('homeSearchInput')); } catch (e) {} };
