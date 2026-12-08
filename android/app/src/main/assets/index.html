@@ -217,13 +217,13 @@ html.portrait .nowmain { flex: 1; min-width: 0; }
 /* Dispositivos potentes: más brillo y movimiento (en TV/LITE se queda quieto y rápido) */
 html.rich .mesh { animation: meshDrift 26s ease-in-out infinite alternate; }
 /* En TVs, ni Alto activa los efectos de pantalla completa (GPU débil: son los que trababan la UI) */
-html.tv #coverbg { display: none !important; }
-html.tv .mesh { animation: none !important; }
-html.tv #home { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
-html.tv #panel.open .sheet, html.tv #home.open { animation: none !important; }
-html.tv .l.on { text-shadow: none !important; }
-html.tv .card, html.tv .row { animation: none !important; }
-html.tv .hg, html.tv .sheet, html.tv .nowcard, html.tv #card, html.tv .home-head { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+html.tv.tizen #coverbg { display: none !important; }
+html.tv.tizen .mesh { animation: none !important; }
+html.tv.tizen #home { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+html.tv.tizen #panel.open .sheet, html.tv.tizen #home.open { animation: none !important; }
+html.tv.tizen .l.on { text-shadow: none !important; }
+html.tv.tizen .card, html.tv.tizen .row { animation: none !important; }
+html.tv.tizen .hg, html.tv.tizen .sheet, html.tv.tizen .nowcard, html.tv.tizen #card, html.tv.tizen .home-head { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
 @keyframes meshDrift { from { transform: scale(1) translate(0, 0); } to { transform: scale(1.12) translate(2%, -2%); } }
 html.rich .row, html.rich .card { transition: transform .18s var(--spring), background .18s; }
 html.rich .row:active, html.rich .card:active { transform: scale(.985); }
@@ -246,7 +246,7 @@ html.max #panel.open .sheet { animation: sheetInMax var(--d3) var(--spring) both
 @keyframes sheetInMax { 0% { opacity: 0; transform: translateY(22px) scale(.97); } 60% { opacity: 1; transform: translateY(-3px) scale(1.005); } 100% { transform: none; } }
 html.max:not(.paused) #cover { animation: coverBreathe 3.2s ease-in-out infinite alternate; }
 @keyframes coverBreathe { from { transform: scale(1); } to { transform: scale(1.015); } }
-html.tv.max #cover { animation: none; }
+html.tv.tizen.max #cover { animation: none; }
 html.max .mesh { animation-duration: 18s; }
 #home.open, #panel.open .sheet { animation: fadeIn .18s ease both; }
 html.lite #home.open, html.lite #panel.open .sheet { animation: fadeIn .18s ease both; }
@@ -357,7 +357,7 @@ html.portrait #htime { font-size: calc(110px * var(--u)); }
 }
 #card > * { position: relative; z-index: 1; }
 html:not(.lite) #card { -webkit-backdrop-filter: blur(18px) saturate(150%); backdrop-filter: blur(18px) saturate(150%); }
-html.lite #card, html.tv #card {
+html.lite #card, html.tv.tizen #card {
   background:
     linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,.04) 100%),
     radial-gradient(120% 60% at 50% 0%, rgba(255,255,255,.08), rgba(255,255,255,0) 60%);
@@ -559,9 +559,9 @@ html.ios.portrait #app.solo { padding-top:20px; padding-top:max(20px, calc(env(s
 /* Rendimiento TV (Chromium ~76): las capas a pantalla completa se pintan una
    sola vez; sin transiciones/animaciones/sombras/filtros por tecla. El fondo
    #bgs pasa de 5 radial-gradients a 1 lineal con las mismas variables --pN. */
-html.tv *, html.tv *::before, html.tv *::after { transition: none !important; animation: none !important; box-shadow: none !important; text-shadow: none !important; filter: none !important; }
-html.tv #bgs { background: linear-gradient(135deg, var(--p1), var(--p2) 45%, var(--p4)) !important; }
-html.tv .mesh { display: none !important; }
+html.tv.tizen *, html.tv.tizen *::before, html.tv.tizen *::after { transition: none !important; animation: none !important; box-shadow: none !important; text-shadow: none !important; filter: none !important; }
+html.tv.tizen #bgs { background: linear-gradient(135deg, var(--p1), var(--p2) 45%, var(--p4)) !important; }
+html.tv.tizen .mesh { display: none !important; }
 html.tv.keynav [data-nav].focused { outline: 4px solid var(--edge, #fff); outline-offset: 3px; }
 </style>
 <link rel="preconnect" href="https://lrclib.net">
@@ -705,7 +705,7 @@ const UA = navigator.userAgent || '';
 const TV_NATIVE = !!(window.NativeBridge && NativeBridge.isTv && NativeBridge.isTv());
 if (window.__musIOS) document.documentElement.classList.add('ios');
 window.__musTizen = !!(window.tizen || /Tizen|SMART-TV|SamsungBrowser/i.test(UA));
-if (window.__musTizen) document.documentElement.classList.add('tv');
+if (window.__musTizen) document.documentElement.classList.add('tv', 'tizen');
 const TV = TV_NATIVE || /TV|AFT|Fire|BRAVIA|Android TV|Google TV|Tizen|SMART-TV|SamsungBrowser/i.test(UA);
 const GPU = (function(){ try { var c = document.createElement('canvas'); var gl = c.getContext('webgl2') || c.getContext('webgl'); if (!gl) return ''; var ext = gl.getExtension('WEBGL_debug_renderer_info'); return ext ? String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)) : ''; } catch (e) { return ''; } })();
 const WEAK_GPU = /Mali-T|Mali-G31|Mali-G52|PowerVR|Adreno [34]\d\d/i.test(GPU);
@@ -971,7 +971,7 @@ function setActive(i){
     e.classList.toggle('on', on);
     e.style.opacity = on ? 1 : (i < 0 ? .4 : (side[dd-1] != null ? side[dd-1] : (j < i ? .18 : .25)));
     let b = 0;
-    if (!on && i >= 0) b = (document.documentElement.classList.contains('lite') || TV) ? 0 : Math.min(dd*.8, 3.5);
+    if (!on && i >= 0) b = document.documentElement.classList.contains('lite') ? 0 : Math.min(dd*.8, 3.5);
     e.style.filter = b > .1 ? 'blur(' + b.toFixed(2) + 'px)' : '';
   }
   place();
@@ -1206,6 +1206,7 @@ function setHub(h){
     ensureFocus();
   }
   if (h && lastState) hubUpdate(lastState);
+  try { applyQuality(qualityPref); } catch (e) {}
   clockTick(true);
   requestAnimationFrame(measure);
 }
@@ -2233,12 +2234,24 @@ function qualityLabel(full){
   if (qualityPref === 'auto') return full ? (LITE ? 'Automático (ligero)' : 'Automático (rico)') : 'Auto';
   return { low: 'Bajo', medium: 'Medio', high: 'Alto', max: 'Máximo' }[qualityPref] || 'Auto';
 }
+function effectiveQuality(q){
+  try {
+    if (window.__musTizen) return 'low';
+    if (TV_NATIVE) {
+      var browsing = false;
+      try { browsing = !!(panelOpen || homeOpen || hub); } catch (e) {}
+      if (browsing) return 'low';
+      return q === 'auto' ? 'high' : q;
+    }
+    return q === 'auto' ? (LITE ? 'low' : 'high') : q;
+  } catch (e) {
+    return q === 'auto' ? (LITE ? 'low' : 'high') : q;
+  }
+}
 function applyQuality(q){
   var root = document.documentElement;
   root.classList.remove('lite', 'rich', 'max');
-  var eff = q;
-  if (q === 'auto') eff = LITE ? 'low' : 'high';
-  if (TV && (eff === 'high' || eff === 'max')) eff = 'low'; /* GPU de TV: capado duro */
+  var eff = effectiveQuality(q);
   if (eff === 'low') root.classList.add('lite');
   else if (eff === 'high') root.classList.add('rich');
   else if (eff === 'max') { root.classList.add('rich'); root.classList.add('max'); }
@@ -2260,6 +2273,7 @@ function syncTabs(){
 }
 function setPanelOpen(open){
   panelOpen = open;
+  try { applyQuality(qualityPref); } catch (e) {}
   $('panel').classList.toggle('open', open);
   $('panel').setAttribute('aria-hidden', open ? 'false' : 'true');
   syncNativeOverlay();
@@ -3121,6 +3135,7 @@ window.__closeTop = function(){
 };
 function setHomeOpen(open){
   homeOpen = open;
+  try { applyQuality(qualityPref); } catch (e) {}
   $('home').classList.toggle('open', open);
   $('home').setAttribute('aria-hidden', open ? 'false' : 'true');
   syncNativeOverlay();
