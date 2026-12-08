@@ -14,6 +14,8 @@ import UIKit
 final class LocalPlayer: NSObject {
     var onMediaCommand: ((String) -> Void)?
     var onLocalState: ((String) -> Void)?
+    var onDebug: ((String) -> Void)?
+    private var currentFile = ""
 
     private let player = AVPlayer()
     private var timeObserver: Any?
@@ -79,6 +81,7 @@ final class LocalPlayer: NSObject {
 
     func play(fileName: String) {
         configureAudioSession()
+        currentFile = fileName
         let url = MusSchemeHandler.musDir.appendingPathComponent(fileName)
         player.replaceCurrentItem(with: AVPlayerItem(url: url))
         player.play()
@@ -100,6 +103,7 @@ final class LocalPlayer: NSObject {
     func stop() {
         player.pause()
         player.replaceCurrentItem(with: nil)
+        currentFile = ""
         markPlaying(false)
         baseElapsed = 0
     }
@@ -117,27 +121,23 @@ final class LocalPlayer: NSObject {
     }
 
     private func pushLocalState() {
-        // El JS lee este JSON vía NativeBridge.localState() (caché del shim).
-        let item = player.currentItem
-        let dur = (item?.duration.seconds).map { $0.isFinite ? $0 : 0 } ?? durationSec
-        let obj: [String: Any] = [
-            "playing": isPlayingNow,
-            "pos": Int(elapsedNow() * 1000),
-            "dur": Int(dur * 1000),
-        ]
-        if let data = try? JSONSerialization.data(withJSONObject: obj),
-           let s = String(data: data, encoding: .utf8) {
-            onLocalState?(s)
-        }
+        // Formato que espera el JS (igual que Android): "playing|posMs|durMs|file" o "none".
+        guard let item = player.currentItem else { onLocalState?("none"); return }
+        let dur = (item.duration.seconds.isFinite ? item.duration.seconds : durationSec)
+        onLocalState?("\(isPlayingNow)|\(Int(elapsedNow() * 1000))|\(Int(dur * 1000))|\(currentFile)")
     }
 
     // MARK: Now Playing
 
-    func setMediaInfo(title: String, artist: String, cover: String, durationMs: Double, playing: Bool, coverBase: String?) {
+    func setMediaInfo(title: String, artist: String, cover: String, durationMs: Double, posMs: Double, playing: Bool, coverBase: String?) {
         let changed = title != self.title || artist != self.artist || cover != self.coverRef
         self.title = title; self.artist = artist; self.coverRef = cover; self.coverBase = coverBase
         self.durationSec = durationMs / 1000
         if playing != isPlayingNow { markPlaying(playing) }
+        // Anclar el progreso a la posición real que reporta el JS (SDK/local):
+        // el sistema anima la barra desde elapsed+rate, no hace falta republicar posición.
+        baseElapsed = posMs / 1000
+        startedAt = playing ? Date() : nil
         if changed { loadArtwork(cover: cover) }
         publish()
     }
@@ -176,6 +176,7 @@ final class LocalPlayer: NSObject {
         claimAudioSession()
         session.nowPlayingInfoCenter.nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        onDebug?("active=\(session.isActive) can=\(session.canBecomeActive) titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category)")
     }
 
     private func refreshElapsed() {

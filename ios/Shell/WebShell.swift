@@ -54,7 +54,8 @@ if (!window.NativeBridge) {
     resumeLocalNative: function(){ call('resumeLocalNative'); },
     seekLocalNative: function(ms){ call('seekLocalNative', [ms]); },
     stopLocalNative: function(){ call('stopLocalNative'); },
-    localState: function(){ return __cache.localState || '{}'; },
+    localState: function(){ return __cache.localState || 'none'; },
+    debugNowPlaying: function(){ return __cache.nowPlayingDebug || ''; },
     setMediaInfo: function(t, a, c, d, p, n, e){ call('setMediaInfo', [t, a, c, d, p, n, e]); },
     clearMedia: function(){ call('clearMedia'); }
   };
@@ -149,12 +150,24 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         view.addSubview(webView)
 
         player.onMediaCommand = { [weak self] cmd in self?.execMediaCommand(cmd) }
-        player.onLocalState = { [weak self] json in self?.push(cacheKey: "localState", value: json) }
+        player.onLocalState = { [weak self] s in self?.push(cacheKey: "localState", value: s) }
+        player.onDebug = { [weak self] s in self?.push(cacheKey: "nowPlayingDebug", value: s) }
         downloader.onStatus = { [weak self] id, status in self?.push(cacheKey: "dl:\(id)", value: status) }
         downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
         push(cacheKey: "deviceModel", value: UIDevice.current.model)
         refreshDownloadsCache()
         loadApp(code: nil)
+    }
+
+    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
+        super.viewWillTransition(to: size, with: coordinator)
+        coordinator.animate(alongsideTransition: { [weak self] _ in
+            self?.webView.frame = CGRect(origin: .zero, size: size)
+        }, completion: { [weak self] _ in
+            guard let self else { return }
+            self.webView.frame = CGRect(origin: .zero, size: size)
+            self.webView.evaluateJavaScript("window.dispatchEvent(new Event('resize'))", completionHandler: nil)
+        })
     }
 
     private func loadApp(code: String?) {
@@ -244,7 +257,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "stopLocalNative": player.stop()
         case "setMediaInfo":
             player.setMediaInfo(title: s(0), artist: s(1), cover: s(2),
-                                durationMs: n(3), playing: n(4) > 0, coverBase: nil)
+                                durationMs: n(3), posMs: n(5), playing: n(4) > 0, coverBase: nil)
         case "clearMedia": player.clearMedia()
         default: break
         }

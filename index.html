@@ -507,6 +507,7 @@ html.portrait #homeClose { margin-left: auto; }
 html.ios #spFs, html.ios #homeFs { display: none !important; }
 /* iPhone: sin bloque de hora/fecha en modo música (la hora ya va en la status bar) */
 html.ios #clock { display: none !important; }
+html.rotating *, html.rotating *::before, html.rotating *::after { transition: none !important; animation: none !important; }
 html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-top) + 10px)); }
 @media (max-height: 520px) and (min-aspect-ratio: 3/2) {
   #app.solo #clock { top: max(6px, env(safe-area-inset-top)); }
@@ -688,6 +689,11 @@ function layout(){
   const w = innerWidth, h = innerHeight;
   U = Math.max(.6, Math.min(2.2, h / 1080));
   const portrait = h > w;
+  if (layout._p !== undefined && layout._p !== portrait) {
+    document.documentElement.classList.add('rotating');
+    clearTimeout(layout._rt); layout._rt = setTimeout(function(){ document.documentElement.classList.remove('rotating'); }, 380);
+  }
+  layout._p = portrait;
   const rs = document.documentElement.style;
   document.documentElement.classList.toggle('portrait', portrait);
   rs.setProperty('--u', U.toFixed(3));
@@ -700,6 +706,8 @@ function layout(){
 }
 
 window.addEventListener('resize', layout);
+window.addEventListener('orientationchange', function(){ requestAnimationFrame(layout); setTimeout(layout, 180); setTimeout(layout, 450); });
+if (window.visualViewport) visualViewport.addEventListener('resize', layout);
 
 /* ===== Fondo de color =====
    El iframe del widget tiene origen opaco: no puede leer la carátula.
@@ -2523,6 +2531,10 @@ async function renderDevices(){
   diagLine('Reproductor local', (sdkReady ? 'listo' : 'no listo (' + (!eme.ok ? 'sin Widevine' : sdkState) + ')') + (fbCount ? ' · rescates YT: ' + fbCount : ''));
   diagLine('Último error SDK', lastSdkError || 'ninguno');
   diagLine('Último intento de login', (function(){ try { return localStorage.getItem('sp_login_error') || 'ninguno'; } catch (e) { return 'ninguno'; } })());
+  if (window.__musIOS) {
+    diagLine('MediaSession web', (navigator.mediaSession && navigator.mediaSession.metadata && navigator.mediaSession.metadata.title) || '—');
+    diagLine('Now Playing iOS', (window.NativeBridge && NativeBridge.debugNowPlaying) ? (NativeBridge.debugNowPlaying() || '—') : '—');
+  }
   diagLine('Gráficos', GPU ? GPU.slice(0, 44) : '—');
   diagLine('Modo visual', (document.documentElement.classList.contains('max') ? 'máximo' : (document.documentElement.classList.contains('rich') ? 'rico' : (document.documentElement.classList.contains('lite') ? 'ligero' : 'medio'))) + (qualityPref !== 'auto' ? ' (' + qualityPref + ')' : ''));
   body.appendChild(diag);
