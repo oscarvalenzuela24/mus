@@ -563,6 +563,9 @@ html.tv.tizen *, html.tv.tizen *::before, html.tv.tizen *::after { transition: n
 html.tv.tizen #bgs { background: linear-gradient(135deg, var(--p1), var(--p2) 45%, var(--p4)) !important; }
 html.tv.tizen .mesh { display: none !important; }
 html.tv.keynav [data-nav].focused { outline: 4px solid var(--edge, #fff); outline-offset: 3px; }
+html.max #cover .cv.on { animation: coverZoom 36s ease-in-out infinite alternate; }
+@keyframes coverZoom { from { transform: scale(1.02); } to { transform: scale(1.1); } }
+html.rich #fill { box-shadow: 0 0 calc(12px * var(--u)) var(--edge-glow, rgba(255,255,255,.35)); }
 </style>
 <link rel="preconnect" href="https://lrclib.net">
 <link rel="preconnect" href="https://i.scdn.co">
@@ -1154,7 +1157,7 @@ document.addEventListener('keydown', e => {
     if (focusEl) { e.preventDefault(); activate(); }
     return;
   }
-  if (dirKeys && (e.keyCode === 10009 || e.key === 'GoBack' || e.key === 'XF86Back')) { e.preventDefault(); window.__closeTop && window.__closeTop(); return; }
+  if (dirKeys && (e.keyCode === 10009 || e.key === 'GoBack' || e.key === 'XF86Back' || e.keyCode === 82 || e.key === 'Menu')) { e.preventDefault(); window.__closeTop && window.__closeTop(); return; }
   if (e.key === 'MediaPlayPause' || e.keyCode === 85 || e.keyCode === 179 || e.keyCode === 10252) { if (e.repeat) return; e.preventDefault(); $('play').click(); return; }
   if (e.key === 'MediaTrackNext' || e.keyCode === 87 || e.keyCode === 176 || e.keyCode === 10253) { e.preventDefault(); $('next').click(); return; }
   if (e.key === 'MediaTrackPrevious' || e.keyCode === 88 || e.keyCode === 177 || e.keyCode === 10254) { e.preventDefault(); $('prev').click(); return; }
@@ -2104,6 +2107,7 @@ function afterLogin(){
   setHubStatus('Spotify conectado', 'Buscando reproducción…', 'Connect');
   initSdk();
   pollPlayer();
+  try { loadHomeData(); } catch (e) {}
   [80, 400, 1200].forEach(function(ms){ setTimeout(ensureFocus, ms); });
 }
 if (SPOTIFY_MODE) {
