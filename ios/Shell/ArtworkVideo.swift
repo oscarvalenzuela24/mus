@@ -26,7 +26,7 @@ enum ArtworkVideoMaker {
         }
         guard let cgImage = norm.cgImage else { return }
 
-        let tmpOut = out.deletingPathExtension().appendingExtension("tmp.mp4")
+        let tmpOut = out.deletingLastPathComponent().appendingPathComponent(out.lastPathComponent + ".tmp.mp4")
         try? fm.removeItem(at: tmpOut)
         guard let writer = try? AVAssetWriter(outputURL: tmpOut, fileType: .mp4) else { return }
         let settings: [String: Any] = [
