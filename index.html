@@ -544,6 +544,7 @@ html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-to
       </div>
       <div class="hub-hint"><svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg><span>Reproduce algo para ver carátula y letras</span></div>
       <button id="spLogin" class="sp-btn" data-nav="splogin" aria-label="Conectar Spotify">Conectar Spotify</button>
+      <button id="spLoginCode" class="sp-btn ghost" data-nav="splogincode" aria-label="Conectar con código en el teléfono" style="display:none">Conectar con código (teléfono)</button>
       <button id="spLocal" class="sp-btn ghost" data-nav="splocal" aria-label="Reproducir en esta pantalla">Reproducir en esta pantalla</button>
       <button id="spLibrary" class="sp-btn ghost" data-nav="splibrary" aria-label="Explorar música">Explorar música</button>
       <button id="spDevices" class="sp-btn ghost" data-nav="spdevices" aria-label="Escuchar en otro dispositivo">Escuchar en…</button>
@@ -1868,6 +1869,8 @@ function setHubStatus(t, s, meta){
 }
 function showLogin(show){
   var b = $('spLogin'); if (b) b.classList.toggle('show', !!show && !isLogged());
+  var cb = $('spLoginCode');
+  if (cb) { var showCode = !!show && !isLogged() && !!window.__musTizen; cb.style.display = showCode ? 'flex' : 'none'; cb.classList.toggle('show', showCode); }
   var lg = isLogged();
   ['spDevices', 'spLibrary', 'spLogout'].forEach(function(id){ var el = $(id); if (el) el.classList.toggle('show', lg); });
   if (!lg) { var l = $('spLocal'); if (l) l.classList.remove('show'); }
@@ -1896,6 +1899,58 @@ if (SPOTIFY_MODE) {
   setMesh('radial-gradient(60% 60% at 15% 20%, #1b2a4a, transparent 70%), radial-gradient(62% 62% at 86% 24%, #3a2440, transparent 72%), radial-gradient(60% 60% at 78% 86%, #402030, transparent 70%), radial-gradient(58% 58% at 16% 82%, #102838, transparent 70%), #050608');
 } else hashPal('init');
 $('spLogin').onclick = function(){ spotifyLogin(); };
+if ($('spLoginCode')) $('spLoginCode').onclick = function(){ spotifyLoginCode(); };
+function spotifyLoginCode(){
+  if (!SP.clientId || SP.clientId === 'TU_CLIENT_ID_DE_SPOTIFY') { toast('Falta el Client ID de Spotify', 5000, true); return; }
+  var verifier = genVerifier();
+  var oauthState = genVerifier().slice(0, 24);
+  try { localStorage.setItem('sp_verifier', verifier); localStorage.setItem('sp_oauth_state', oauthState); } catch (e) {}
+  sha256B64(verifier).then(function(challenge){
+    var q = new URLSearchParams({ client_id: SP.clientId, response_type: 'code', redirect_uri: spotifyRedirect(), scope: SP.scopes, code_challenge_method: 'S256', code_challenge: challenge, state: oauthState });
+    var url = 'https://accounts.spotify.com/authorize?' + q.toString();
+    try { localStorage.setItem('sp_tizen_login_url', url); } catch (e) {}
+    setHubStatus('Conectar con el teléfono', 'Abre el enlace de abajo en tu teléfono, inicia sesión y pega el código que te dé Spotify', '…');
+
+    var old = document.getElementById('tizenLoginHelp'); if (old) old.remove();
+    var box = document.createElement('div');
+    box.id = 'tizenLoginHelp';
+    box.style.cssText = 'position:fixed;inset:0;z-index:60;display:flex;align-items:center;justify-content:center;background:rgba(3,4,8,.88)';
+    box.innerHTML =
+      '<div style="max-width:900px;width:92vw;background:#11141c;border:1px solid rgba(255,255,255,.16);border-radius:18px;padding:22px;color:#fff;font-family:system-ui,sans-serif">' +
+      '<div style="font-size:24px;font-weight:800;margin-bottom:10px">Conectar Spotify con el teléfono</div>' +
+      '<div style="font-size:17px;line-height:1.5;color:rgba(255,255,255,.85)">1) En tu teléfono abre este enlace e inicia sesión en Spotify:</div>' +
+      '<div id="tlUrl" style="margin:12px 0;padding:10px 12px;border-radius:10px;background:rgba(255,255,255,.08);font-size:13px;word-break:break-all;max-height:120px;overflow:hidden"></div>' +
+      '<div style="font-size:17px;line-height:1.5;color:rgba(255,255,255,.85)">2) Spotify te llevará a una página <b>mus://callback?code=…</b> (puede verse como error: es normal). Copia solo el valor de <b>code=</b>.</div>' +
+      '<div style="font-size:17px;line-height:1.5;color:rgba(255,255,255,.85);margin-top:10px">3) Pégalo abajo y pulsa <b>Conectar</b>.</div>' +
+      '<input id="tlCode" type="text" placeholder="Pega aquí el código (code=…)" style="width:100%;margin-top:10px;box-sizing:border-box;padding:12px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.08);color:#fff;font-size:18px">' +
+      '<div style="display:flex;gap:10px;margin-top:14px">' +
+      '<button id="tlGo" data-nav="tllogin" style="padding:12px 18px;border-radius:99px;background:#1ed760;color:#04150a;font-weight:800;font-size:17px">Conectar</button>' +
+      '<button id="tlCancel" data-nav="tlcancel" style="padding:12px 18px;border-radius:99px;background:rgba(255,255,255,.12);color:#fff;font-weight:700;font-size:17px">Cancelar</button>' +
+      '</div></div>';
+    document.body.appendChild(box);
+    var urlEl = box.querySelector('#tlUrl'); if (urlEl) urlEl.textContent = url;
+    var inp = box.querySelector('#tlCode');
+    var go = box.querySelector('#tlGo');
+    var cancel = box.querySelector('#tlCancel');
+    function closeHelp(){ box.remove(); }
+    if (cancel) cancel.onclick = closeHelp;
+    if (go) go.onclick = function(){
+      var v = (inp && inp.value || '').trim();
+      var m = v.match(/[?&]code=([^&]+)/) || v.match(/^code=([^&]+)/) || v.match(/^([A-Za-z0-9._~-]{20,})$/);
+      var code = m ? decodeURIComponent(m[1]) : v;
+      if (!code) { toast('Pega el código de la vuelta de Spotify', 4000, true); return; }
+      closeHelp();
+      spotifyExchange(code);
+    };
+    if (inp) {
+      inp.addEventListener('keydown', function(ev){
+        ev.stopPropagation();
+        if (ev.key === 'Enter') { ev.preventDefault(); if (go) go.click(); }
+      });
+    }
+    try { setFocus(go); } catch (e) {}
+  });
+}
 $('spLocal').onclick = function(){ startSomewhere().then(function(ok){ if (!ok) noDeviceToast(); }); };
 
 /* ===== Panel: biblioteca de playlists + selector de dispositivo de salida ===== */

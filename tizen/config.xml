@@ -18,4 +18,5 @@
         <tizen:mime name="text/html"/>
     </tizen:app-control>
     <tizen:setting screen-orientation="auto-rotation" context-menu="enable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
+    <tizen:allow-navigation>accounts.spotify.com api.spotify.com open.spotify.com *.spotify.com *.scdn.co mus</tizen:allow-navigation>
 </widget>
