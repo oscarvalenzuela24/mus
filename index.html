@@ -562,7 +562,9 @@ html.ios.portrait #app.solo { padding-top:20px; padding-top:max(20px, calc(env(s
 html.tv.tizen *, html.tv.tizen *::before, html.tv.tizen *::after { transition: none !important; animation: none !important; box-shadow: none !important; text-shadow: none !important; filter: none !important; }
 html.tv.tizen #bgs { background: linear-gradient(135deg, var(--p1), var(--p2) 45%, var(--p4)) !important; }
 html.tv.tizen .mesh { display: none !important; }
-html.tv.keynav [data-nav].focused { outline: 4px solid var(--edge, #fff); outline-offset: 3px; }
+html.tv.keynav [data-nav].focused { outline: 2px solid rgba(255,255,255,.65); outline-offset: 2px; }
+html.tv.keynav #cover.focused { outline-offset: 2px; }
+html.tv.keynav button.focused, html.tv.keynav #cover.focused { animation: none; }
 html.max #cover .cv.on { animation: coverZoom 36s ease-in-out infinite alternate; }
 @keyframes coverZoom { from { transform: scale(1.02); } to { transform: scale(1.1); } }
 html.rich #fill { box-shadow: 0 0 calc(12px * var(--u)) var(--edge-glow, rgba(255,255,255,.35)); background: linear-gradient(90deg, var(--edge, #fff), #fff); }
@@ -1045,7 +1047,8 @@ function setFocus(el){
   focusEl = el;
   if (el) {
     el.classList.add('focused');
-    if (!window.__musTizen && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) { try { el.focus(); } catch (e) {} }
+    try { if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA' && document.activeElement && (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'TEXTAREA')) document.activeElement.blur(); } catch (e) {}
+    if (!TV && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) { try { el.focus(); } catch (e) {} }
     if (el.id === 'lyr') { sel = idx >= 0 ? idx : (L.length ? 0 : -1); paintSel(); place(); }
     else clearSel();
   } else clearSel();
@@ -1114,7 +1117,7 @@ function activate(){
 document.addEventListener('keydown', e => {
   if (!dirKeys) dirKeys = true;
   const tag = (e.target && e.target.tagName) || '';
-  if (/INPUT|TEXTAREA|SELECT/.test(tag)) {
+  if (/INPUT|TEXTAREA|SELECT/.test(tag) && focusEl === e.target) {
     /* Con el buscador: teclado abierto = las teclas son del IME; cerrado, Centro lo abre
        y las flechas navegan fuera del campo (si no, el D-pad queda atrapado en el input) */
     if (ownImeOpen || (e.key && e.key.length === 1)) return;
