@@ -505,6 +505,9 @@ html.portrait .tab { white-space: nowrap; }
 
 html.portrait #homeClose { margin-left: auto; }
 html.ios #spFs, html.ios #homeFs { display: none !important; }
+/* iPhone: sin bloque de hora/fecha en modo música (la hora ya va en la status bar) */
+html.ios #clock { display: none !important; }
+html.ios.portrait #app.solo { padding-top: max(20px, calc(env(safe-area-inset-top) + 10px)); }
 @media (max-height: 520px) and (min-aspect-ratio: 3/2) {
   #app.solo #clock { top: max(6px, env(safe-area-inset-top)); }
   #app.solo #time { font-size: calc(38px * var(--u)); }
@@ -689,7 +692,7 @@ function layout(){
   document.documentElement.classList.toggle('portrait', portrait);
   rs.setProperty('--u', U.toFixed(3));
   let art, lyrw, gap;
-  if (portrait) { art = Math.min(340*U, w*.84, h*.34); lyrw = Math.max(0, w - 24); gap = 0; }
+  if (portrait) { art = Math.min(360*U, w*.88, h*.36); lyrw = Math.max(0, w - 24); gap = 0; }
   else { art = Math.min(380*U, w*.24, h*.55); lyrw = Math.min(w*.36, 700*U); gap = w*.07; }
   rs.setProperty('--art', art.toFixed(1) + 'px');
   rs.setProperty('--lyrw', lyrw.toFixed(1) + 'px');
