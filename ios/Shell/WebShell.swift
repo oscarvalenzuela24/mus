@@ -1,0 +1,273 @@
+import AuthenticationServices
+import SwiftUI
+import WebKit
+
+// MARK: - Puente --------------------------------------------------------------
+// El JS llama window.NativeBridge.<metodo>(...) igual que en Android.
+// WKScriptMessageHandler es asíncrono, así que un shim inyectado en
+// document-start expone la misma API síncrona/aparente: los métodos con
+// retorno leen de una caché que el nativo rellena con __bridgePush(...),
+// y los de "disparar y olvidar" hacen postMessage al handler Swift.
+//
+// Métodos que usa index.html (verificado por grep):
+//   isTv, openAuth, clearHistory, consumeCode, deviceModel, setKeepAwake,
+//   setFullscreen, setPanelOpen, showKeyboard, hideKeyboard, openExternal,
+//   listDownloads, saveFile, ytSearchAsync, ytSearchResult, ytDownload,
+//   downloadStatus, deleteDownload, playLocalFileNative, pauseLocalNative,
+//   resumeLocalNative, seekLocalNative, stopLocalNative, localState,
+//   setMediaInfo, clearMedia
+
+private let bridgeShim = """
+window.__musIOS = 1;
+if (!window.NativeBridge) {
+  var __pending = {}, __seq = 0, __cache = {};
+  window.__bridgeReply = function(id, v){ if (__pending[id]) { __pending[id](v); delete __pending[id]; } };
+  window.__bridgePush = function(k, v){ __cache[k] = v; };
+  function call(m, a) {
+    return new Promise(function(res) {
+      var id = ++__seq; __pending[id] = res;
+      window.webkit.messageHandlers.musBridge.postMessage({ id: id, m: m, a: a || [] });
+      setTimeout(function(){ delete __pending[id]; }, 30000);
+    });
+  }
+  window.NativeBridge = {
+    isTv: function(){ return false; },
+    deviceModel: function(){ return __cache.deviceModel || 'iPhone'; },
+    openAuth: function(u){ call('openAuth', [u]); },
+    clearHistory: function(){ call('clearHistory'); },
+    consumeCode: function(){ return __cache.oauthCode || ''; },
+    setKeepAwake: function(on){ call('setKeepAwake', [on ? 1 : 0]); },
+    setFullscreen: function(f){ call('setFullscreen', [f ? 1 : 0]); },
+    setPanelOpen: function(o){ call('setPanelOpen', [o ? 1 : 0]); },
+    showKeyboard: function(){ call('showKeyboard'); return false; },
+    hideKeyboard: function(){ call('hideKeyboard'); },
+    openExternal: function(u){ call('openExternal', [u]); },
+    listDownloads: function(){ return __cache.downloads || '[]'; },
+    saveFile: function(f, b){ call('saveFile', [f, b]); return true; },
+    ytSearchAsync: function(q){ var id = ++__seq; call('ytSearchAsync', [q, id]); return id; },
+    ytSearchResult: function(id){ return __cache['search:' + id] || ''; },
+    ytDownload: function(v, b){ var id = ++__seq; call('ytDownload', [v, b, id]); return id; },
+    downloadStatus: function(id){ return __cache['dl:' + id] || 'working'; },
+    deleteDownload: function(f){ call('deleteDownload', [f]); },
+    playLocalFileNative: function(f){ call('playLocalFileNative', [f]); },
+    pauseLocalNative: function(){ call('pauseLocalNative'); },
+    resumeLocalNative: function(){ call('resumeLocalNative'); },
+    seekLocalNative: function(ms){ call('seekLocalNative', [ms]); },
+    stopLocalNative: function(){ call('stopLocalNative'); },
+    localState: function(){ return __cache.localState || '{}'; },
+    setMediaInfo: function(t, a, c, d, p, n, e){ call('setMediaInfo', [t, a, c, d, p, n, e]); },
+    clearMedia: function(){ call('clearMedia'); }
+  };
+}
+"""
+
+// MARK: - Scheme handler (como serveAsset/serveLocalFile en Android) ---------
+// musapp://app/index.html        -> web/index.html del bundle
+// musapp://app/local/<fichero>   -> <Documents>/mus/<fichero> (audio/portadas)
+
+final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
+    static let musDir: URL = {
+        let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = base.appendingPathComponent("mus", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    func webView(_ webView: WKWebView, start urlSchemeHandlerTask: WKURLSchemeTask) {
+        guard let url = urlSchemeHandlerTask.request.url else {
+            urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 400))
+            return
+        }
+        let path = url.path
+        let fileURL: URL?
+        let mime: String
+        if path.hasPrefix("/local/") {
+            let name = String(path.dropFirst("/local/".count))
+            fileURL = Self.musDir.appendingPathComponent(name)
+            mime = Self.mime(for: name)
+        } else {
+            fileURL = Bundle.main.url(forResource: "index", withExtension: "html")
+            mime = "text/html; charset=utf-8"
+        }
+        guard let fileURL, let data = try? Data(contentsOf: fileURL) else {
+            urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 404))
+            return
+        }
+        let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                                   headerFields: ["Content-Type": mime, "Content-Length": "\(data.count)"])!
+        urlSchemeHandlerTask.didReceive(resp)
+        urlSchemeHandlerTask.didReceive(data)
+        urlSchemeHandlerTask.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeHandlerTask: WKURLSchemeTask) {}
+
+    static func mime(for name: String) -> String {
+        let p = name.lowercased()
+        if p.hasSuffix(".m4a") || p.hasSuffix(".mp4") { return "audio/mp4" }
+        if p.hasSuffix(".webm") { return "audio/webm" }
+        if p.hasSuffix(".mp3") { return "audio/mpeg" }
+        if p.hasSuffix(".ogg") { return "audio/ogg" }
+        if p.hasSuffix(".jpg") || p.hasSuffix(".jpeg") { return "image/jpeg" }
+        if p.hasSuffix(".png") { return "image/png" }
+        return "application/octet-stream"
+    }
+}
+
+// MARK: - Vista ---------------------------------------------------------------
+
+struct WebShellView: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> WKWebViewController {
+        WKWebViewController()
+    }
+    func updateUIViewController(_ uiViewController: WKWebViewController, context: Context) {}
+}
+
+final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate {
+    private var webView: WKWebView!
+    private let scheme = MusSchemeHandler()
+    private let player = LocalPlayer()
+    private let downloader = DownloadManager()
+    private var authSession: ASWebAuthenticationSession?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let config = WKWebViewConfiguration()
+        config.setURLSchemeHandler(scheme, forURLScheme: "musapp")
+        config.websiteDataStore = .default() // localStorage persistente (tokens mus)
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        // Sin esto el SDK de Spotify no tiene gesto para autoplay en iOS;
+        // aun así, construir el Player en un gesto del usuario (ver README).
+        config.userContentController.addUserScript(
+            WKUserScript(source: bridgeShim, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        config.userContentController.add(self, name: "musBridge")
+
+        webView = WKWebView(frame: view.bounds, configuration: config)
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        webView.navigationDelegate = self
+        view.addSubview(webView)
+
+        player.onMediaCommand = { [weak self] cmd in self?.execMediaCommand(cmd) }
+        player.onLocalState = { [weak self] json in self?.push(cacheKey: "localState", value: json) }
+        downloader.onStatus = { [weak self] id, status in self?.push(cacheKey: "dl:\(id)", value: status) }
+        downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
+        push(cacheKey: "deviceModel", value: UIDevice.current.model)
+        refreshDownloadsCache()
+        loadApp(code: nil)
+    }
+
+    private func loadApp(code: String?) {
+        var url = URL(string: "musapp://app/index.html")!
+        if let code, !code.isEmpty {
+            url = url.appending(queryItems: [URLQueryItem(name: "code", value: code)])
+        }
+        webView.load(URLRequest(url: url))
+    }
+
+    private func push(cacheKey: String, value: String) {
+        let js = "window.__bridgePush && window.__bridgePush(\(jsQuote(cacheKey)), \(jsQuote(value)))"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func reply(id: Int, value: String?) {
+        let v = value ?? ""
+        let js = "window.__bridgeReply && window.__bridgeReply(\(id), \(jsQuote(v)))"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func execMediaCommand(_ cmd: String) {
+        let js = "window.__mediaCommand && window.__mediaCommand(\(jsQuote(cmd)))"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func refreshDownloadsCache() {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
+        let audio = names.filter { $0.hasSuffix(".m4a") || $0.hasSuffix(".mp4") || $0.hasSuffix(".webm") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg") }
+        let json = (try? JSONSerialization.data(withJSONObject: audio.sorted())) ?? Data("[]".utf8)
+        push(cacheKey: "downloads", value: String(data: json, encoding: .utf8) ?? "[]")
+        // TODO(iOS): el JS espera objetos {name,size}; ajustar formato al portar la lista.
+    }
+
+    // MARK: Login Spotify (ASWebAuthenticationSession, callback mus://)
+
+    private func openAuth(urlString: String) {
+        guard let url = URL(string: urlString) else { return }
+        let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "mus") { [weak self] callback, error in
+            guard let self else { return }
+            if let callback { handleOAuth(callback) }
+        }
+        session.presentationContextProvider = self
+        session.prefersEphemeralWebBrowserSession = false
+        authSession = session
+        session.start()
+    }
+
+    private func handleOAuth(_ url: URL) {
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let code = comps?.queryItems?.first { $0.name == "code" }?.value ?? ""
+        guard !code.isEmpty else { return }
+        push(cacheKey: "oauthCode", value: code)
+        webView.evaluateJavaScript("window.__spotifyCode && window.__spotifyCode(\(jsQuote(code)))", completionHandler: nil)
+        // Igual que en Android: volver a la app con el código en la URL (boot lo lee sin puente).
+        loadApp(code: code)
+    }
+
+    // MARK: WKScriptMessageHandler
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let m = body["m"] as? String else { return }
+        let id = body["id"] as? Int ?? 0
+        let a = body["a"] as? [Any] ?? []
+        func s(_ i: Int) -> String { a.indices.contains(i) ? String(describing: a[i]) : "" }
+        func n(_ i: Int) -> Double { a.indices.contains(i) ? (a[i] as? NSNumber)?.doubleValue ?? 0 : 0 }
+
+        switch m {
+        case "openAuth": openAuth(urlString: s(0))
+        case "clearHistory": webView.back(); webView.forward()
+        case "setKeepAwake": UIApplication.shared.isIdleTimerDisabled = n(0) > 0
+        case "setFullscreen", "setPanelOpen", "showKeyboard", "hideKeyboard": break // iOS gestiona teclado/sistema
+        case "openExternal":
+            if let u = URL(string: s(0)) { UIApplication.shared.open(u) }
+        case "listDownloads": refreshDownloadsCache()
+        case "saveFile": downloader.saveFile(name: s(0), base64: s(1))
+        case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
+        case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)))
+        case "deleteDownload":
+            try? FileManager.default.removeItem(MusSchemeHandler.musDir.appendingPathComponent(s(0)))
+            refreshDownloadsCache()
+        case "playLocalFileNative": player.play(fileName: s(0))
+        case "pauseLocalNative": player.pause()
+        case "resumeLocalNative": player.resume()
+        case "seekLocalNative": player.seek(milliseconds: n(0))
+        case "stopLocalNative": player.stop()
+        case "setMediaInfo":
+            player.setMediaInfo(title: s(0), artist: s(1), cover: s(2),
+                                durationMs: n(3), playing: n(4) > 0, coverBase: nil)
+        case "clearMedia": player.clearMedia()
+        default: break
+        }
+        _ = id // las respuestas largas vuelven por __bridgePush; reply() se usa si hace falta
+    }
+
+    // MARK: WKNavigationDelegate
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url else { decisionHandler(.allow); return }
+        if url.scheme == "mus" { handleOAuth(url); decisionHandler(.cancel); return }
+        decisionHandler(.allow)
+    }
+}
+
+private func jsQuote(_ s: String) -> String {
+    let data = try? JSONSerialization.data(withJSONObject: [s])
+    let json = data.flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
+    return String(json.dropFirst().dropLast())
+}
+
+extension WKWebViewController: ASWebAuthenticationPresentationContextProviding {
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        view.window ?? ASPresentationAnchor()
+    }
+}

@@ -1,0 +1,17 @@
+# Android
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+
+# iOS / Xcode (el .xcodeproj lo genera XcodeGen desde ios/project.yml)
+ios/Mus.xcodeproj/
+ios/build/
+ios/DerivedData/
+*.xcuserstate
+xcuserdata/
+
+# Sistema
+.DS_Store
+Thumbs.db

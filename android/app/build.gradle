@@ -1,0 +1,35 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.phonebox.hub'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.phonebox.hub'
+        minSdk 25
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// Copia ../index.html (la raíz del proyecto) a assets antes de empaquetar.
+tasks.register('syncWeb', Copy) {
+    from rootProject.file('../index.html')
+    into 'src/main/assets'
+}
+tasks.matching { it.name.startsWith('merge') && it.name.endsWith('Assets') }.configureEach {
+    dependsOn 'syncWeb'
+}
