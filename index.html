@@ -1299,9 +1299,10 @@ function hasNative(){ return !!(window.NativeBridge && NativeBridge.openAuth); }
 function spotifyRedirect(){
   // iOS (shell WKWebView): redirect propio mus://callback (registrarlo en el dashboard).
   if (window.__musIOS) return 'mus://callback';
-  // Samsung Tizen empaquetado (file://): la vuelta es por Application Control
-  // con el esquema mus://callback; si algún día se sirve por HTTPS, usar su URL.
-  if (window.__musTizen) return location.protocol === 'file:' ? 'mus://callback' : location.origin + location.pathname;
+  // Samsung Tizen empaquetado (file://): OAuth se completa en la PC con el
+  // loopback registrado en Spotify y el code se pega en la TV. El canje exige
+  // EXACTAMENTE el mismo redirect_uri con el que se autorizó.
+  if (window.__musTizen) return location.protocol === 'file:' ? 'http://127.0.0.1:8766/callback' : location.origin + location.pathname;
   // En el WebView de la app el redirect válido es siempre el nativo: si el puente no
   // estuviera disponible en ese instante, devolver la URL https no registrada daría 400.
   if (hasNative() || location.host === 'appassets.androidplatform.net') return SP.nativeRedirect;
