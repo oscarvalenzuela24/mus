@@ -72,7 +72,7 @@ final class LocalPlayer: NSObject {
         lastClaimAt = now
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
         try? AVAudioSession.sharedInstance().setActive(true)
-        session?.becomeActiveIfPossible(nil)
+        session?.becomeActiveIfPossible(completion: nil)
     }
 
     // MARK: Reproducción local (mismos nombres que el puente Android)
