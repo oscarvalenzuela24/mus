@@ -318,7 +318,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.frameInfo.isMainFrame,
-              message.frameInfo.securityOrigin.scheme == "musapp",
+              message.frameInfo.securityOrigin.protocol == "musapp",
               message.frameInfo.securityOrigin.host == "app" else { return }
         guard let body = message.body as? [String: Any],
               let m = body["m"] as? String else { return }
