@@ -83,8 +83,9 @@ enum ArtworkVideoMaker {
                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { break }
             ctx.setFillColor(UIColor.black.cgColor)
             ctx.fill(CGRect(origin: .zero, size: size))
-            ctx.translateBy(x: 0, y: size.height)
-            ctx.scaleBy(x: 1, y: -1)
+            // Sin flip Y: el CVPixelBuffer es top-first y con el flip el clip
+            // salia invertido en el lock screen expandido (el preview, via
+            // UIGraphics, siempre se vio bien).
             ctx.draw(cgImage, in: rect)
             if adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(f), timescale: Int32(fps))) { framesWritten += 1 }
         }

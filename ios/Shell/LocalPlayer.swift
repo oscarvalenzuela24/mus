@@ -36,6 +36,9 @@ final class LocalPlayer: NSObject {
     private var artworkImage: UIImage?
     private var generatingHash: String?
     private var keepAlivePlayer: AVPlayer?
+    private var keepAliveToken: NSObjectProtocol?
+    private var keepAliveActive = false
+    private var centerTokens: [NSObjectProtocol] = []
     private var session: MPNowPlayingSession?
     private var lastClaimAt: Date = .distantPast
     private var npModel: AnyObject?
@@ -106,6 +109,16 @@ final class LocalPlayer: NSObject {
             self.claimAudioSession()
             self.publish()
         }
+        centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.lastClaimAt = .distantPast
+            self.claimAudioSession()
+            if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
+                self.player.play()
+            }
+            if self.keepAliveActive { self.keepAlivePlayer?.play() }
+            self.publish()
+        })
         // Interrupciones (llamada, Siri, otra app): pausar y reanudar si toca.
         NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
             guard let self else { return }
@@ -301,13 +314,14 @@ final class LocalPlayer: NSObject {
     /// del WKWebView (sin esto iOS suspende el WebView y el audio se corta).
     /// Reproduce un WAV de silencio en bucle a volumen 0 con la sesión .playback.
     private func setKeepAlive(_ on: Bool) {
+        keepAliveActive = on
         if !on { keepAlivePlayer?.pause(); return }
         if keepAlivePlayer == nil {
             let item = AVPlayerItem(url: silentWavURL())
             let p = AVPlayer(playerItem: item)
             p.volume = 0
             keepAlivePlayer = p
-            NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak p] _ in
+            keepAliveToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak p] _ in
                 p?.seek(to: .zero); p?.play()
             }
         }
@@ -408,13 +422,14 @@ final class LocalPlayer: NSObject {
         }
         claimAudioSession()
         session?.nowPlayingInfoCenter.nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         onDebug?("active=\(session?.isActive ?? false) can=\(session?.canBecomeActive ?? false) titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category)")
     }
 
     private func refreshElapsed() {
         if #available(iOS 27.0, *), npModel != nil { return }
         guard !title.isEmpty, let session else { return }
-        for center in [session.nowPlayingInfoCenter] {
+        for center in [session.nowPlayingInfoCenter, MPNowPlayingInfoCenter.default()] {
             guard var info = center.nowPlayingInfo else { continue }
             info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsedNow()
             info[MPNowPlayingInfoPropertyPlaybackRate] = isPlayingNow ? 1.0 : 0.0
