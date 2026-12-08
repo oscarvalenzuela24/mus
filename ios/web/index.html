@@ -673,24 +673,16 @@ document.documentElement.classList.add('hub');
 document.documentElement.classList.add('booting');
 const bootOff = () => { document.documentElement.classList.remove('booting'); requestAnimationFrame(function(){ document.documentElement.classList.add('ready'); }); };
 setTimeout(bootOff, 1100);
-if (window.__musTizen) {
-  // En Tizen el boot dura ~1 s y las teclas llegan antes de que exista foco:
-  // registrarlas igual (sin esto Return/Back/Media no se entregan a la página).
-  var _tk = [10009, 101, 10252, 10253, 10254, 10255, 10257, 10258, 37, 38, 39, 40];
-  try { _tk.forEach(function(k){ tizen.tvinputdevice.registerKey(k); }); } catch (e) {
-    try { tizen.tvinputdevice.registerKey('MediaPlayPause'); } catch (e2) {}
-  }
-}
 if (TV) document.documentElement.classList.add('keynav');
-if (window.__musTizen) {
+(function(){
   // Teclas del mando Samsung: sin registrarlas, Return/Back/Media no llegan como keydown.
-  var _tizenKeys = [10009, 101, 10252, 10253, 10254, 10255, 10257, 10258, 37, 38, 39, 40];
+  // Nada de esto puede tumbar el arranque: si el registro falla, mus igual pinta.
   try {
-    _tizenKeys.forEach(function(k){ tizen.tvinputdevice.registerKey(k); });
-  } catch (e) {
-    try { tizen.tvinputdevice.registerKey('MediaPlayPause'); } catch (e2) {}
-  }
-}
+    if (!window.__musTizen || !window.tizen || !tizen.tvinputdevice) return;
+    var keys = [10009, 101, 10252, 10253, 10254, 10255, 10257, 10258, 37, 38, 39, 40];
+    keys.forEach(function(k){ try { tizen.tvinputdevice.registerKey(k); } catch (e) {} });
+  } catch (e) {}
+})();
 addEventListener('keydown', () => document.documentElement.classList.add('keynav'), true);
 addEventListener('pointerdown', () => { if (!TV) document.documentElement.classList.remove('keynav'); }, true);
 
