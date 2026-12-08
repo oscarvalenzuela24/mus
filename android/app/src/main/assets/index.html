@@ -2065,7 +2065,19 @@ function initSdk(){
       if (!t) return;
       try { onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: t.duration_ms || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '' } }); } catch (e) {}
     });
-    sdkPlayer.addListener('initialization_error', function(e){ sdkState = 'error: ' + ((e && e.message) || 'inicialización'); console.log('sdk init', e); });
+    sdkPlayer.addListener('initialization_error', function(e){
+      sdkState = 'error: ' + ((e && e.message) || 'inicialización'); console.log('sdk init', e);
+      // Tras este error la instancia queda inutilizable (reconnect devuelve true pero nunca registra):
+      // recrearla desde cero, con throttle, en lugar de reconectar la misma.
+      if (Date.now() - (window.__sdkInitRetryAt || 0) > 10000) {
+        window.__sdkInitRetryAt = Date.now();
+        setTimeout(function(){
+          try { if (sdkPlayer) sdkPlayer.disconnect(); } catch (err) {}
+          sdkPlayer = null; sdkReady = false; window.__sdkInitStarted = false;
+          initSdk();
+        }, 3000);
+      }
+    });
     sdkPlayer.addListener('authentication_error', function(e){
       sdkState = 'error de token' + (e && e.message ? ': ' + String(e.message).slice(0, 60) : '');
       console.log('sdk auth', e);
@@ -2134,8 +2146,23 @@ function initSdk(){
   };
   if (window.Spotify && window.Spotify.Player) { window.onSpotifyWebPlaybackSDKReady(); return; }
   var s = document.createElement('script');
-  s.onerror = function(){ window.__sdkInitStarted = false; sdkState = 'error de carga del SDK'; };
-  s.src = 'https://sdk.scdn.co/spotify-player.js';
+  s.onerror = function(){
+    // Respaldo: si la copia local del SDK no cargara, probar el CDN oficial una vez.
+    if (s.src.indexOf('assets/sdk/player.js') >= 0 && !window.__sdkCdnFallback) {
+      window.__sdkCdnFallback = true;
+      var s2 = document.createElement('script');
+      s2.src = 'https://sdk.scdn.co/spotify-player.js';
+      s2.async = true;
+      s2.onerror = function(){ window.__sdkInitStarted = false; sdkState = 'error de carga del SDK'; };
+      document.head.appendChild(s2);
+      return;
+    }
+    window.__sdkInitStarted = false; sdkState = 'error de carga del SDK';
+  };
+  /* En el WebView de Android, el iframe embebido cross-origin del SDK no puede abrir DRM
+     (EME denegado en subframes ajenos): se carga la copia local (assets/sdk/player.js,
+     commiteada en el repo) cuyo iframe vive en este mismo origen. Resto: CDN oficial. */
+  s.src = (!window.__musIOS && hasNative()) ? 'https://appassets.androidplatform.net/assets/sdk/player.js' : 'https://sdk.scdn.co/spotify-player.js';
   s.async = true;
   document.head.appendChild(s);
   setTimeout(function(){
