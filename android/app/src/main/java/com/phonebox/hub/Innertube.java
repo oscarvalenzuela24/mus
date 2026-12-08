@@ -84,24 +84,25 @@ final class Innertube {
         int s = (sArr >= 0 && (sObj < 0 || sArr < sObj)) ? sArr : sObj;
         if (s < 0) throw new Exception("sw.js_data sin JSON");
         Object root = new org.json.JSONTokener(body.substring(s)).nextValue();
-        String vd = findVisitorData(root);
+        String vd = findVisitorData(root, 0);
         if (vd == null) throw new Exception("visitorData no encontrado en sw.js_data");
         visitorData = vd;
         return vd;
     }
 
-    private static String findVisitorData(Object el) {
+    private static String findVisitorData(Object el, int depth) {
+        if (depth > 64) return null;
         if (el instanceof JSONArray) {
             JSONArray a = (JSONArray) el;
             for (int i = 0; i < a.length(); i++) {
-                String r = findVisitorData(a.opt(i));
+                String r = findVisitorData(a.opt(i), depth + 1);
                 if (r != null) return r;
             }
         } else if (el instanceof JSONObject) {
             JSONObject o = (JSONObject) el;
             java.util.Iterator<String> it = o.keys();
             while (it.hasNext()) {
-                String r = findVisitorData(o.opt(it.next()));
+                String r = findVisitorData(o.opt(it.next()), depth + 1);
                 if (r != null) return r;
             }
         } else if (el instanceof String) {
@@ -146,11 +147,12 @@ final class Innertube {
         String resp = httpPost("https://www.youtube.com/youtubei/v1/search?key=" + API_KEY + "&prettyPrint=false",
                 body.toString(), playerHeaders(c, vd));
         JSONArray out = new JSONArray();
-        collectVideos(new JSONObject(resp), out, 10);
+        collectVideos(new JSONObject(resp), out, 10, 0);
         return out.toString();
     }
 
-    private static void collectVideos(Object el, JSONArray out, int limit) {
+    private static void collectVideos(Object el, JSONArray out, int limit, int depth) {
+        if (depth > 64) return;
         if (out.length() >= limit || el == null) return;
         if (el instanceof JSONObject) {
             JSONObject o = (JSONObject) el;
@@ -174,10 +176,10 @@ final class Innertube {
                 }
             }
             java.util.Iterator<String> it = o.keys();
-            while (it.hasNext() && out.length() < limit) collectVideos(o.opt(it.next()), out, limit);
+            while (it.hasNext() && out.length() < limit) collectVideos(o.opt(it.next()), out, limit, depth + 1);
         } else if (el instanceof JSONArray) {
             JSONArray a = (JSONArray) el;
-            for (int i = 0; i < a.length() && out.length() < limit; i++) collectVideos(a.opt(i), out, limit);
+            for (int i = 0; i < a.length() && out.length() < limit; i++) collectVideos(a.opt(i), out, limit, depth + 1);
         }
     }
 
@@ -312,6 +314,7 @@ final class Innertube {
         long written = 0;
         long expected = -1;
         boolean done = false;
+        boolean ended416 = false, ended200 = false;
         while (!done) {
             // Reintentos del mismo tramo (reanuda desde `written`), streams siempre cerrados.
             Exception lastErr = null;
@@ -328,7 +331,7 @@ final class Innertube {
                     for (Map.Entry<String, String> e : t.headers.entrySet()) c.setRequestProperty(e.getKey(), e.getValue());
                     c.setRequestProperty("Range", "bytes=" + written + "-" + (written + CHUNK - 1));
                     int code = c.getResponseCode();
-                    if (code == 416) { rangeEnd = true; break; }
+                    if (code == 416) { rangeEnd = true; ended416 = true; break; }
                     if (code != 200 && code != 206) throw new Exception("HTTP " + code + " al descargar");
                     boolean restart = (code == 200 && written > 0);
                     if (restart) { written = 0; expected = -1; }
@@ -356,7 +359,7 @@ final class Innertube {
                         if (written > MAX_BYTES) throw new Exception("descarga demasiado grande");
                         if (System.currentTimeMillis() > deadline) throw new Exception("descarga excedio el tiempo");
                     }
-                    if (code == 200) rangeEnd = true;
+                    if (code == 200) { rangeEnd = true; ended200 = true; }
                     else if (written - before < CHUNK) rangeEnd = true;
                     break;
                 } catch (Exception e) {
@@ -375,6 +378,7 @@ final class Innertube {
         }
         if (written == 0) throw new Exception("descarga vacía");
         if (expected > 0 && written != expected) throw new Exception("descarga incompleta (" + written + "/" + expected + " bytes)");
+        if (expected <= 0 && !ended416 && !ended200) throw new Exception("descarga incompleta (sin tamano total)");
     }
 
     private static String httpGet(String url, Map<String, String> headers) throws Exception {

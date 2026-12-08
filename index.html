@@ -1816,7 +1816,7 @@ function spotifyControl(role, v){
         if (nativePaused) { NativeBridge.resumeLocalNative(); nativePaused = false; }
         else { NativeBridge.pauseLocalNative(); nativePaused = true; }
         refreshLocalBadges();
-      } else if (localAudio.paused) { localAudio.play().then(function(){ refreshLocalBadges(); }).catch(function(){}); }
+      } else if (localAudio.paused) { localAudio.play().then(function(){ refreshLocalBadges(); }).catch(function(){ toast('No se pudo reproducir el archivo', 3500, true); refreshLocalBadges(); }); }
       else { localAudio.pause(); refreshLocalBadges(); }
       return true;
     }
@@ -1862,7 +1862,7 @@ function spotifyControl(role, v){
         return startSomewhere().then(function(ok){ if (!ok) noDeviceToast(); pollSoon(); });
       }
       return null;
-    }).catch(function(){});
+    }).catch(function(){ toast('Sin conexion con Spotify: revisa tu red', 3500, true); });
   })();
   return true;
 }
