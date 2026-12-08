@@ -30,6 +30,9 @@ final class LocalPlayer: NSObject {
     private var keepAlivePlayer: AVPlayer?
     private var session: MPNowPlayingSession!
     private var lastClaimAt: Date = .distantPast
+    private var npModel: AnyObject?
+    private var npSession: AnyObject?
+    private var lastPrimaryTitle = ""
 
     /// Hash estable (djb2) — el `hashValue` de Swift cambia entre ejecuciones
     /// y rompería la caché de clips/portadas entre sesiones.
@@ -41,8 +44,19 @@ final class LocalPlayer: NSObject {
 
     override init() {
         super.init()
-        session = MPNowPlayingSession(players: [player])
-        session.automaticallyPublishesNowPlayingInfo = false
+        if #available(iOS 27.0, *) {
+            // iOS 27+: framework NowPlaying (sesión local que puede ser primaria
+            // del sistema). No mezclar con MediaPlayer para la misma reproducción.
+            let m = NowPlayingModel()
+            m.onCommand = { [weak self] cmd in self?.onMediaCommand?(cmd) }
+            npModel = m
+            let sess = MediaSession(m)
+            npSession = sess
+            Task { try? await sess.requestToBecomeSystemPrimary() }
+        } else {
+            session = MPNowPlayingSession(players: [player])
+            session.automaticallyPublishesNowPlayingInfo = false
+        }
         configureAudioSession()
         configureRemoteCommands()
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
@@ -189,12 +203,38 @@ final class LocalPlayer: NSObject {
 
     func clearMedia() {
         setKeepAlive(false)
+        if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
+            m.title = ""; m.isPlaying = false; m.artworkImage = nil
+        }
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         title = ""; artist = ""; coverRef = ""; artworkImage = nil
     }
 
+    @available(iOS 27.0, *)
+    private func syncModel27(_ m: NowPlayingModel) {
+        m.title = title
+        m.artist = artist
+        m.durationSec = durationSec
+        m.elapsedSec = elapsedNow()
+        m.timestamp = Date()
+        m.isPlaying = isPlayingNow
+        m.artworkImage = artworkImage
+        m.artworkID = "mus-art-" + Self.stableHash(coverRef)
+        if title != lastPrimaryTitle, !title.isEmpty {
+            lastPrimaryTitle = title
+            if let sess = npSession as? MediaSession<NowPlayingModel> {
+                Task { try? await sess.requestToBecomeSystemPrimary() }
+            }
+        }
+    }
+
     private func publish() {
+        if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
+            syncModel27(m)
+            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category)")
+            return
+        }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: artist,
@@ -224,6 +264,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func refreshElapsed() {
+        if #available(iOS 27.0, *), npModel != nil { return }
         guard !title.isEmpty else { return }
         for center in [session.nowPlayingInfoCenter] {
             guard var info = center.nowPlayingInfo else { continue }
@@ -299,6 +340,7 @@ final class LocalPlayer: NSObject {
     // MARK: Comandos del sistema (Lock Screen / Control Center / auriculares)
 
     private func configureRemoteCommands() {
+        if #available(iOS 27.0, *), npModel != nil { return }
         registerCommands(MPRemoteCommandCenter.shared())
         registerCommands(session.remoteCommandCenter)
     }
