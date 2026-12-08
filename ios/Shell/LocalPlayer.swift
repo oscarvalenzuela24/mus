@@ -512,6 +512,7 @@ final class LocalPlayer: NSObject {
         }
     }
 
+    @available(iOS 26.0, *)
     private func animatedArtwork(variant: String, hash: String) -> MPMediaItemAnimatedArtwork? {
         guard let artworkImage else { return nil }
         let preview = croppedPreview(artworkImage, tall: variant == "3x4")
