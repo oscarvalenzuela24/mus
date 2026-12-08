@@ -1425,9 +1425,18 @@ const SP = {
   clientId: (function(){ try { return localStorage.getItem('sp_client_id') || ''; } catch (e) { return ''; } })() || '21bba62f09084d30a5f7a005775ea69e',
   nativeRedirect: 'phoneboxhub://callback',
   webUrl: (function(){ try { return localStorage.getItem('sp_web_url') || ''; } catch (e) { return ''; } })(),
-  scopes: 'streaming user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-read user-library-modify playlist-read-private playlist-read-collaborative user-read-recently-played',
+  scopes: 'streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-read user-library-modify playlist-read-private playlist-read-collaborative user-read-recently-played',
   backoffUntil: 0
 };
+/* El Web Playback SDK verifica con check_scope que el token tenga streaming +
+   user-read-email + user-read-private; sin los tres: "Invalid token scopes".
+   Un refresh NO agrega scopes: solo un login nuevo con la lista completa. */
+function musScopeMissing(sc){
+  if (!sc) return 'streaming';
+  var req = ['streaming', 'user-read-email', 'user-read-private'];
+  for (var i = 0; i < req.length; i++) if (sc.indexOf(req[i]) < 0) return req[i];
+  return null;
+}
 function hasNative(){ return !!(window.NativeBridge && NativeBridge.openAuth); }
 function spotifyRedirect(){
   // iOS (shell WKWebView): redirect propio mus://callback (registrarlo en el dashboard).
@@ -2000,7 +2009,7 @@ function syncKeepAwake(on){
 }
 function initSdk(){
   if (sdkPlayer || window.__sdkInitStarted || !isLogged()) return;
-  try { var sc0 = localStorage.getItem('sp_scope'); if (sc0 && sc0.indexOf('streaming') < 0) { toast('Tu sesión no incluye streaming. Vuelve a conectar Spotify.', 6000, true); forceRelogin(true); return; } } catch (e) {}
+  try { var sc0 = localStorage.getItem('sp_scope'), miss0 = sc0 ? musScopeMissing(sc0) : null; if (sc0 && miss0) { toast('Tu sesión no incluye el permiso ' + miss0 + ' que exige el reproductor local. Vuelve a conectar Spotify.', 6000, true); forceRelogin(true); return; } } catch (e) {}
   window.__sdkInitStarted = true;
   sdkState = 'cargando…';
   window.onSpotifyWebPlaybackSDKReady = function(){
@@ -2063,16 +2072,17 @@ function initSdk(){
       try { localStorage.setItem('sp_sdk_error', sdkState); } catch (err) {}
       if (e && String(e.message || '').toLowerCase().indexOf('scope') >= 0) {
         var scNow = ''; try { scNow = localStorage.getItem('sp_scope') || ''; } catch (err) {}
-        if (scNow && scNow.indexOf('streaming') < 0) {
-          // El token guardado REALMENTE carece de streaming: reconectar es el unico arreglo.
+        if (scNow && musScopeMissing(scNow)) {
+          // Al token guardado le falta un scope que exige el SDK; refrescar no lo agrega: reconectar.
+          var missNow = musScopeMissing(scNow);
           try { localStorage.removeItem('sp_scope'); } catch (err) {}
-          toast('Tu sesión no incluye el permiso de reproducción local (streaming). Vuelve a conectar Spotify.', 6000, true);
+          toast('Tu sesión no incluye el permiso ' + missNow + ' que exige el reproductor local. Vuelve a conectar Spotify.', 6000, true);
           forceRelogin(true);
           return;
         }
         // Contradiccion: el token dice tener streaming pero el SDK lo rechaza.
         // NO borrar la sesion (eso creaba el bucle de login): refrescar, reconectar y dejar constancia.
-        sdkState += ' [token con streaming; SDK lo rechaza]';
+        sdkState += ' [scopes requeridos presentes; SDK lo rechaza]';
         try { localStorage.setItem('sp_sdk_error', sdkState); } catch (err) {}
         window.__sdkScopeFails = (window.__sdkScopeFails || 0) + 1;
         if (!scNow && window.__sdkScopeFails >= 3) {
