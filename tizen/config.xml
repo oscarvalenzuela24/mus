@@ -1,26 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<widget xmlns="http://www.w3.org/ns/widgets" xmlns:tizen="http://tizen.org/ns/widgets"
-        id="https://developer.samsung.com/tv/mus.phonebox" version="1.0.0" viewmodes="maximized">
-  <tizen:application id="mus.phonebox.mus" package="mus.phonebox"/>
-  <name>mus</name>
-  <icon src="icon.png"/>
-  <content src="index.html"/>
-  <tizen:setting screen-orientation="landscape" context-menu="disable"
-                 background-support="disable" encryption="disable"
-                 hwkey-event="enable" enable-scrolling="true"/>
-  <tizen:profile name="tv-samsung"/>
-  <tizen:privilege name="http://tizen.org/privilege/internet"/>
-  <tizen:privilege name="http://tizen.org/privilege/application.launch"/>
-  <access origin="*" subdomains="true"/>
-  <access origin="https://accounts.spotify.com" subdomains="true"/>
-  <access origin="https://api.spotify.com" subdomains="true"/>
-  <access origin="https://sdk.scdn.co" subdomains="true"/>
-  <access origin="https://i.scdn.co" subdomains="true"/>
-  <access origin="https://lrclib.net" subdomains="true"/>
-  <access origin="https://www.youtube.com" subdomains="true"/>
-  <access origin="https://*.googlevideo.com" subdomains="true"/>
-  <access origin="https://*.piped.video" subdomains="true"/>
-  <access origin="https://*.private.coffee" subdomains="true"/>
-  <access origin="https://*.kavin.rocks" subdomains="true"/>
-  <tizen:content-security-policy>default-src * data: blob: 'unsafe-inline' 'unsafe-eval'; script-src * data: blob: 'unsafe-inline' 'unsafe-eval'; style-src * 'unsafe-inline'; img-src * data: blob:; media-src * blob: data:; connect-src *; frame-src *; worker-src * blob:; font-src * data:;</tizen:content-security-policy>
+<widget xmlns:tizen="http://tizen.org/ns/widgets" xmlns="http://www.w3.org/ns/widgets" id="http://mus.local/phonebox" version="1.0.0" viewmodes="fullscreen">
+    <access origin="*" subdomains="true"></access>
+    <tizen:application id="phonebox01.mus" package="phonebox01" required_version="2.3"/>
+    <author href="http://mus.local" email="mus@mus.local">mus</author>
+    <content src="index.html"/>
+    <description>mus - Spotify Premium player para Samsung TV (Tizen).</description>
+    <feature name="http://tizen.org/feature/screen.size.all"/>
+    <icon src="icon.png"/>
+    <name>mus</name>
+    <tizen:privilege name="http://developer.samsung.com/privilege/productinfo"/>
+    <tizen:privilege name="http://tizen.org/privilege/tv.inputdevice"/>
+    <tizen:profile name="tv"/>
+    <tizen:setting screen-orientation="auto-rotation" context-menu="enable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
 </widget>
