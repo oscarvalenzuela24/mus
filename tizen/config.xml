@@ -19,4 +19,5 @@
     </tizen:app-control>
     <tizen:setting screen-orientation="auto-rotation" context-menu="enable" background-support="disable" encryption="disable" install-location="auto" hwkey-event="enable"/>
     <tizen:allow-navigation>accounts.spotify.com api.spotify.com open.spotify.com *.spotify.com *.scdn.co mus</tizen:allow-navigation>
+    <tizen:content-security-policy>default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; script-src * 'unsafe-inline' 'unsafe-eval' data: blob:; style-src * 'unsafe-inline'; img-src * data: blob:; media-src * blob: data:; connect-src *; frame-src *</tizen:content-security-policy>
 </widget>
