@@ -562,6 +562,7 @@ html.ios.portrait #app.solo { padding-top:20px; padding-top:max(20px, calc(env(s
 html.tv *, html.tv *::before, html.tv *::after { transition: none !important; animation: none !important; box-shadow: none !important; text-shadow: none !important; filter: none !important; }
 html.tv #bgs { background: linear-gradient(135deg, var(--p1), var(--p2) 45%, var(--p4)) !important; }
 html.tv .mesh { display: none !important; }
+html.tv.keynav [data-nav].focused { outline: 4px solid var(--edge, #fff); outline-offset: 3px; }
 </style>
 <link rel="preconnect" href="https://lrclib.net">
 <link rel="preconnect" href="https://i.scdn.co">
@@ -1390,7 +1391,7 @@ $('mode').onclick = () => setMode(mode === 'lyr' ? 'solo' : 'lyr');
 let taps = 0, tapT, mode0;
 E.cover.onclick = () => { if (!taps) mode0 = mode; clearTimeout(tapT); tapT = setTimeout(() => taps = 0, 1200);
   if (++taps >= 5) { taps = 0; setMode(mode0); toggleDbg(); } else setMode(mode === 'lyr' ? 'solo' : 'lyr'); };
-function toggleDbg(v){ dbgOn = v == null ? !dbgOn : v; $('dbg').style.display = dbgOn ? 'block' : 'none'; renderDbg(); }
+function toggleDbg(v){ dbgOn = v == null ? !dbgOn : v; $('dbg').style.display = dbgOn ? 'block' : 'none'; try { if (window.__sdkLogSet) window.__sdkLogSet(dbgOn); } catch (e) {} renderDbg(); }
 function renderDbg(){
   if (!dbgOn) return; const s = lastState || {};
   $('dbg').textContent = 'phonebox: ' + (window.phonebox ? 'OK' : 'NO') + ' | lite: ' + LITE + ' | tv: ' + TV + '\nstate keys: ' + Object.keys(s).join(', ') +
@@ -1993,6 +1994,19 @@ function initSdk(){
       if (window.__sdkWasLocalPlaying) { window.__sdkWasLocalPlaying = false; try { transferLocal(); } catch (e) {} }
       toast('Este equipo ya puede reproducir audio');
       pollSoon();
+      if (!window.__sdkWatch) {
+        window.__sdkWatch = setInterval(function(){
+          try {
+            if (!sdkPlayer || !sdkReady || !localActive) return;
+            sdkPlayer.getCurrentState().then(function(st){
+              if (!st || !st.track_window || !st.track_window.current_track) return;
+              if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) return;
+              var t = st.track_window.current_track;
+              onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '' } });
+            }).catch(function(){});
+          } catch (e) {}
+        }, 3000);
+      }
     });
     sdkPlayer.addListener('not_ready', function(d){
       if (d.device_id === localDeviceId) { window.__sdkWasLocalPlaying = !!(M && M.playing); localDeviceId = ''; sdkState = 'desregistrado'; updateLocalBtn(); }
@@ -3363,6 +3377,68 @@ $('spLogout').onclick = function(){ logoutSpotify(); };
   else { showLogin(true); setHubStatus('Sin conexión', 'Conecta tu Spotify Premium para empezar', 'sin señal'); }
 })();
 clockTick(true);
+</script>
+
+<script>
+/* Diagnostico SDK/LAG (se activa con el mismo toggle que el panel dbg:
+   5 toques en la caratula o tecla d). Solo observa; quitar cuando no se use. */
+(function sdkLog(){
+  var box = null, lines = [], t0 = Date.now(), last = performance.now(), lastPos = -1, timers = [];
+  function log(s){ if (!box) return; lines.push(((Date.now()-t0)/1000).toFixed(1) + ' ' + s); if (lines.length > 14) lines.shift(); box.textContent = lines.join('\n'); }
+  function ensureBox(){
+    if (box) return;
+    box = document.createElement('div');
+    box.style.cssText = 'position:fixed;left:8px;bottom:8px;z-index:99999;font:14px/1.3 monospace;color:#0f0;background:rgba(0,0,0,.8);padding:6px 8px;white-space:pre;pointer-events:none';
+    document.body.appendChild(box);
+  }
+  function start(){
+    ensureBox(); box.style.display = 'block'; t0 = Date.now(); last = performance.now(); lastPos = -1;
+    if (timers.length) return;
+    timers.push(setInterval(function(){ var n = performance.now(), d = n - last - 100; last = n; if (d > 150) log('LAG hilo +' + Math.round(d) + 'ms'); }, 100));
+    timers.push(setInterval(function(){
+      try {
+        if (typeof sdkPlayer === 'undefined' || !sdkPlayer || typeof sdkReady === 'undefined' || !sdkReady) return;
+        sdkPlayer.getCurrentState().then(function(st){
+          if (!st) { log('estado null'); return; }
+          log((st.paused ? 'PAUSA' : 'play') + ' pos=' + ((st.position || 0)/1000).toFixed(1) + ' +' + (lastPos < 0 ? 0 : (st.position - lastPos)) + 'ms loading=' + !!st.loading + ' ' + (localActive ? 'local' : 'otro equipo'));
+          lastPos = st.position;
+        }).catch(function(e){ log('err ' + e); });
+      } catch (e) {}
+    }, 2000));
+    var iv = setInterval(function(){
+      try { if (typeof sdkPlayer === 'undefined' || !sdkPlayer) return; } catch (e) { return; }
+      clearInterval(iv);
+      try {
+        ['ready','not_ready','playback_error','autoplay_failed','authentication_error','account_error','initialization_error'].forEach(function(ev){
+          sdkPlayer.addListener(ev, function(d){ log(ev + ' ' + ((d && (d.message || d.device_id)) || '')); });
+        });
+      } catch (e) {}
+    }, 500);
+    timers.push(iv);
+  }
+  window.__sdkLogSet = function(on){ try { on ? start() : (box && (box.style.display = 'none')); } catch (e) {} };
+})();
+</script>
+<script>
+/* TV: paleta mas viva sin coste (un calculo por cancion, sobre applyRealPalette). */
+(function vividTV(){
+  if (!window.__musTizen || typeof applyRealPalette !== 'function') return;
+  function boost(hex){
+    var r = parseInt(hex.substr(1,2),16)/255, g = parseInt(hex.substr(3,2),16)/255, b = parseInt(hex.substr(5,2),16)/255;
+    var mx = Math.max(r,g,b), mn = Math.min(r,g,b), l = (mx+mn)/2, h = 0, s = 0, d = mx-mn;
+    if (d) { s = l > .5 ? d/(2-mx-mn) : d/(mx+mn);
+      h = mx===r ? ((g-b)/d + (g<b?6:0)) : mx===g ? (b-r)/d+2 : (r-g)/d+4; h /= 6; }
+    s = Math.min(1, s*1.55 + .12); l = Math.max(.34, Math.min(.58, l));
+    function f(p,q,t){ if(t<0)t+=1; if(t>1)t-=1; return t<1/6?p+(q-p)*6*t : t<1/2?q : t<2/3?p+(q-p)*(2/3-t)*6 : p; }
+    var q = l<.5 ? l*(1+s) : l+s-l*s, p = 2*l-q;
+    return '#'+[f(p,q,h+1/3),f(p,q,h),f(p,q,h-1/3)].map(function(v){ return ('0'+Math.round(v*255).toString(16)).slice(-2); }).join('');
+  }
+  var orig = applyRealPalette;
+  applyRealPalette = function(pal){
+    try { pal = Object.assign({}, pal, { colors: pal.colors.map(boost), edge: boost(pal.edge || pal.colors[0]) }); } catch (e) {}
+    orig(pal);
+  };
+})();
 </script>
 </body>
 </html>
