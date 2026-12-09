@@ -158,3 +158,176 @@ sistema de un arranque superpuesto).
 4. Di qué estaba haciendo la app cuando pausó: primer plano, bloqueo al
    instante, o tras unos segundos bloqueado (eso separa arranque-superpuesto
    de suspensión del sistema).
+
+## 5. Auditoría completa (5 frentes) — registro
+
+Estado verificado en el iPhone (27.2.1): primer plano bien; bloqueo con
+audio, controles y pintura estática (vía sesión WebKit de la página
+principal + elemento de silencio JS); carátula sin expandirse; fallos
+intermitentes al cambiar de música desde el Lock. Las 5 auditorías
+(primacía/expansión, segundo plano, controles, sincronía JS, carátulas)
+convergen en lo siguiente. Las líneas son del código al momento de auditar.
+
+### Veredicto sobre la expansión
+
+**Aceptar carátula estática para el online; animado solo para ficheros
+locales.** Expandir de verdad exige arte animado (claves `...AnimatedArtwork`
+clásicas o `AnimatedArtwork` del framework) en la sesión *primaria*, y para
+el online la primaria es la de WebKit, cuya metadata JS no tiene claves
+animadas. Todas las rutas nativas para ser primarios fueron medidas en el
+dispositivo: framework (pausa el audio al bloquear), centro por defecto
+(ignorado), sesión clásica ligada al looper (no pinta). El JPEG vertical
+`tall` puede no estar llegando siquiera (ver A1) y, aun llegando, la
+metadata estática no declara aspecto de ranura: WebKit reduce la lista a
+una imagen y el sistema la recorta a la cuadrada. Experimento discriminador
+pendiente y barato: arreglar A1, probar artwork *solo* tall y comprobar en
+el servidor local si WebKit pidió el `_tall.jpg` (200) — si lo pidió y sigue
+cuadrado, se borra el camino tall del online y no se invierte más ahí.
+
+### Críticos (puertas de un solo sentido y comandos perdidos)
+
+- **A1 · El sondeo del tall se bloquea para siempre.**
+  `probeTallArt` deja `__tallProbing[cover]=1` sin borrar jamás
+  (`index.html:2165-2175`); si el JPEG llega tras la ventana de ~10,8 s
+  (la generación compite con el render de clips y puede tardar más),
+  esa portada nunca vuelve a sondear en la vida de la página, y Swift no
+  avisa al terminar (`LocalPlayer.swift:744-759`). El hash djb2 JS ≡ Swift
+  está probado idéntico para URLs ASCII; el servidor local sirve bien.
+  Fix: Swift empuja aviso al escribir el JPEG (patrón `__localNativeEnded`)
+  + sondas sin techo mientras la portada sea la actual.
+- **A2 · El elemento de silencio JS se pausa sin reinicio.**
+  `pushMedia` sin título lo pausa (`index.html:3551`) y la rama con título
+  nunca lo re-arranca: solo lo hacen gestos (`spotifyControl`, plays).
+  Un estado vacío transitorio en segundo plano (204, retención de 4 s
+  vencida por cadencia de poll de 20 s) mata al guardián del WebContent
+  para siempre. Fix: re-arranque si hay título+playing al principio de
+  `pushMedia` (antes del dedupe), en `__musForeground` y en `resume`;
+  diferir la pausa en `!has` 15–30 s.
+- **A3 · `claimAudioSession` puede robar la primaria con la web pausada.**
+  La guarda mira `webPlaying` (falso en pausa), no la fuente
+  (`LocalPlayer.swift:290,299,302-310`): en la rama categoría≠.playback
+  llama `becomeActiveIfPossible` de la sesión clásica en cada publish.
+  Es el discriminador `cs=` del debug. Fix: guarda por fuente en todo el
+  camino de publicación (web ⇒ ni reclamar ni activar, sonando o pausada).
+- **A4 · El looper nativo ya no puede recuperarse nunca (código muerto).**
+  `setKeepAlive(true)` es no-op si el looper está pausado y suena web
+  (`LocalPlayer.swift:489-496`); todos los remedios (timer 2 s, bloquear,
+  media-services) heredan el no-op. El guardián real hoy es el elemento
+  JS. Fix por etapas: primero borrar los remedios no-op; después, con
+  matriz en dispositivo (bloqueo 10/30 min, interrupción, BT), retirar el
+  looper nativo para web en un commit aparte.
+- **A5 · Next/prev desde el Lock se pierden o se aplican al dispositivo
+  equivocado.** Cadena: snapshot de dispositivo viejo (`index.html:2059`,
+  poll en segundo plano de 15–30 s) → 404 → `on404` recupera *la misma
+  pista* y nunca reintenta el salto (`index.html:2040,2010-2034`); si ya
+  hay una recuperación en vuelo, el intención se descarta. Además el
+  vaciado de cola al desbloquear ocurre *antes* de que la recuperación y
+  el poll fresco terminen (`WebShell.swift:359-362`). Fix: revalidar
+  dispositivo al ejecutar si la foto tiene >~5 s, reintentar la intención
+  una vez tras recuperar (sin `device_id` de respaldo) y vaciar la cola
+  solo tras un poll fresco.
+- **A6 · La cola de comandos no tiene edad ni identidad.**
+  `pendingMediaCmds` guarda strings pelados (`WebShell.swift:451,476-487`):
+  un toggle/seek viejo se ejecuta al desbloquear contra el estado que
+  haya entonces, y dos next encolados se vacían seguidos y el segundo lo
+  come la guarda de 700 ms *en tiempo de ejecución*
+  (`index.html:2062-2066`) — doble salto perfecto colapsa a uno; un
+  salto duplicado por doble ruta llega tras la guarda y salta dos.
+  Fix: tuplas `(cmd, seq, ts)` con TTL (~10 s), colapsar play/pause al
+  último, guardar el conteo de next/prev; guarda de 700 ms sobre el
+  timestamp del toque, no de la ejecución.
+
+### Altos
+
+- **B1 · Tres rutas de comandos sin árbitro.** Sesión WebKit (handlers JS),
+  framework y centro clásico están registrados a la vez; cada publish
+  (2 s) discute la primacía. Un mismo toque puede llegar dos veces o a
+  rutas con semántica distinta (seek). Arquitectura objetivo: **una ruta
+  por fuente** — web: solo WebKit; local: solo framework (27+) o solo
+  clásico (<27), con seek nativo en `handleRemoteCommand` antes de
+  retirar el clásico.
+- **B2 · Play/pause absolutos implementados como toggle con estado
+  optimista.** `__mediaCommand('play')` mira `M.playing` (puede ser el
+  optimista de 6 s, `index.html:1101-1105,1462-1465`) y clic-a
+  `$('play')`; si `M` está stale, el toque se descarta o se invierte.
+  Fix: semántica absoluta idempotente en `spotifyControl('play'|'pause')`.
+- **B3 · Seek desde el Lock (ruta WebKit) no existe.** Solo hay handlers
+  play/pause/prev/next (`index.html:2149-2154`) pero sí se publica
+  `setPositionState` (hay barra que no hace nada); el debounce de 250 ms
+  en segundo plano se congela y al despertar aplica la posición a la
+  pista que haya entonces, o `onState` lo cancela. Fix: handlers
+  `seekto/seekbackward/seekforward`; sin debounce si está oculto; nº de
+  secuencia para descartar seeks fuera de orden.
+- **B4 · La bandera DJ parpadea por segmento.** `__musDJ` se recalcula en
+  cada `onState` según fuente/ctx/artista (`index.html:1439-1441`):
+  segmentos de música sin ctx lo ponen a false a mitad de sesión DJ y
+  se rearman los rescates a YouTube. Fix: bandera de sesión explícita
+  (solo la ponen playDJ/playContext DJ y la quitan las acciones
+  explícitas no-DJ), persistida.
+- **B5 · Rescates por reloj de pared tras suspensión.** `expectTrack`
+  (poll y sdkWatch), detector de salto y `playback_error` miden edades
+  con `Date.now()` pero solo se evalúan cuando el timer descongelado
+  corre: el primer tick tras despertar dispara con edades enormes,
+  en pausa y aunque otro dispositivo haya saltado. Fix: exigir
+  observación en ≥2 polls frescos, `is_playing` y edad desde la primera
+  *observación* del desajuste; `transportGen` capturado antes de los
+  `await` y limpiado en todo `playBody`.
+- **B6 · Cuatro fuentes de estado sin secuencia.** SDK state / sdkWatch
+  (3 s) / poll / optimista se pisan sin marcas de tiempo
+  (`index.html:2384-2391,2353-2374,1982,1462-1472`): respuestas viejas
+  pisan estado fresco si pasó la ventana de 4 s; `sdkWatch` pone
+  `localActive=true` con cualquier estado no nulo.
+- **B7 · `pushMedia`: clave sin id de pista ni posición, épocas que
+  churnean.** Remasters con mismo título/duración colisionan y nunca se
+  publican; las correcciones de posición nunca llegan al Lock (clave sin
+  pos, `index.html:3541`); `mediaEpoch++` del sondeo tall y de seeks
+  reconstruye metadata con flicker. Fix: clave += id + bucket de
+  posición (5 s), bandera tall explícita en vez de época.
+- **B8 · Observadores de sesión que contradicen al JS.**
+  Interrupción/ruta voltean `webPlaying` (contra el invariante declarado
+  en `LocalPlayer.swift:55`): `LocalPlayer.swift:201-224`. `didEnterBackground`
+  pausa el looper al instante si `webPlaying` es false transitorio
+  (`:157`), puenteando la gracia de 30 s. Fix: que solo `setMediaInfo`
+  voltee `webPlaying`; pausa diferida en background.
+- **B9 · `eval` con éxito ≠ comando aplicado.** La cola solo se llena si
+  `evaluateJavaScript` *responde* error; si el WebContent está suspendido
+  y no responde, el toque ni se ejecuta ni se encola
+  (`WebShell.swift:489-507`). Fix: marca de último callback OK; si está
+  stale, encolar primero y deduplicar en JS por id de pulsación.
+
+### Medios y bajos (selección)
+
+- `claimAudioSession` toca la sesión compartida con web pausada/buffering
+  (`setCategory` pisa el modo de WebKit): guarda por fuente con *force*
+  solo para local/reset (`LocalPlayer.swift:281-311`).
+- Publicar cada 2 s + generar clips MP4 con la app bloqueada quema
+  presupuesto térmico (jetsam): saltar stats si firma igual, diferir
+  clips en segundo plano (`LocalPlayer.swift:135-144,594-611,763-785`).
+  Para web solo hace falta el JPEG tall; los clips solo sirven a local.
+- `prefetchCover/prepareArtwork` no generan el tall (arranca en frío al
+  sonar); `pruneArtworkCache` puede borrar `_tall.jpg` ya anunciado.
+- `pollInFlight` sin watchdog: un fetch suspendido deja el poll en
+  no-op de 3 s para siempre (`index.html:1943-1947`).
+- Snapshot `sp_resume` solo se escribe en primer plano y vale 180 s:
+  un jetsam en segundo plano pierde la reanudación.
+- `isIdleTimerDisabled` con cuatro escritores; solo afecta a primer plano.
+- Cinco observers sin token retenido; helpers de comandos remotos nunca
+  se retiran; haptic también en comandos descartados.
+- `musDjb2` diverge de Swift solo con no-ASCII (UTF-16 vs UTF-8):
+  usar `TextEncoder` para ser exactos; URLs CDN no afectadas.
+
+### Orden de arreglo recomendado (sin tocar lo verificado)
+
+1. **A2 + B8-parte-segura**: auto-rearranque del elemento JS y pausa
+   diferida en `!has`; quitar volteos de `webPlaying` en observadores.
+2. **A3**: guarda por fuente en `claimAudioSession`/publish (incluido
+   dejar de sincronizar el modelo del framework para web).
+3. **A5+A6+B2+B3**: identidad/edad en comandos, revalidación de
+   dispositivo y reintento tras 404, play/pause absolutos, handlers seek.
+4. **B4+B5+B6+B7**: bandera DJ de sesión, rescates por observación,
+   secuencia en fuentes de estado, clave de `pushMedia`.
+5. **A1+tall-only**: aviso Swift→JS del JPEG listo y prueba
+   discriminadora; si WebKit lo pide y no expande, retirar el camino tall.
+6. **Limpieza por etapas**: sesión clásica del 27 fuera (tras seek nativo
+   local), looper nativo fuera para web, clips solo para local — cada
+   etapa con su matriz en dispositivo y el IPA bueno respaldado.
