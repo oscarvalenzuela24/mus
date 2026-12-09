@@ -83,7 +83,6 @@ final class LocalServer {
                   let file = try? FileHandle(forReadingFrom: MusSchemeHandler.musDir.appendingPathComponent(name)) else {
                 send(conn, status: "404 Not Found", headers: ["Content-Type": "text/plain"], body: Data()); return
             }
-            defer { try? file.close() }
             let total = (try? file.seekToEndOfFile()) ?? 0
             var start: UInt64 = 0, end: UInt64 = total > 0 ? total - 1 : 0
             var status = "200 OK"
@@ -98,22 +97,24 @@ final class LocalServer {
                     var out = "HTTP/1.1 416 Range Not Satisfiable\r\n"
                     for (k, v) in h416 { out += "\(k): \(v)\r\n" }
                     out += "\r\n"
+                    try? file.close()
                     conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in conn.cancel() })
                     return
                 }
             }
             try? file.seek(toOffset: start)
+            let contentLength: UInt64 = total > 0 ? end - start + 1 : 0
             var h = extra
             h["Content-Type"] = MusSchemeHandler.mime(for: name)
             h["Accept-Ranges"] = "bytes"
-            h["Content-Length"] = "\(end - start + 1)"
+            h["Content-Length"] = "\(contentLength)"
             h["Connection"] = "close"
             var out = "HTTP/1.1 \(status)\r\n"
             for (k, v) in h { out += "\(k): \(v)\r\n" }
             out += "\r\n"
             conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in })
-            if method == "HEAD" { conn.cancel(); return }
-            sendFileChunks(conn, handle: file, remaining: end - start + 1)
+            if method == "HEAD" { try? file.close(); conn.cancel(); return }
+            sendFileChunks(conn, handle: file, remaining: contentLength)
             return
         }
         send(conn, status: "404 Not Found", headers: ["Content-Type": "text/plain"], body: Data())
@@ -134,12 +135,12 @@ final class LocalServer {
     private func sendFileChunks(_ conn: NWConnection, handle: FileHandle, remaining: UInt64) {
         var left = remaining
         func step() {
-            if left == 0 { conn.cancel(); return }
+            if left == 0 { try? handle.close(); conn.cancel(); return }
             let n = Int(min(left, 256 * 1024))
-            guard let chunk = (try? handle.read(upToCount: n)) ?? nil, !chunk.isEmpty else { conn.cancel(); return }
+            guard let chunk = (try? handle.read(upToCount: n)) ?? nil, !chunk.isEmpty else { try? handle.close(); conn.cancel(); return }
             left -= UInt64(chunk.count)
             conn.send(content: chunk, completion: .contentProcessed { err in
-                if err != nil { conn.cancel() } else { step() }
+                if err != nil { try? handle.close(); conn.cancel() } else { step() }
             })
         }
         step()
