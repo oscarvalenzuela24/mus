@@ -362,6 +362,7 @@ html:not(.lite) #card { -webkit-backdrop-filter: blur(18px) saturate(150%); back
 /* TV en modo musica: detras de la tarjeta el fondo ya va difuminado (mesh + coverbg);
    quitar el backdrop-filter evita refiltrar esa zona cada frame con el mesh en movimiento. */
 html.tv.rich #card, html.tv.max #card, html.tv.med #card { -webkit-backdrop-filter: none; backdrop-filter: none; }
+html.ios #card { -webkit-backdrop-filter: none; backdrop-filter: none; }
 html.lite #card, html.tv.tizen #card {
   background:
     linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,.04) 100%),
@@ -463,6 +464,7 @@ html.portrait #app.solo #clock { top: 2vh; }
 html.portrait #app.lyr #clock { display: none; }
 html.portrait #info { gap: 8px; }
 html.portrait #lyr { height: 100%; padding-right: 0; }
+html.portrait .l { font-size: calc(34px * var(--u)); }
 
 /* La misma división que el lock: Display para lo grande, Text para lo pequeño */
 #htime, #time, #rings .vl, #stats .vl, .l, #note { font-family: var(--font-big); }
@@ -2440,6 +2442,12 @@ function effectiveQuality(q){
   try {
     if (window.__musTizen) return 'low';
     if (musLowPower()) return 'low';
+    if (window.__musIOS) {
+      var browsingIos = false;
+      try { browsingIos = !!(panelOpen || homeOpen || hub); } catch (e) {}
+      if (browsingIos) return 'low';
+      return q === 'auto' ? 'high' : q;
+    }
     if (TV_NATIVE) {
       var browsing = false;
       try { browsing = !!(panelOpen || homeOpen || hub); } catch (e) {}

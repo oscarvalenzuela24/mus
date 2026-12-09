@@ -1,5 +1,4 @@
 import AVFoundation
-import CoreImage
 import UIKit
 
 // Genera el clip de vídeo local que pide MPMediaItemAnimatedArtwork (iOS 26+)
@@ -16,7 +15,6 @@ enum ArtworkMode { case square, tall }
 enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-    private static let ci = CIContext()
 
     struct Layers { let bg: CGImage; let cover: CGImage; let fade: CGImage }
 
@@ -25,37 +23,11 @@ enum ArtworkComposer {
         return UIGraphicsImageRenderer(size: image.size, format: f).image { _ in image.draw(at: .zero) }.cgImage
     }
 
-    private static func blurredBackground(_ cg: CGImage, size: CGSize) -> CGImage? {
-        let small = CGSize(width: (size.width / 4).rounded(), height: (size.height / 4).rounded())
-        var img = CIImage(cgImage: cg)
-        let s = max(small.width / img.extent.width, small.height / img.extent.height)
-        img = img.transformed(by: CGAffineTransform(scaleX: s, y: s))
-        let ox = img.extent.minX + (img.extent.width - small.width) / 2
-        let oy = img.extent.minY + (img.extent.height - small.height) / 2
-        img = img.cropped(to: CGRect(x: ox, y: oy, width: small.width, height: small.height))
-                 .transformed(by: CGAffineTransform(translationX: -ox, y: -oy))
-        let rect = CGRect(origin: .zero, size: small)
-        img = img.clampedToExtent().applyingGaussianBlur(sigma: 14).cropped(to: rect)
-        img = img.applyingFilter("CIColorControls", parameters: [
-            kCIInputSaturationKey: 1.4, kCIInputBrightnessKey: -0.10, kCIInputContrastKey: 1.05])
-        return ci.createCGImage(img, from: rect, format: .BGRA8, colorSpace: srgb)
-    }
-
-    /// Máscara gris vertical: transparente en los bordes de la portada, opaca en el centro.
-    private static func fadeMask(height h: Int) -> CGImage? {
-        let gray = CGColorSpaceCreateDeviceGray()
-        guard let ctx = CGContext(data: nil, width: 4, height: h, bitsPerComponent: 8, bytesPerRow: 4,
-                                  space: gray, bitmapInfo: CGImageAlphaInfo.none.rawValue),
-              let g = CGGradient(colorSpace: gray, colorComponents: [0, 1, 1, 1, 1, 1, 0, 1],
-                                 locations: [0, 0.14, 0.86, 1], count: 4) else { return nil }
-        ctx.drawLinearGradient(g, start: .zero, end: CGPoint(x: 0, y: CGFloat(h)), options: [])
-        return ctx.makeImage()
-    }
-
     static func layers(for image: UIImage, size: CGSize) -> Layers? {
-        guard let cg = normalized(image), let bg = blurredBackground(cg, size: size),
-              let fade = fadeMask(height: 256) else { return nil }
-        return Layers(bg: bg, cover: cg, fade: fade)
+        // Diseno clasico (el que mejor se veia): portada a pantalla completa con
+        // zoom suave. Sin pipeline de desenfoque: preview y clips salen rapido.
+        guard let cg = normalized(image) else { return nil }
+        return Layers(bg: cg, cover: cg, fade: cg)
     }
 
     private static func fill(_ img: CGImage, _ size: CGSize, zoom: Double) -> CGRect {
@@ -71,20 +43,8 @@ enum ArtworkComposer {
         ctx.interpolationQuality = .high
         ctx.setFillColor(UIColor.black.cgColor)
         ctx.fill(CGRect(origin: .zero, size: size))
-        switch mode {
-        case .square:
-            ctx.draw(L.cover, in: fill(L.cover, size, zoom: 1.0 + 0.07 * e))
-        case .tall:
-            ctx.draw(L.bg, in: fill(L.bg, size, zoom: 1.12 - 0.05 * e))   // paralaje inverso
-            let side = size.width * (1.0 + 0.05 * e)
-            let rect = CGRect(x: (size.width - side) / 2,
-                              y: (size.height - side) / 2 + size.height * 0.04,
-                              width: side, height: side)
-            ctx.saveGState()
-            ctx.clip(to: rect, mask: L.fade)
-            ctx.draw(L.cover, in: rect)
-            ctx.restoreGState()
-        }
+        // 1:1 y 3:4: la portada llena el encuadre con zoom suave que vuelve (sin salto).
+        ctx.draw(L.cover, in: fill(L.cover, size, zoom: 1.0 + 0.07 * e))
     }
 
     /// Primer fotograma (idéntico al clip): sirve de vista previa estática.
