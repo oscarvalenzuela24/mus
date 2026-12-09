@@ -51,6 +51,9 @@ final class LocalPlayer: NSObject {
     private var npModel: AnyObject?
     private var npSession: AnyObject?
     private var lastPrimaryTitle = ""
+    private var webPlaying = false // solo lo pone setMediaInfo (online); no lo voltean interrupcion/ruta
+    private var primaryConfirmed = false
+    private var lastPrimaryReqAt: Date = .distantPast
 
     /// Hash estable (djb2) — el `hashValue` de Swift cambia entre ejecuciones
     /// y rompería la caché de clips/portadas entre sesiones.
@@ -73,8 +76,7 @@ final class LocalPlayer: NSObject {
                 self.npModel = m
                 let sess = MediaSession(m)
                 self.npSession = sess
-                try? await sess.requestToBecomeApplicationPrimary()
-                try? await sess.requestToBecomeSystemPrimary()
+                // Sin primacia aqui: el modelo aun no tiene contenido (content==nil).
             }
         } else {
             session = MPNowPlayingSession(players: [player])
@@ -111,6 +113,10 @@ final class LocalPlayer: NSObject {
         // (con título/artista y arte animado) sea el último escritor.
         publishTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self, !self.title.isEmpty else { return }
+            if self.webPlaying {
+                self.ensureKeepAlivePlayer()
+                if self.keepAlivePlayer?.timeControlStatus != .playing { self.keepAlivePlayer?.play() }
+            }
             self.publish()
         }
         // Al bloquearse/pasar a segundo plano, WebKit puede recuperar la sesión:
@@ -118,30 +124,31 @@ final class LocalPlayer: NSObject {
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.title.isEmpty else { return }
             // Al bloquear: primacia + keepAlive ya en marcha. Nada de tocar la
-            // categoria/sesion compartida con WebKit en este momento (la pausa);
-            // el claim ya es seguro aqui (en .playback solo re-activa, throttle 0).
-            self.lastClaimAt = .distantPast
-            self.claimAudioSession()
+            // categoria/sesion compartida con WebKit en este momento (la pausa).
             self.publish()
-            self.requestPrimary27()
-            if self.isPlayingNow { self.setKeepAlive(true); self.keepAlivePlayer?.play() }
+            self.requestPrimary27(force: true)
+            if self.webPlaying { self.ensureKeepAlivePlayer(); self.setKeepAlive(true); self.keepAlivePlayer?.play() }
         }
+        centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.webPlaying else { return }
+            self.ensureKeepAlivePlayer()
+            self.setKeepAlive(true)
+            self.keepAlivePlayer?.play()
+        })
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
                 self.player.play()
             }
             if self.keepAliveActive { self.keepAlivePlayer?.play() }
-            self.requestPrimary27()
+            self.requestPrimary27(force: true)
             self.publish()
         })
         // didBecomeActive: WebKit ya reasento su sesion; repetir el reclamo (idempotente).
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.title.isEmpty else { return }
-            self.requestPrimary27()
-            if self.isPlayingNow { self.setKeepAlive(true) }
-            self.lastClaimAt = .distantPast
-            self.claimAudioSession()
+            self.requestPrimary27(force: true)
+            if self.webPlaying { self.setKeepAlive(true) }
             self.publish()
         })
         // Interrupciones (llamada, Siri, otra app): pausar y reanudar si toca.
@@ -152,14 +159,15 @@ final class LocalPlayer: NSObject {
                   let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
             if type == .began {
                 if !self.interruptionActive {
-                    self.wasPlayingBeforeInterruption = self.isPlayingNow
+                    self.wasPlayingBeforeInterruption = self.currentFile.isEmpty ? self.webPlaying : self.isPlayingNow
                     self.interruptionActive = true
                 }
-                if self.isPlayingNow { self.player.pause(); self.markPlaying(false) }
+                if !self.currentFile.isEmpty && self.isPlayingNow { self.player.pause(); self.markPlaying(false) }
             } else if type == .ended {
                 let optsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 let opts = AVAudioSession.InterruptionOptions(rawValue: optsRaw)
                 if opts.contains(.shouldResume), self.wasPlayingBeforeInterruption {
+                    try? AVAudioSession.sharedInstance().setActive(true)
                     if self.currentFile.isEmpty {
                         // Lo que suena es Spotify dentro del WKWebView: reanudar es del JS.
                         self.onMediaCommand?("resume")
@@ -168,7 +176,7 @@ final class LocalPlayer: NSObject {
                     }
                 }
                 if self.wasPlayingBeforeInterruption {
-                    self.requestPrimary27()
+                    self.requestPrimary27(force: true)
                     if self.currentFile.isEmpty { self.setKeepAlive(true); self.keepAlivePlayer?.play() }
                 }
                 self.wasPlayingBeforeInterruption = false
@@ -183,22 +191,37 @@ final class LocalPlayer: NSObject {
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
                   reason == .oldDeviceUnavailable else { return }
             if self.isPlayingNow {
-                if self.currentFile.isEmpty { self.onMediaCommand?("pause"); self.markPlaying(false) }
+                if self.currentFile.isEmpty { self.onMediaCommand?("pause"); self.markPlaying(false); self.webPlaying = false; self.setKeepAlive(false) }
                 else { self.pause() }
             }
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, !self.currentFile.isEmpty else { return }
-            let wasPlaying = self.isPlayingNow
-            let url = MusSchemeHandler.musDir.appendingPathComponent(self.currentFile)
-            self.failedNotified = false
-            self.readyNotified = false
-            for token in self.localItemTokens { NotificationCenter.default.removeObserver(token) }
-            self.localItemTokens.removeAll()
-            let newItem = AVPlayerItem(url: url)
-            self.player.replaceCurrentItem(with: newItem)
-            self.registerLocalItemObservers(newItem)
-            if wasPlaying { self.player.play() }
+            guard let self else { return }
+            if !self.currentFile.isEmpty {
+                let wasPlaying = self.isPlayingNow
+                let url = MusSchemeHandler.musDir.appendingPathComponent(self.currentFile)
+                self.failedNotified = false
+                self.readyNotified = false
+                for token in self.localItemTokens { NotificationCenter.default.removeObserver(token) }
+                self.localItemTokens.removeAll()
+                let newItem = AVPlayerItem(url: url)
+                self.player.replaceCurrentItem(with: newItem)
+                self.registerLocalItemObservers(newItem)
+                if wasPlaying { self.player.play() }
+            }
+            if self.webPlaying {
+                self.keepAlivePlayer = nil; self.keepAliveLooper = nil
+                self.ensureKeepAlivePlayer()
+                self.setKeepAlive(true)
+                self.keepAlivePlayer?.play()
+            }
+        }
+        NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, self.webPlaying else { return }
+            self.keepAlivePlayer = nil; self.keepAliveLooper = nil
+            self.ensureKeepAlivePlayer()
+            self.setKeepAlive(true)
+            self.keepAlivePlayer?.play()
         }
     }
 
@@ -218,6 +241,7 @@ final class LocalPlayer: NSObject {
     /// en cada publicación. NUNCA tocar `playbackState` por KVC: en dispositivo altera
     /// la elección de la app.
     private func claimAudioSession() {
+        if currentFile.isEmpty && webPlaying { return } // online sonando: la sesion es de WebKit; no tocarla
         let now = Date()
         guard now.timeIntervalSince(lastClaimAt) > 10 else { return }
         let s = AVAudioSession.sharedInstance()
@@ -367,13 +391,14 @@ final class LocalPlayer: NSObject {
         self.title = title; self.artist = artist; self.coverRef = cover; self.coverBase = coverBase
         self.durationSec = durationMs / 1000
         if playing != isPlayingNow { markPlaying(playing) }
+        webPlaying = playing && currentFile.isEmpty
         // Anclar el progreso a la posición real que reporta el JS (SDK/local):
         // el sistema anima la barra desde elapsed+rate, no hace falta republicar posición.
         baseElapsed = posMs / 1000
         startedAt = playing ? Date() : nil
         if changed { loadArtwork(cover: cover) }
         publish()
-        if playing { requestPrimary27() }
+        if playing { requestPrimary27(force: true) }
         if !title.isEmpty { ensureKeepAlivePlayer() }
         setKeepAlive(playing && currentFile.isEmpty)
     }
@@ -381,11 +406,13 @@ final class LocalPlayer: NSObject {
     /// Crea el looper silencioso una vez (en primer plano, al primer titulo):
     /// crearlo justo al bloquear puede llegar tarde a .readyToPlay.
     private func ensureKeepAlivePlayer() {
+        if let q = keepAlivePlayer, q.currentItem?.status == .failed { keepAlivePlayer = nil; keepAliveLooper = nil }
         guard keepAlivePlayer == nil else { return }
         let queue = AVQueuePlayer()
         queue.volume = 0.01 // las muestras ya son cero digital: sigue inaudible, pero el player "esta reproduciendo"
         keepAliveLooper = AVPlayerLooper(player: queue, templateItem: AVPlayerItem(url: silentWavURL()))
         keepAlivePlayer = queue
+        queue.preroll(atRate: 1.0) { _ in }
     }
 
     /// Mantiene vivo el proceso en segundo plano mientras el SDK suena dentro
@@ -438,7 +465,7 @@ final class LocalPlayer: NSObject {
             }
         }
         #endif
-        lastPrimaryTitle = ""
+        lastPrimaryTitle = ""; primaryConfirmed = false; webPlaying = false
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         title = ""; artist = ""; coverRef = ""; artworkImage = nil
@@ -449,15 +476,27 @@ final class LocalPlayer: NSObject {
     /// Pide la primacia de la sesion iOS 27 para el sistema (Lock Screen).
     /// Marca el titulo solo si la peticion tiene exito; si falla, el siguiente
     /// publish() lo reintenta. En <27 no hace nada (manda la ruta clasica).
-    private func requestPrimary27() {
+    /// Un solo flujo ordenado en @MainActor: ApplicationPrimary -> SystemPrimary.
+    /// Throttle interno (10 s) salvo force; el error se registra en onDebug.
+    private func requestPrimary27(force: Bool = false) {
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), !title.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
+            let now = Date()
+            if !force && now.timeIntervalSince(lastPrimaryReqAt) < 10 { return }
+            lastPrimaryReqAt = now
             let t = title
-            Task {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
                 do {
+                    try await sess.requestToBecomeApplicationPrimary()
                     try await sess.requestToBecomeSystemPrimary()
-                    await MainActor.run { [weak self] in self?.lastPrimaryTitle = t }
-                } catch {}
+                    self.lastPrimaryTitle = t
+                    self.primaryConfirmed = true
+                    self.onDebug?("primaria27 ok")
+                } catch {
+                    self.primaryConfirmed = false
+                    self.onDebug?("primaria27 fallo: \((error as NSError).localizedDescription)")
+                }
             }
         }
         #endif
@@ -476,26 +515,19 @@ final class LocalPlayer: NSObject {
         let sq = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
         let tall = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
-        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))"
+        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(img != nil ? "ok" : "wait")-v3"
+        if !t.isEmpty && t != lastPrimaryTitle { primaryConfirmed = false }
         Task { @MainActor in
             m.title = t; m.artist = a; m.durationSec = dur; m.elapsedSec = el; m.timestamp = Date()
             m.isPlaying = playing; m.artworkImage = img; m.artworkID = artID
             m.clipSquareURL = sq; m.clipTallURL = tall; m.animatedArtworkID = animID
         }
-        if !t.isEmpty && t != lastPrimaryTitle { requestPrimary27() }
+        if !t.isEmpty { requestPrimary27() }
     }
 
     #endif
 
-    private func publish() {
-        #if canImport(NowPlaying)
-        if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
-            syncModel27(m)
-            claimAudioSession()
-            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category)")
-            return
-        }
-        #endif
+    private func classicNowPlayingInfo() -> [String: Any] {
         let liveDur = player.currentItem?.duration.seconds ?? 0
         let pubDur = (liveDur.isFinite && liveDur > 0) ? liveDur : durationSec
         var info: [String: Any] = [
@@ -522,6 +554,24 @@ final class LocalPlayer: NSObject {
                 }
             }
         }
+        return info
+    }
+
+    private func publish() {
+        #if canImport(NowPlaying)
+        if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
+            syncModel27(m)
+            if !primaryConfirmed {
+                // Fallback sincrono mientras el sistema no confirma la sesion
+                // framework: ultimo escritor como en la ruta clasica.
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = classicNowPlayingInfo()
+            }
+            claimAudioSession()
+            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed)")
+            return
+        }
+        #endif
+        let info = classicNowPlayingInfo()
         claimAudioSession()
         session?.nowPlayingInfoCenter.nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -608,8 +658,13 @@ final class LocalPlayer: NSObject {
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
         guard generatingHash != hash, !prefetching.contains("clip-" + hash) else { return }
         generatingHash = hash
-        Task.detached(priority: .utility) {
-            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir)
+        Task.detached(priority: .default) {
+            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir) { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, Self.stableHash(self.coverRef) == hash else { return }
+                    self.publish()
+                }
+            }
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.generatingHash = nil

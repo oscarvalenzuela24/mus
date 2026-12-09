@@ -236,9 +236,10 @@ enum ArtworkComposer {
 }
 
 enum ArtworkVideoMaker {
-    static func makeClips(image: UIImage, hash: String, dir: URL) {
+    static func makeClips(image: UIImage, hash: String, dir: URL, onTallDone: (() -> Void)? = nil) {
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall,
                out: dir.appendingPathComponent("art-\(hash)_3x4v3.mp4"))
+        onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
                out: dir.appendingPathComponent("art-\(hash)_1x1v3.mp4"))
     }
