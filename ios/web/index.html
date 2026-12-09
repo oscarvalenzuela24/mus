@@ -1764,9 +1764,9 @@ window.__spotifyCode = function(code, stateBack){
   try { if (window.NativeBridge && NativeBridge.consumeCode) NativeBridge.consumeCode(); } catch (e) {}
   spotifyExchange(code, stateBack || null);
 };
-function spotifyApi(path, opts){
-  opts = opts || {};
-  if (SP.backoffUntil > Date.now() && (opts.method || 'GET') === 'GET') return Promise.resolve({ status: 429, json: null });
+function spotifyApi(path, opts){ return spotifyApiReq(path, opts || {}, 0); }
+function spotifyApiReq(path, opts, tries){
+  if (tries === 0 && SP.backoffUntil > Date.now() && (opts.method || 'GET') === 'GET') return Promise.resolve({ status: 429, json: null });
   return spotifyToken(false).then(function(token){
     if (!token) { var er = new Error('no-token'); er.status = 0; throw er; }
     function doFetch(t){
@@ -1785,6 +1785,13 @@ function spotifyApi(path, opts){
       if (r.status === 429) {
         var ra = parseInt(r.headers.get('Retry-After') || '5', 10) || 5;
         SP.backoffUntil = Date.now() + ra * 1000;
+        /* Un 429 en un play/next no debe perder la acción: se reintenta UNA vez
+           tras el Retry-After (los GET se frenan con el backoff global). */
+        if (tries < 1) {
+          toast('Spotify pide esperar ' + ra + ' s', 2500, true);
+          return new Promise(function(res){ setTimeout(res, Math.min(ra, 8) * 1000); })
+            .then(function(){ return spotifyApiReq(path, opts, tries + 1); });
+        }
         toast('Spotify pide esperar ' + ra + ' s', 3500, true);
       }
       if (r.status === 204) return { status: 204, json: null };
@@ -1902,7 +1909,7 @@ function pollPlayer(){
       if (!(localActive && sdkReady)) onState(spotifyToState(r.json)); /* en local manda el SDK: el poll llega atrasado en transiciones del DJ y pisaba la cancion/letra */
       try { setTxt($('devLine'), localActive ? 'Sonando en esta pantalla' : (currentDeviceName ? 'Sonando en: ' + currentDeviceName : '')); } catch (e) {}
       if (window.__pendingRelogin && !r.json.is_playing) forceRelogin();
-      schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 5000 : 12000) : 3000) : 12000);
+      schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 5000 : 12000) : (document.hidden ? 15000 : 5000)) : 12000);
     } else if (r.status === 204) {
       localActive = false; currentDeviceName = ''; updateLocalBtn(); syncKeepAwake(false);
       if (!bootHomeDone) { bootHomeDone = true; openHome(true); }
@@ -2107,6 +2114,7 @@ function libSet(id, on){
 function checkFavLibrary(){
   if (!M || !M.id || !isLogged()) return;
   var k = key, id = M.id;
+  if (favs[k] !== undefined) { paintFav(); return; }   /* ya conocido: sin gastar una petición por pista */
   libContains(id).then(function(v){ if (k === key) { favs[k] = v; paintFav(); } }).catch(function(){});
 }
 function spotifyToggleFav(){
@@ -2623,11 +2631,13 @@ async function fetchPaged(pathBase, maxPages){
   var complete = true;
   var total = first.json.total || out.length;
   var extraPages = Math.min(Math.ceil(maxItems / 50) - 1, Math.max(0, Math.ceil(total / 50) - 1));
-  if (extraPages > 0) {
-    var reqs = [];
-    for (var p = 1; p <= extraPages; p++) reqs.push(page(p * 50));
-    var rest = await Promise.all(reqs);
-    rest.forEach(function(r){ fetchStatus = r.status; if (r.status === 200 && r.json) out = out.concat(r.json.items || []); else complete = false; });
+  /* Una página a la vez: lanzarlas en paralelo provocaba 429 en Spotify. */
+  for (var p = 1; p <= extraPages; p++) {
+    await new Promise(function(res){ setTimeout(res, 180); });
+    var r = await page(p * 50);
+    fetchStatus = r.status;
+    if (r.status === 200 && r.json) out = out.concat(r.json.items || []);
+    else { complete = false; if (r.status === 429) break; }
   }
   out = out.slice(0, maxItems);
   if (complete) pageCache[cacheKey] = { at: Date.now(), data: out.slice() };
@@ -2734,7 +2744,7 @@ async function renderPlaylist(pl){
   panelTab = 'lib'; syncTabs();
   setPanelTitle(pl.name); setPanelNote('Cargando canciones…');
   var body = $('panelBody'); body.textContent = '';
-  body.appendChild(panelRow({ name: 'Reproducir todo', sub: 'Desde el principio', img: pickImg(pl.images, 300), onclick: function(){ playContext(pl.uri); } }));
+  body.appendChild(panelRow({ name: 'Reproducir todo', sub: 'Desde el principio', img: pickImg(pl.images, 300), onclick: function(){ playContext(pl.uri || ('spotify:playlist:' + pl.id)); } }));
   var items = await fetchPaged('/playlists/' + pl.id + '/items', 5);
   if (!panelSeqOk(seq)) return;
   setPanelNote(fetchStatus === 200 ? '' : 'No se pudieron cargar las canciones (' + fetchStatus + ').');
