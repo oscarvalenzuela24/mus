@@ -122,7 +122,7 @@ enum ArtworkComposer {
         let obj = VNGenerateObjectnessBasedSaliencyImageRequest()
         obj.revision = VNGenerateObjectnessBasedSaliencyImageRequestRevision1
         let face = VNDetectFaceRectanglesRequest()
-        if let rev = VNDetectFaceRectanglesRequest.supportedRevisions.max() { face.revision = NSNumber(value: rev) }
+        if let rev = VNDetectFaceRectanglesRequest.supportedRevisions.max() { face.revision = rev }
         let handler = VNImageRequestHandler(cgImage: src, orientation: .up, options: [:])
         do { try handler.perform([att, obj, face]) } catch { return nil }
         guard let ao = att.results?.first as? VNSaliencyImageObservation else { return nil }
