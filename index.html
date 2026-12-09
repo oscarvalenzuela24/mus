@@ -862,7 +862,8 @@ function norm(s){
   const st = pick(m,'playing','isPlaying','is_playing','status','state');
   const ar = pick(m,'artist','artists');
   return { title: String(pick(m,'title','name')||''), artist: Array.isArray(ar) ? ar.join(', ') : String(ar||''), album: String(pick(m,'album')||''), pos: pos + (Number(m.ageMs)||0), dur, playing: typeof st === 'boolean' ? st : /play/i.test(String(st||'')),
-    id: String(pick(m,'id','trackId')||''), coverUrl: String(pick(m,'coverUrl','artUrl','art','cover')||'') };
+    id: String(pick(m,'id','trackId')||''), coverUrl: String(pick(m,'coverUrl','artUrl','art','cover')||''),
+    ctx: (function(){ var c = pick(m,'ctx','contextUri'); if (typeof c === 'string' && c) return c; if (m.context && typeof m.context === 'object' && m.context.uri) return String(m.context.uri); if (s && s.context && s.context.uri) return String(s.context.uri); return ''; })() };
 }
 
 const artMem = {}, CV = [$('cvA'), $('cvB')];
@@ -1382,7 +1383,9 @@ let ht = 0, htT; $('htime').onclick = () => { clearTimeout(htT); htT = setTimeou
 function onState(s){
   bootOff();
   lastState = s; if (!SPOTIFY_MODE && !(nState++ % 30)) discover(s);
-  let m = norm(s); const prevM = M; if (hub && !SPOTIFY_MODE) hubUpdate(s);
+  let m = norm(s); const prevM = M;
+  if (m && m.ctx) window.__musDJ = (m.ctx === DJ_URI); else if (m && m.artist && m.artist.indexOf('DJ X') >= 0) window.__musDJ = true;
+  if (hub && !SPOTIFY_MODE) hubUpdate(s);
   if (!m || !m.title) {
     // Estado vacio transitorio (p. ej. el servidor resuelve el siguiente segmento del DJ):
     // conservar la pantalla unos segundos antes de limpiar, sin parpadeo de caratula.
@@ -1782,9 +1785,9 @@ function pickImg(images, target){
 }
 function spotifyToState(p){
   var it = p.item || null;
-  if (!it) return { media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false } };
+  if (!it) return { media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false, ctx: (p.context && p.context.uri) || '' } };
   var img = { url: pickImg(it.album && it.album.images, 640) };
-  return { media: { title: it.name || '', artist: (it.artists || []).map(function(a){ return a.name; }).join(', '), album: it.album ? it.album.name : '', posMs: p.progress_ms || 0, durMs: it.duration_ms || 0, playing: !!p.is_playing, id: it.id || '', coverUrl: img.url || '' } };
+  return { media: { title: it.name || '', artist: (it.artists || []).map(function(a){ return a.name; }).join(', '), album: it.album ? it.album.name : '', posMs: p.progress_ms || 0, durMs: it.duration_ms || 0, playing: !!p.is_playing, id: it.id || '', coverUrl: img.url || '', ctx: (p.context && p.context.uri) || '' } };
 }
 let lastPollTrack = null;
 function pollPlayer(){
@@ -1811,10 +1814,11 @@ function pollPlayer(){
       curShuffle = !!r.json.shuffle_state; curRepeat = r.json.repeat_state || 'off';
       if (r.json.device && r.json.device.volume_percent != null) currentVolume = r.json.device.volume_percent;
       bootHomeDone = true;
+      if (window.__musDJ) expectTrack = null; /* DJ: sin expectativas ni rescates, todo Spotify */
       /* Detector de rechazo en dispositivos Connect: si pedimos una pista y
          suena otra (salto) o no arranca, rescatarla por YouTube en este equipo */
       /* Salto automático en la cola (sin expectTrack): la pista anterior apenas sonó -> rescatarla (sin aprenderla: puede ser un skip manual tuyo fuera de mus) */
-      if (localActive && r.json.item && r.json.is_playing && lastPollTrack && lastPollTrack.uri !== r.json.item.uri && lastPollTrack.wasPlaying && Date.now() - lastSkipAt > 8000) {
+      if (!window.__musDJ && localActive && r.json.item && r.json.is_playing && lastPollTrack && lastPollTrack.uri !== r.json.item.uri && lastPollTrack.wasPlaying && Date.now() - lastSkipAt > 8000) {
         var heardMs = Math.min(lastPollTrack.lastPos || 0, Date.now() - lastPollTrack.at);
         if (heardMs < 3500 && lastPollTrack.track && (lastPollTrack.track.duration_ms || 0) > 10000) { var gt = lastPollTrack.track; toast('Esa canción no suena ahí; probando YouTube…', 3500); playYouTubeInstead(gt, false); }
       }
@@ -1842,7 +1846,7 @@ function pollPlayer(){
     } else if (r.status === 204) {
       localActive = false; currentDeviceName = ''; updateLocalBtn(); syncKeepAwake(false);
       if (!bootHomeDone) { bootHomeDone = true; openHome(true); }
-      if (expectTrack && Date.now() - expectTrack.at > 12000) { var et3 = expectTrack.track; expectTrack = null; toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et3); }
+      if (!window.__musDJ && expectTrack && Date.now() - expectTrack.at > 12000) { var et3 = expectTrack.track; expectTrack = null; toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et3); }
       onState({ media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false } });
       try { setTxt($('devLine'), ''); } catch (e) {}
       if (window.__pendingRelogin) forceRelogin();
@@ -2100,7 +2104,7 @@ function initSdk(){
               if (!st || !st.track_window || !st.track_window.current_track) return;
               if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) return;
               var t = st.track_window.current_track;
-              onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '' } });
+              onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '' } });
       try { var nx = st.track_window.next_tracks && st.track_window.next_tracks[0]; if (nx && nx.album && nx.album.images && nx.album.images[0]) { var nu = nx.album.images[0].url; var pim = new Image(); pim.decoding = 'async'; pim.src = nu; if (window.NativeBridge && NativeBridge.prefetchCover) { try { NativeBridge.prefetchCover(nu); } catch (e2) {} } } } catch (e) {}
             }).catch(function(){});
           } catch (e) {}
@@ -2119,7 +2123,7 @@ function initSdk(){
       syncKeepAwake(!st.paused);
       var t = st.track_window && st.track_window.current_track;
       if (!t) return;
-      try { onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: t.duration_ms || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '' } }); } catch (e) {}
+      try { onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: t.duration_ms || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '' } }); } catch (e) {}
     });
     sdkPlayer.addListener('initialization_error', function(e){
       sdkState = 'error: ' + ((e && e.message) || 'inicialización'); console.log('sdk init', e);
@@ -2566,7 +2570,7 @@ function playDJ(force){
   function goLocalDJ(){
     return spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId), { method: 'PUT', json: { context_uri: DJ_URI } }).then(function(r){
       if (r.status >= 200 && r.status < 300) {
-        window.__musDJ = true; window.__preferLocal = true;
+        window.__musDJ = true; window.__preferLocal = true; expectTrack = null; lastPollTrack = null;
         if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false);
         toast('Suena el DJ de Spotify'); pollSoon(); return true;
       }
@@ -3086,6 +3090,7 @@ function playTrackSmart(t, contextUri){
   else playUris([t.uri]);
 }
 async function playYouTubeInstead(track, learn){
+  if (window.__musDJ) return false; /* sesion DJ anclada a Spotify: nunca YouTube aqui */
   if (!(window.NativeBridge && NativeBridge.ytDownload)) {
     var nowT = Date.now();
     if (track && track.uri && (!window.__ytRetryAt || nowT - window.__ytRetryAt > 20000)) {
