@@ -960,10 +960,11 @@ async function loadLyrics(m, k, attempt){
   attempt = attempt || 0; const ck = 'lrc:' + k;
   if (pushedLyr && kEq(pushedLyr.key, k)) return usePushedLyrics(k);
   let hit = mem[ck];
+  if (hit === 0) { note('Sin letras para esta canción'); return; }
   if (hit === undefined) { try { const v = JSON.parse(localStorage.getItem(ck)); hit = v == null ? undefined : v; } catch (e) {} }
   if (hit === 0) { hit = undefined; try { localStorage.removeItem(ck); } catch (e) {} }
   if (hit) { if (hit.plain) return showLyrics(hit.s.split('\n').map(x => ({ t:0, s:x })), true); return showLyrics(parseLRC(hit.s), false); }
-  if (!attempt) note('Buscando letras…');
+  if (!attempt) { note('Buscando letras…'); setTimeout(function(){ if (k === key) note('Sin letra sincronizada por ahora…'); }, 2500); }
   // con el servicio del PC vivo, dale 2 s a la letra empujada antes de ir a la red
   if (!attempt && realPal && !pushedLyr && !SPOTIFY_MODE) { await new Promise(r => setTimeout(r, 2000)); if (k !== key) return;
     if (pushedLyr && kEq(pushedLyr.key, k)) return usePushedLyrics(k); }
@@ -982,12 +983,12 @@ async function loadLyrics(m, k, attempt){
   const pick1 = j => { if (!j) return null; if (!Array.isArray(j)) return j.syncedLyrics ? j : null; const c = j.filter(good);
     return c.sort((x, y) => Math.abs((x.duration||0)-d) - Math.abs((y.duration||0)-d))[0] || j.filter(r => r && r.syncedLyrics).sort((x, y) => Math.abs((x.duration||0)-d) - Math.abs((y.duration||0)-d))[0] || null; };
   const q0 = new URLSearchParams({ track_name:t, artist_name:a });
-  const jobs = [timed(B + 'get-cached?' + q, 5000), timed(B + 'get?' + q, 6500), timed(B + 'get-cached?' + q0, 5000), timed(B + 'search?q=' + encodeURIComponent(t + ' ' + a), 6500)], res = [];
+  const jobs = [timed(B + 'get-cached?' + q, 3500), timed(B + 'get?' + q, 4500), timed(B + 'get-cached?' + q0, 3500), timed(B + 'search?q=' + encodeURIComponent(t + ' ' + a), 4500)], res = [];
   let net = 0, done = 0;
   const win = await new Promise(ok => jobs.forEach((p, i) => p.then(j => { res[i] = j; const r = pick1(j); if (r && !done) { done = 1; ok(r); } if (res.filter(x => x !== undefined).length + net === 4 && !done) ok(null); }, () => { net++; if (res.filter(x => x !== undefined).length + net === 4 && !done) ok(null); })));
   if (k !== key) return;
   if (win) { const v = { s: win.syncedLyrics }; mem[ck] = v; try { localStorage.setItem(ck, JSON.stringify(v)); } catch (e) {} T.ly = Math.round(performance.now() - (T.state || 0)); return showLyrics(parseLRC(v.s), false); }
-  if (net === 3) { if (attempt >= 4) return note('No se pudo contactar a LRCLIB'); return setTimeout(() => k === key && loadLyrics(m, k, attempt + 1), Math.min(30000, 1500 * Math.pow(2, attempt))); }
+  if (net >= 3) { if (attempt >= 2) return note('No se pudo contactar a LRCLIB'); return setTimeout(() => k === key && loadLyrics(m, k, attempt + 1), Math.min(8000, 1500 * Math.pow(2, attempt))); }
   const pl = res.map(j => Array.isArray(j) ? j.find(x => x.plainLyrics && (!nt || nz(x.trackName).indexOf(nt) >= 0 || (nz(x.trackName) && nt.indexOf(nz(x.trackName)) >= 0))) : j).find(j => j && j.plainLyrics);
   if (pl) return showLyrics(pl.plainLyrics.split('\n').map(s => ({ t:0, s })), true);
   mem[ck] = 0; note('Sin letras para esta canción');
@@ -1372,7 +1373,18 @@ function onState(s){
   bootOff();
   lastState = s; if (!SPOTIFY_MODE && !(nState++ % 30)) discover(s);
   let m = norm(s); const prevM = M; if (hub && !SPOTIFY_MODE) hubUpdate(s);
-  if (!m || !m.title) { M = m; setTxt(E.title, 'Sin canción'); setTxt(E.artist, 'Reproduce algo en tu PC'); clearCover(); key = ''; setPlay(); evalHub(); renderDbg(); return; }
+  if (!m || !m.title) {
+    // Estado vacio transitorio (p. ej. el servidor resuelve el siguiente segmento del DJ):
+    // conservar la pantalla unos segundos antes de limpiar, sin parpadeo de caratula.
+    if (prevM && prevM.title) {
+      var nowE = performance.now();
+      if (!window.__emptySince) { window.__emptySince = nowE; }
+      if (nowE - window.__emptySince < 4000) return;
+    }
+    window.__emptySince = 0;
+    M = m; setTxt(E.title, 'Sin canción'); setTxt(E.artist, 'Reproduce algo en tu PC'); clearCover(); key = ''; setPlay(); evalHub(); renderDbg(); return;
+  }
+  window.__emptySince = 0;
   const k = m.title + '|' + m.artist, arts = artCands(raw), ak = arts.length + '|' + arts.map(u => u.length + ':' + u.slice(0, 48)).join('|');
   const same = prevM && k === key;
   posDirty = true;
@@ -1393,7 +1405,7 @@ function onState(s){
     const meta = $('meta'); meta.classList.remove('fade'); void meta.offsetWidth; meta.classList.add('fade');
     E.fill.style.transition = 'none'; E.fill.style.transform = 'scaleX(0)'; void E.fill.offsetWidth; E.fill.style.transition = '';
     lastSec = -1; lastFill = -1;
-    key = k; artLog = []; T.state = performance.now(); T.sw = T.press ? Math.round(T.state - T.press) : null; T.press = 0; T.ly = T.art = null; clearTimeout(busyT); E.title.style.opacity = ''; paintFav(); checkFavLibrary(); if (!realPal) hashPal(k); if (m.artist && m.artist.indexOf('DJ X') >= 0 && (!m.dur || m.dur < 20000)) { showLyrics([], true); E.note.textContent = 'Tu DJ está hablando…'; } else loadLyrics(m, k); E.cover.dataset.ak = ak;
+    key = k; artLog = []; T.state = performance.now(); T.sw = T.press ? Math.round(T.state - T.press) : null; T.press = 0; T.ly = T.art = null; clearTimeout(busyT); E.title.style.opacity = ''; paintFav(); checkFavLibrary(); if (!realPal) hashPal(k); if (m.artist && m.artist.indexOf('DJ X') >= 0 && (!m.dur || m.dur < 20000)) { window.__musDJ = true; showLyrics([], true); E.note.textContent = 'Tu DJ está hablando…'; } else loadLyrics(m, k); E.cover.dataset.ak = ak;
     if (artMem[k]) setCover(artMem[k]); else loadArt(arts, k); }
   else if (ak !== E.cover.dataset.ak) { E.cover.dataset.ak = ak; loadArt(arts, k); }
   evalHub(); renderDbg();
@@ -2136,6 +2148,10 @@ function initSdk(){
       var failMsg = String((e && e.message) || 'reproducción');
       var failCtx = (M && M.title) ? (' · ' + M.title + (M.artist ? ' — ' + M.artist : '')) : '';
       sdkState = 'error: ' + failMsg; lastSdkError = failMsg + failCtx; try { localStorage.setItem('sp_sdk_error', lastSdkError); } catch (e2) {} console.log('sdk playback', e);
+      if (window.__musDJ) {
+        if (Date.now() - (window.__djErrAt || 0) > 10000) { window.__djErrAt = Date.now(); toast('El DJ tuvo un problema con un segmento; si no sigue, pulsa siguiente', 4500, true); }
+        return;
+      }
       if (M && M.title) {
         var fk = M.title + '|' + M.artist;
         if (window.__fbKey !== fk || Date.now() - (window.__fbAt || 0) > 10000) {
@@ -2162,7 +2178,7 @@ function initSdk(){
       lastSdkError = 'autoplay bloqueado (reintentado)'; try { localStorage.setItem('sp_sdk_error', lastSdkError); } catch (e) {}
       console.log('sdk autoplay_failed');
       activateSdk();
-      try { sdkPlayer.getCurrentState().then(function(st){ if (st && st.paused) sdkPlayer.togglePlay(); }).catch(function(){}); } catch (e) {}
+      try { if (window.__musDJ && sdkPlayer.resume) { var rp = sdkPlayer.resume(); if (rp && rp.catch) rp.catch(function(){}); } else sdkPlayer.getCurrentState().then(function(st){ if (st && st.paused) sdkPlayer.togglePlay(); }).catch(function(){}); } catch (e) {}
     });
     try { var cp = sdkPlayer.connect(); if (cp && cp.catch) cp.catch(function(){}); } catch (e) {}
   };
@@ -2498,14 +2514,15 @@ function playBody(body){
     return false;
   }).catch(function(){ return false; });
 }
-function playContext(uri, offsetUri){ if (!uri) { toast('Falta el contexto de esa lista', 3500, true); return Promise.resolve(false); } var b = { context_uri: uri }; if (offsetUri) b.offset = { uri: offsetUri }; return playBody(b); }
-function playUris(uris){ return playBody({ uris: uris }); }
+function playContext(uri, offsetUri){ if (!uri) { toast('Falta el contexto de esa lista', 3500, true); return Promise.resolve(false); } window.__musDJ = (uri === DJ_URI); var b = { context_uri: uri }; if (offsetUri) b.offset = { uri: offsetUri }; return playBody(b); }
+function playUris(uris){ window.__musDJ = false; return playBody({ uris: uris }); }
 /* DJ de Spotify (contexto especial de la IA de Spotify): en el reproductor local del SDK
    la sesion continua sola segmento a segmento; por API publica no se puede listar como
    playlist normal, pero reproducir el contexto si funciona en clientes Harmony/SDK. */
 const DJ_URI = 'spotify:playlist:37i9dQZF1EYkqdzj48dyYq';
 function playDJ(){
   if (!isLogged()) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return; }
+  if (window.__musDJ && M && M.title) { toast('El DJ ya está sonando'); if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false); return; }
   toast('Tu DJ de Spotify está eligiendo…', 3000);
   var pr = playContext(DJ_URI);
   if (pr && pr.then) pr.then(function(ok){
@@ -2926,6 +2943,7 @@ function resumeSpotifyAfterLocal(){
   try { spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId), { method: 'PUT' }).catch(function(){}); } catch (e) {}
 }
 function playLocalFile(fname){
+  window.__musDJ = false;
   window.__ytToken = (window.__ytToken || 0) + 1;
   if (window.__musIOS && /\.webm$/i.test(fname)) { toast('Este archivo es WebM y iOS no puede reproducirlo aqui; se usa Spotify', 4500, true); return; }
   if (window.NativeBridge && NativeBridge.playLocalFileNative) {
