@@ -1393,7 +1393,7 @@ function onState(s){
     const meta = $('meta'); meta.classList.remove('fade'); void meta.offsetWidth; meta.classList.add('fade');
     E.fill.style.transition = 'none'; E.fill.style.transform = 'scaleX(0)'; void E.fill.offsetWidth; E.fill.style.transition = '';
     lastSec = -1; lastFill = -1;
-    key = k; artLog = []; T.state = performance.now(); T.sw = T.press ? Math.round(T.state - T.press) : null; T.press = 0; T.ly = T.art = null; clearTimeout(busyT); E.title.style.opacity = ''; paintFav(); checkFavLibrary(); if (!realPal) hashPal(k); if (m.artist && m.artist.indexOf('DJ X') >= 0 && m.dur && m.dur < 20000) { showLyrics([], true); E.note.textContent = 'Tu DJ está hablando…'; } else loadLyrics(m, k); E.cover.dataset.ak = ak;
+    key = k; artLog = []; T.state = performance.now(); T.sw = T.press ? Math.round(T.state - T.press) : null; T.press = 0; T.ly = T.art = null; clearTimeout(busyT); E.title.style.opacity = ''; paintFav(); checkFavLibrary(); if (!realPal) hashPal(k); if (m.artist && m.artist.indexOf('DJ X') >= 0 && (!m.dur || m.dur < 20000)) { showLyrics([], true); E.note.textContent = 'Tu DJ está hablando…'; } else loadLyrics(m, k); E.cover.dataset.ak = ak;
     if (artMem[k]) setCover(artMem[k]); else loadArt(arts, k); }
   else if (ak !== E.cover.dataset.ak) { E.cover.dataset.ak = ak; loadArt(arts, k); }
   evalHub(); renderDbg();
