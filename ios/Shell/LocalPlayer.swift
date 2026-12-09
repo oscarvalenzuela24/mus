@@ -671,7 +671,7 @@ final class LocalPlayer: NSObject {
         center.previousTrackCommand.addTarget { [weak self] _ in self?.onMediaCommand?("prev"); return .success }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
             if let e = event as? MPChangePlaybackPositionCommandEvent {
-                if let self, !self.currentFile.isEmpty { self.seek(milliseconds: Int(e.positionTime * 1000)) }
+                if let self, !self.currentFile.isEmpty { self.seek(milliseconds: e.positionTime * 1000) }
                 else { self?.onMediaCommand?("seek:\(Int(e.positionTime * 1000))") }
             }
             return .success
