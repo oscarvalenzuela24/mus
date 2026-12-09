@@ -464,7 +464,7 @@ html.portrait #app.lyr #clock { display: none; }
 html.portrait #info { gap: 8px; }
 html.portrait #lyr { height: 100%; padding-right: 0; }
 html.portrait #cardSlot { height: auto; max-width: none; }
-html.portrait #card { height: auto; max-width: none; }
+html.portrait #card { height: auto; max-width: min(82vw, 330px); padding: calc(8px * var(--u)) calc(18px * var(--u)) calc(7px * var(--u)); border-radius: calc(22px * var(--u)); }
 html.portrait #note { text-shadow: 0 2px 18px rgba(0,0,0,.6); }
 
 /* La misma división que el lock: Display para lo grande, Text para lo pequeño */
@@ -502,8 +502,8 @@ html.portrait .sheet {
   width: calc(100vw - max(24px, env(safe-area-inset-left) + env(safe-area-inset-right)));
   height: calc(100dvh - max(24px, env(safe-area-inset-top) + env(safe-area-inset-bottom)));
 }
-html.portrait #ctl button { width:42px; width:max(42px, calc(36px * var(--u))); height:42px; height:max(42px, calc(36px * var(--u))); }
-html.portrait #play { width:54px; width:max(54px, calc(44px * var(--u))); height:54px; height:max(54px, calc(44px * var(--u))); }
+html.portrait #ctl button { width:40px; width:max(40px, calc(36px * var(--u))); height:40px; height:max(40px, calc(36px * var(--u))); }
+html.portrait #play { width:50px; width:max(50px, calc(44px * var(--u))); height:50px; height:max(50px, calc(44px * var(--u))); }
 html.portrait #ctl button svg { width:19px; width:max(19px, calc(17px * var(--u))); }
 html.portrait #play svg { width:24px; width:max(24px, calc(21px * var(--u))); }
 html.portrait #toast { bottom: calc(12px + env(safe-area-inset-bottom)); }
@@ -872,6 +872,23 @@ function norm(s){
 const artMem = {}, CV = [$('cvA'), $('cvB')];
 let cvOn = 0;
 let setCoverTok = 0;
+let ctxFilterCache = null;
+/* WebKit trae ctx.filter deshabilitado por defecto: la propiedad puede leerse
+   bien pero no renderizar. Se detecta dibujando y mirando pixeles (una vez). */
+function ctxFilterWorks(){
+  if (ctxFilterCache !== null) return ctxFilterCache;
+  try {
+    var c = document.createElement('canvas'); c.width = c.height = 24;
+    var x = c.getContext('2d');
+    x.filter = 'blur(4px)';
+    if (!x.filter || x.filter === 'none') { ctxFilterCache = false; return false; }
+    x.fillStyle = '#000'; x.fillRect(0, 0, 24, 24);
+    x.fillStyle = '#fff'; x.fillRect(11, 0, 2, 24);
+    var d = x.getImageData(9, 12, 1, 1).data;
+    ctxFilterCache = d[0] > 12; /* con blur real, lo blanco sangra al pixel vecino */
+  } catch (e) { ctxFilterCache = false; }
+  return ctxFilterCache;
+}
 function setCover(url){
   const myTok = ++setCoverTok;
   const im = CV[cvOn ^= 1], old = CV[cvOn ^ 1];
@@ -886,17 +903,17 @@ function setCover(url){
         im2.onload = function(){
           try {
             var c2 = document.createElement('canvas'); c2.width = 512; c2.height = 512;
-            var x2 = c2.getContext('2d'); x2.filter = 'blur(16px) saturate(1.7) brightness(.82)';
-            var canFilter = !!x2.filter && x2.filter !== 'none';
-            if (canFilter) {
+            var x2 = c2.getContext('2d');
+            var sc2 = Math.max(512 / im2.width, 512 / im2.height), w2 = im2.width * sc2, h2 = im2.height * sc2;
+            if (ctxFilterWorks()) {
+              x2.filter = 'blur(16px) saturate(1.7) brightness(.82)';
               cb.style.filter = '';
-              var sc2 = Math.max(512 / im2.width, 512 / im2.height), w2 = im2.width * sc2, h2 = im2.height * sc2;
               x2.drawImage(im2, (512 - w2) / 2, (512 - h2) / 2, w2, h2);
-            } else {  // WebKit sin ctx.filter: desenfoque por reduccion/ampliacion
-              var t2 = document.createElement('canvas'); t2.width = t2.height = 20;
-              var tx = t2.getContext('2d'); tx.imageSmoothingQuality = 'high';
-              var s3 = Math.max(20 / im2.width, 20 / im2.height);
-              tx.drawImage(im2, (20 - im2.width * s3) / 2, (20 - im2.height * s3) / 2, im2.width * s3, im2.height * s3);
+            } else {  // Sin ctx.filter real (WebKit): blur por reduccion a 28 y ampliacion suave
+              x2.drawImage(im2, (512 - w2) / 2, (512 - h2) / 2, w2, h2);
+              var t2 = document.createElement('canvas'); t2.width = t2.height = 28;
+              var tx = t2.getContext('2d'); tx.imageSmoothingEnabled = true; tx.imageSmoothingQuality = 'high';
+              tx.drawImage(c2, 0, 0, 28, 28);
               x2.imageSmoothingEnabled = true; x2.imageSmoothingQuality = 'high';
               x2.drawImage(t2, 0, 0, 512, 512);
               cb.style.filter = 'saturate(1.7) brightness(.82)';
