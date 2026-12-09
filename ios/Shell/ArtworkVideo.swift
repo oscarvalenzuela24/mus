@@ -110,7 +110,7 @@ enum ArtworkComposer {
         var sums = [Float](repeating: 0, count: stride)
         var curW = 0
         // De la costura hacia arriba: la ventana solo crece (k aumenta con el bucle).
-        for y in stride(from: bandH - 1, through: 0, by: -1) {
+        for y in (0..<bandH).reversed() { // la variable local `stride` sombrea a stride(from:...)
             let k = Double(bandH - 1 - y)                           // distancia a la costura
             let wdt = min(maxW, 1 + Int(k * k / (2 * L)))
             while curW < wdt {
