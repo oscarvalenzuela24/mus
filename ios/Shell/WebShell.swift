@@ -572,9 +572,10 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     // MARK: WKScriptMessageHandler
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.frameInfo.isMainFrame,
-              message.frameInfo.securityOrigin.protocol == "musapp",
-              message.frameInfo.securityOrigin.host == "app" else { return }
+        let secOrigin = message.frameInfo.securityOrigin
+        let fromMusapp = secOrigin.protocol == "musapp" && secOrigin.host == "app"
+        let fromLocal = secOrigin.protocol == "http" && secOrigin.host == "127.0.0.1"
+        guard message.frameInfo.isMainFrame, fromMusapp || fromLocal else { return }
         guard let body = message.body as? [String: Any],
               let m = body["m"] as? String else { return }
         let id = body["id"] as? Int ?? 0
@@ -681,7 +682,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.allow); return }
         if url.scheme == "mus" { handleOAuth(url); decisionHandler(.cancel); return }
-        if navigationAction.targetFrame?.isMainFrame ?? true, url.scheme != "musapp" {
+        let isLocalServer = url.scheme == "http" && url.host == "127.0.0.1" && url.port == Int(LocalServer.port)
+        if navigationAction.targetFrame?.isMainFrame ?? true, url.scheme != "musapp", !isLocalServer {
             if url.scheme == "http" || url.scheme == "https" { UIApplication.shared.open(url) }
             decisionHandler(.cancel)
             return

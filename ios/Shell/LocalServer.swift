@@ -14,10 +14,19 @@ final class LocalServer {
 
     func start() -> Bool {
         if running { return true }
+        if bind(requiredEndpoint: true) { return true }
+        return bind(requiredEndpoint: false)
+    }
+
+    private func bind(requiredEndpoint: Bool) -> Bool {
         guard let nwPort = NWEndpoint.Port(rawValue: Self.port) else { return false }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)
+        if requiredEndpoint {
+            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)
+        } else {
+            params.requiredInterfaceType = .loopback
+        }
         guard let l = try? NWListener(using: params) else { return false }
         l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
         let sem = DispatchSemaphore(value: 0)
@@ -31,8 +40,7 @@ final class LocalServer {
         }
         l.start(queue: queue)
         _ = sem.wait(timeout: .now() + 3)
-        listener = ok ? l : nil
-        running = ok
+        if ok { listener = l; running = true } else { l.cancel() }
         return ok
     }
 
