@@ -305,8 +305,8 @@ html.portrait #htime { font-size: calc(110px * var(--u)); }
 #app.lyr #clock, #app.solo #clock { display: block; }
 #app.lyr #clock { top: 3.5vh; }
 #app.solo #clock { top: 14vh; }
-#app.lyr #time { font-size: calc(40.8px * var(--u)); }
-#app.lyr #greet, #app.lyr #date { font-size: calc(15px * var(--u)); }
+#app.lyr #time { font-size: calc(52px * var(--u)); }
+#app.lyr #greet, #app.lyr #date { font-size: calc(20px * var(--u)); }
 
 #app.lyr, #app.solo {
   display: grid;
@@ -332,13 +332,13 @@ html.portrait #htime { font-size: calc(110px * var(--u)); }
 .cv.on { opacity: 1; transform: none; }
 
 /* Cápsula de cristal: mismas proporciones que el lock (380x96 a 1080p) */
-#cardSlot { width: 100%; max-width: var(--art); height: calc(96px * var(--u)); display: flex; align-items: center; justify-content: center; }
+#cardSlot { width: 100%; max-width: var(--art); height: calc(116px * var(--u)); display: flex; align-items: center; justify-content: center; }
 #card { position: relative;
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
   gap: calc(1px * var(--u));
   width: 100%; max-width: var(--art);
-  height: calc(96px * var(--u));
+  height: calc(116px * var(--u));
   padding: calc(10px * var(--u)) calc(22px * var(--u)) calc(9px * var(--u));
   border-radius: calc(26px * var(--u));
   background:
@@ -2032,7 +2032,7 @@ function initSdk(){
       });
     } catch (e) { return; }
     sdkPlayer.addListener('ready', function(d){
-      sdkReady = true; sdkState = 'listo'; localDeviceId = d.device_id; window.__localBlockAt = 0; updateLocalBtn();
+      sdkReady = true; sdkState = 'listo'; localDeviceId = d.device_id; window.__localBlockAt = 0; lastSdkError = ''; try { localStorage.removeItem('sp_sdk_error'); } catch (e) {} updateLocalBtn();
       if (window.__sdkWasLocalPlaying) { window.__sdkWasLocalPlaying = false; try { transferLocal(); } catch (e) {} }
       toast('Este equipo ya puede reproducir audio');
       pollSoon();
