@@ -970,7 +970,7 @@ async function loadLyrics(m, k, attempt){
   // con el servicio del PC vivo, dale 2 s a la letra empujada antes de ir a la red
   if (!attempt && realPal && !pushedLyr && !SPOTIFY_MODE) { await new Promise(r => setTimeout(r, 2000)); if (k !== key) return;
     if (pushedLyr && kEq(pushedLyr.key, k)) return usePushedLyrics(k); }
-  if (Date.now() < (window.__lrcBlockUntil || 0)) { note('Sin letra sincronizada por ahora…'); mem[ck] = 0; return; }
+  if (Date.now() < (window.__lrcBlockUntil || 0)) { note('Sin letra sincronizada por ahora…'); return; }
   const t = clean(m.title), a = clean(m.artist), d = Math.round(m.dur/1000);
   const q = new URLSearchParams({ track_name:t, artist_name:a }); if (m.album) q.set('album_name', m.album); if (d) q.set('duration', d);
   const B = 'https://lrclib.net/api/';
@@ -986,11 +986,11 @@ async function loadLyrics(m, k, attempt){
   const pick1 = j => { if (!j) return null; if (!Array.isArray(j)) return j.syncedLyrics ? j : null; const c = j.filter(good);
     return c.sort((x, y) => Math.abs((x.duration||0)-d) - Math.abs((y.duration||0)-d))[0] || j.filter(r => r && r.syncedLyrics).sort((x, y) => Math.abs((x.duration||0)-d) - Math.abs((y.duration||0)-d))[0] || null; };
   const q0 = new URLSearchParams({ track_name:t, artist_name:a });
-  const jobs = [timed(B + 'get-cached?' + q, 3500), timed(B + 'get?' + q, 4500), timed(B + 'get-cached?' + q0, 3500), timed(B + 'search?q=' + encodeURIComponent(t + ' ' + a), 4500)], res = [];
+  const jobs = [timed(B + 'get-cached?' + q, 4000), timed(B + 'get?' + q, 6000), timed(B + 'search?q=' + encodeURIComponent(t + ' ' + a), 8000)], res = [];
   let net = 0, done = 0, saw429 = false;
-  const win = await new Promise(ok => jobs.forEach((p, i) => p.then(j => { res[i] = j; const r = pick1(j); if (r && !done) { done = 1; ok(r); } if (res.filter(x => x !== undefined).length + net === 4 && !done) ok(null); }, (e) => { net++; if (e && e.status === 429) { saw429 = true; window.__lrcBlockUntil = Date.now() + 60000; } if (res.filter(x => x !== undefined).length + net === 4 && !done) ok(null); })));
+  const win = await new Promise(ok => jobs.forEach((p, i) => p.then(j => { res[i] = j; const r = pick1(j); if (r && !done) { done = 1; ok(r); } if (res.filter(x => x !== undefined).length + net === 3 && !done) ok(null); }, (e) => { net++; if (e && e.status === 429) { saw429 = true; window.__lrcBlockUntil = Date.now() + 30000; } if (res.filter(x => x !== undefined).length + net === 3 && !done) ok(null); })));
   if (k !== key) return;
-  if (win) { const v = { s: win.syncedLyrics }; mem[ck] = v;
+  if (win) { window.__lrcBlockUntil = 0; const v = { s: win.syncedLyrics }; mem[ck] = v;
     try { localStorage.setItem(ck, JSON.stringify(v));
       var lrcKeys = []; for (var li = 0; li < localStorage.length; li++) { var lk = localStorage.key(li); if (lk && lk.indexOf('lrc:') === 0) lrcKeys.push(lk); }
       while (lrcKeys.length > 60) { try { localStorage.removeItem(lrcKeys.shift()); } catch (e2) { break; } }
@@ -1842,7 +1842,7 @@ function pollPlayer(){
       onState(spotifyToState(r.json));
       try { setTxt($('devLine'), localActive ? 'Sonando en esta pantalla' : (currentDeviceName ? 'Sonando en: ' + currentDeviceName : '')); } catch (e) {}
       if (window.__pendingRelogin && !r.json.is_playing) forceRelogin();
-      schedulePoll(r.json.is_playing ? (localActive ? 12000 : 3000) : 12000);
+      schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 5000 : 12000) : 3000) : 12000);
     } else if (r.status === 204) {
       localActive = false; currentDeviceName = ''; updateLocalBtn(); syncKeepAwake(false);
       if (!bootHomeDone) { bootHomeDone = true; openHome(true); }
@@ -2102,7 +2102,10 @@ function initSdk(){
             if (!sdkPlayer || !sdkReady || !localActive) return;
             sdkPlayer.getCurrentState().then(function(st){
               if (!st || !st.track_window || !st.track_window.current_track) return;
-              if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) return;
+              if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) {
+                var ct0 = st.track_window.current_track;
+                if (!(ct0 && M.id && ct0.id && ct0.id !== M.id) && !(ct0 && M.title && ct0.name && ct0.name !== M.title)) return;
+              }
               var t = st.track_window.current_track;
               onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '' } });
       try { var nx = st.track_window.next_tracks && st.track_window.next_tracks[0]; if (nx && nx.album && nx.album.images && nx.album.images[0]) { var nu = nx.album.images[0].url; var pim = new Image(); pim.decoding = 'async'; pim.src = nu; if (window.NativeBridge && NativeBridge.prefetchCover) { try { NativeBridge.prefetchCover(nu); } catch (e2) {} } } } catch (e) {}
