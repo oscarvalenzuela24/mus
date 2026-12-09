@@ -452,6 +452,7 @@ enum Innertube {
             guard code == 200 || code == 206 else { throw err("HTTP \(code) al descargar") }
             if code == 200, written > 0 {
                 try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
                 written = 0
                 expected = -1
             }

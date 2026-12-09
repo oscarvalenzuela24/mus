@@ -121,7 +121,7 @@ final class LocalPlayer: NSObject {
                     self.onError?(item.error?.localizedDescription ?? "no se pudo reproducir el archivo")
                 } else if item.status == .readyToPlay, !self.readyNotified {
                     self.readyNotified = true
-                    if item.duration.seconds.isFinite, item.duration.seconds > 0 { self.durationSec = item.duration.seconds }
+                    if self.durationSec <= 0, item.duration.seconds.isFinite, item.duration.seconds > 0 { self.durationSec = item.duration.seconds }
                     let d = item.duration.seconds.isFinite ? item.duration.seconds : self.durationSec
                     self.onLocalState?("\(self.isPlayingNow)|\(Int(self.elapsedNow() * 1000))|\(Int(d * 1000))|\(self.currentFile)")
                 }
@@ -143,6 +143,7 @@ final class LocalPlayer: NSObject {
                 self.ensureKeepAlivePlayer()
                 if self.keepAlivePlayer?.timeControlStatus != .playing { self.setKeepAlive(true) }
             }
+            if self.artworkImage != nil, !ArtworkComposer.isBackgrounded { self.ensureAnimatedClips() }
             if !self.title.isEmpty { self.publish() }
         }
         RunLoop.main.add(publishT, forMode: .common)
@@ -454,7 +455,7 @@ final class LocalPlayer: NSObject {
     private func pushLocalState() {
         // Formato que espera el JS (igual que Android): "playing|posMs|durMs|file" o "none".
         guard let item = player.currentItem else { onLocalState?("none"); return }
-        let dur = (item.duration.seconds.isFinite ? item.duration.seconds : durationSec)
+        let dur = durationSec > 0 ? durationSec : (item.duration.seconds.isFinite ? item.duration.seconds : 0)
         onLocalState?("\(isPlayingNow)|\(Int(elapsedNow() * 1000))|\(Int(dur * 1000))|\(currentFile)")
     }
 
@@ -582,14 +583,12 @@ final class LocalPlayer: NSObject {
     /// publish() lo reintenta. En <27 no hace nada (manda la ruta clasica).
     /// Un solo flujo ordenado en @MainActor: ApplicationPrimary -> SystemPrimary.
     /// Throttle interno (10 s) salvo force; el error se registra en onDebug.
-    /// EXPERIMENTO (commit aparte, revertible): para fuente web se pide solo
-    /// ApplicationPrimary (SystemPrimary sigue solo-local) buscando que el
-    /// Lock pinte el arte animado del framework tambien online. Si el audio
-    /// se pausa al bloquear, revertir este cambio y restaurar la guarda
-    /// `!currentFile.isEmpty` en la condicion exterior.
+    /// Para fuente web NO se reclama nada: la primaria del sistema es la de
+    /// WebKit (application-primary no muestra en Lock; system-primary
+    /// expulsa a WebKit y pausa el audio — medido en dispositivo).
     private func requestPrimary27(force: Bool = false) {
         #if canImport(NowPlaying)
-        if #available(iOS 27.0, *), !title.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
+        if #available(iOS 27.0, *), !title.isEmpty, !currentFile.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
             if primaryInFlight { return }
             let now = Date()
             if !force && now.timeIntervalSince(lastPrimaryReqAt) < 10 { return }
@@ -604,10 +603,10 @@ final class LocalPlayer: NSObject {
                 if UIApplication.shared.applicationState == .active && !self.currentFile.isEmpty {
                     do { try await sess.requestToBecomeSystemPrimary(); sysOk = true } catch { self.onDebug?("primaria27 system fallo: \((error as NSError).localizedDescription)") }
                 }
-                if appOk && (sysOk || self.currentFile.isEmpty) {
+                if appOk && sysOk {
                     self.lastPrimaryTitle = t
                     self.primaryConfirmed = true
-                    self.onDebug?("primaria27 ok app")
+                    self.onDebug?("primaria27 ok")
                 }
             }
         }
@@ -643,7 +642,7 @@ final class LocalPlayer: NSObject {
 
     private func classicNowPlayingInfo() -> [String: Any] {
         let liveDur = player.currentItem?.duration.seconds ?? 0
-        let pubDur = (liveDur.isFinite && liveDur > 0) ? liveDur : durationSec
+        let pubDur = (!currentFile.isEmpty && durationSec > 0) ? durationSec : ((liveDur.isFinite && liveDur > 0) ? liveDur : durationSec)
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: artist,

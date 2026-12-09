@@ -487,3 +487,104 @@ comandos y reintento tras 404), B1/B2/B4–B7/B9.
   Tizen/lite/lowPower/oculto y caché por URL. Sin canal push nativo
   nuevo: en iOS el hero usa el mismo analizador ligero (la nativa no
   veía el hero, solo la portada que suena).
+
+## 10. Registro de fotos del usuario (pendiente — no implementar aún)
+
+Primeras fotos (con internet, iOS 27.2.1, build con el experimento
+`ApplicationPrimary` web `00b25a1`). El usuario avisó de que seguirá
+mandando más fotos y contexto; **no aplicar cambios hasta que complete
+el reporte**.
+
+- **Lock pintando bien (0:41, «Die For You»)**: título/artista correctos,
+  carátula cuadrada completa, progreso y tiempos bien, botones ±10 s
+  visibles (desplazan a prev/next, ya documentado), sin extenderse.
+- **Lock cayendo a «Spotify Embedded Player» (otra pista, 0:34)**: sin
+  título/artista/carátula (cuadro gris vacío). Ocurre **al pausar o al
+  añadir/restar segundos** y **al cambiar de canción**, y no vuelve solo
+  a la sesión de la página. Hipótesis a auditar al implementar: al
+  pausar/seek, la sesión del iframe del SDK recupera la primaria y la de
+  la página principal no la recupera al cambiar de pista (arbitraje
+  entre sesiones WebKit).
+- **Letras (modo música, 0:58)**: línea vertical morada sobre el texto
+  (artefacto de render); línea activa cortada por el borde derecho.
+- **Progreso del modo música**: relleno bicolor rojo+blanco con corte
+  visible; parpadea y se ve mal acomodado (saltos entre fuentes de
+  posición: SDK/poll/optimista).
+- **Sigue sin extenderse** el arte en online (el experimento
+  `ApplicationPrimary` no lo desbloqueó en estas fotos).
+
+### Correcciones aplicadas tras las 6 auditorías (sin implementar aún al anotar)
+
+- **Flip a «Embedded»**: arbitraje de sesiones WebKit — la sesión del
+  iframe gana la re-selección tras pausa/seek/cambio porque su elemento
+  recibe `play()` audible fresco y la de la página conserva un timestamp
+  de interacción viejo. Fix: elemento de silencio grande-invisible
+  (supera el criterio de tamaño del selector), `reassertTopSession()`
+  tras cada evento del SDK y al ocultar/volver, handlers registrados
+  siempre. Experimento `00b25a1` **revertido**: `ApplicationPrimary` no
+  muestra en Lock (solo `SystemPrimary`, que expulsa a WebKit y pausa).
+- **Extensión (modo A)**: filas `far` del 8 % → 20 % (diluye siluetas de
+  texto), levantado de luminancia del fondo lejano hacia la media de la
+  portada si es casi negro, blur desde la costura (σ10 inicial, bandas
+  desde 0.0), y fundido horizontal de la extensión cuando las filas
+  superiores tienen alta energía de borde (texto): el título ya no se
+  duplica en fantasma. Descartado el kernel Metal/CIKMeans (el bucle es
+  suma prefijo, ~ms; la GPU en background es el riesgo, no la solución).
+- **Duración ~2×**: la causa es `item.duration` de los m4a de YouTube
+  (~2× la audible, comportamiento conocido de AVFoundation) promocionado
+  sobre el `meta.dur` correcto de Spotify en tres sitios. Ahora manda el
+  metadato (nativo y JS aceptan el del ítem solo si no hay metadato o
+  coincide ±20 %), fin de tema local también por metadato, y
+  `seek(toOffset:0)` tras truncar en descargas.
+- **Clip que faltaba («Adore You»)**: la preview en background no cachea
+  ya la imagen plana como tall; el timer de publish reintenta la
+  generación si faltan ficheros; `animatedArtwork: nil` solo sin clips.
+- **Letras**: la línea morada es la costura del clip/máscara de `#lyr`
+  contra el borde de las capas con blur; recorte derecho por el
+  `scale(1.03/1.06)` de la línea activa dentro de `overflow:hidden`.
+  Fix: sin escala en `.l.on`, gutter movido a `#lines`, sin blur por
+  línea en iOS, sin transición de `filter`, mesh quieto en iOS, y sin
+  fallback de blur a pantalla completa si el canvas ambiental falla.
+- **Progreso**: el bicolor es el degradado `--edge→#fff` pensado; el
+  parpadeo era la lucha poll-vs-SDK con saltos hacia atrás y la
+  transición CSS persiguiendo cada tick. Fix: sin transición ni
+  cuantización en `#fill`, misma rampa en `#homeFill`, monotonicidad
+  (remar hacia atrás solo con seek confirmado o dos muestras), guardia
+  de seek pendiente, compensación de edad en el poll y ventana de
+  supresión 4 s→12 s alineada con la intención original.
+
+### Referencia Apple Music (última foto)
+
+Imagen comparativa de Apple Music en iOS 26: «Coloratura» (Coldplay,
+planetas repartidos, créditos sin cortar) y «Mystical Magical» (Benson
+Boone, torso a pantalla completa borde a borde con la cabeza bajo el
+reloj) en vista **expandida** del Lock. Clave a auditar: esos 3:4 son
+activos **recompuestos por el artista**, no recortes de la cuadrada; el
+sistema no recorta nada, solo muestra el asset entregado. El usuario pide
+igualar ese resultado (detección que no corte nada ni se vea mal) con
+auditorías + búsqueda, y mejorar todo el sistema de comunicaciones.
+
+### Segunda tanda (offline, misma build)
+
+- **«Out of Time» (0:02)**: el extendido sí aparece (sesión del framework
+  pintando local), pero la extensión superior es un hueco casi negro con
+  una mancha tenue: el pelo queda **cortado en seco** contra la banda
+  oscura (costura visible sobre la cabeza) y el rostro va descentrado a
+  la derecha y bajo, tapado en parte por la tarjeta del reproductor.
+  Detección/centrado pobres para retratos oscuros.
+- **«Die For You» (0:02)**: la extensión superior repite
+  el título **STARBOY difuminado fantasma** sobre el nítido (las filas
+  superiores de la portada son el texto; el fade por columnas lo
+  extiende hacia arriba como una segunda fila de letras borrosa). Se ve
+  sucio y duplicado, no como fondo ambiental.
+- **«Adore You» (0:03)**: **ni siquiera se extendió**: portada cuadrada
+  flotando sobre fondo difuso (estática del framework; el clip animado
+  no se aplicó — ¿no generado aún por la guarda de background, falló la
+  composición, o el sistema cayó a estática?).
+- **Duración offline sistemáticamente ~2× la real** en las tres fotos:
+  «Out of Time» muestra −7:07 (real ≈3:20), «Die For You» −8:39 (real
+  ≈4:20), «Adore You» −6:54 (real ≈3:27). Sospecha: `durationSec`/
+  `meta.dur` duplicado o duración del ítem descargado mal leída —
+  contrastar `meta.dur` (Spotify) vs `item.duration` al implementar.
+- Controles offline correctos en las tres (prev/play/next de la sesión
+  del framework, sin ±15 s).

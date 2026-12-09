@@ -244,12 +244,12 @@ html.rich #home.open { animation: homeIn var(--d2) ease both; }
 html.rich #panel.open .sheet { animation: sheetIn var(--d2) var(--spring) both; }
 @keyframes homeIn { from { opacity: 0; } to { opacity: 1; } }
 @keyframes sheetIn { from { opacity: 0; transform: translateY(18px) scale(.985); } to { opacity: 1; transform: none; } }
-html.rich .l.on { text-shadow: 0 2px 22px var(--edge-glow), 0 2px 18px rgba(0,0,0,.5); transform: scale(1.03); }
+html.rich .l.on { text-shadow: 0 2px 22px var(--edge-glow), 0 2px 18px rgba(0,0,0,.5); transform: none; }
 /* Máximo: micro-interacciones con rebote suave (solo GPU capaz; en TV se capan las pesadas) */
 html.max .card { animation-duration: .6s; }
 html.max .card:hover { transform: translateY(-4px) scale(1.02); background: rgba(255,255,255,.13); }
 html.max .row:hover { background: rgba(255,255,255,.12); }
-html.max .l.on { transform: scale(1.06); }
+html.max .l.on { transform: none; }
 html.max #panel.open .sheet { animation: sheetInMax var(--d3) var(--spring) both; }
 @keyframes sheetInMax { 0% { opacity: 0; transform: translateY(22px) scale(.97); } 60% { opacity: 1; transform: translateY(-3px) scale(1.005); } 100% { transform: none; } }
 html.max:not(.paused) #cover { animation: coverBreathe 3.2s ease-in-out infinite alternate; }
@@ -391,7 +391,7 @@ html.paused #meta, html.paused #times { display: none; }
 #times>*+*{margin-left:calc(10px * var(--u))}
 #bar { flex: 1; height: calc(4px * var(--u)); border-radius: calc(4px * var(--u)); background: rgba(255,255,255,.22); overflow: hidden; cursor: pointer; touch-action: none; position: relative; }
 #bar::before { content: ""; position: absolute; top:calc(-12px * var(--u));right:0;bottom:calc(-12px * var(--u));left:0; }
-#fill { height: 100%; background: #fff; transform-origin: left; transform: scaleX(0); transition: transform .3s linear; }
+#fill { height: 100%; background: #fff; transform-origin: left; transform: scaleX(0); }
 
 #ctl { display: flex; align-items: center; justify-content: space-between;  }
 #ctl>*+*{margin-left:calc(2px * var(--u))}
@@ -422,13 +422,13 @@ html.keynav #lyr.focused { outline: 2px solid rgba(255,255,255,.22); outline-off
 
 #app.lyr #info, #app.solo #info, #app.lyr #lyr, #app.lyr #clock, #app.solo #clock { animation: softIn .22s ease both; }
 /* Letras: mismas proporciones que el lock (42u, activa al 36%) */
-#lyr { position: relative; overflow: hidden; min-height: 0; height: 100%; align-self: stretch; padding-right: 1vw; }
+#lyr { position: relative; overflow: hidden; min-height: 0; height: 100%; align-self: stretch; padding-right: 0; }
 html:not(.lite) #lyr { -webkit-mask-image: linear-gradient(transparent, #000 4%, #000 96%, transparent); mask-image: linear-gradient(transparent, #000 4%, #000 96%, transparent); }
 html.lite #lyr { -webkit-mask-image: linear-gradient(transparent, #000 5%, #000 95%, transparent); mask-image: linear-gradient(transparent, #000 5%, #000 95%, transparent); }
-#lines { position: absolute; left: 0; right: 0; top: 0; will-change: transform; transition: transform .55s var(--spring); }
+#lines { position: absolute; left: 0; right: 1vw; top: 0; will-change: transform; transition: transform .55s var(--spring); }
 html.tv #lines { transition-duration: .35s; }
 .l { font-size: calc(42px * var(--u)); font-weight: 700; line-height: 1.22; letter-spacing: -.02em; padding: calc(2px * var(--u)) 0; opacity: .14; transform: scale(.9); transform-origin: left center;
-  transition: opacity .5s, transform .5s, filter .5s; cursor: pointer; text-wrap: balance;
+  transition: opacity .5s, transform .5s; cursor: pointer; text-wrap: balance;
   text-shadow: 0 2px 18px rgba(0,0,0,.5); }
 .l.on { transform: none; opacity: 1; }
 .l.sel { background: rgba(0,0,0,.38); box-shadow: inset 0 0 0 1px rgba(255,255,255,.16); border-radius: 10px; }
@@ -586,6 +586,8 @@ html.tv.keynav button.focused, html.tv.keynav #cover.focused { animation: none; 
 html.max #cover .cv.on { animation: coverZoom 36s ease-in-out infinite alternate; will-change: transform; }
 @keyframes coverZoom { from { transform: scale(1.02); } to { transform: scale(1.1); } }
 html.rich #fill, html.med #fill { box-shadow: 0 0 calc(12px * var(--u)) var(--edge-glow, rgba(255,255,255,.35)); background: linear-gradient(90deg, var(--edge, #fff), #fff); }
+html.rich #homeFill, html.med #homeFill { background: linear-gradient(90deg, var(--edge, #fff), #fff); }
+html.ios .mesh.on { animation: none; }
 html.max #cover::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: linear-gradient(115deg, transparent 30%, rgba(255,255,255,.13) 48%, transparent 62%); animation: sheen 7s ease-in-out infinite alternate; pointer-events: none; }
 @keyframes sheen { from { transform: translateX(-60%); } to { transform: translateX(60%); } }
 </style>
@@ -892,7 +894,7 @@ function setCover(url){
     if (cb) {
       // Ambiental pre-difuminado en canvas pequeno: el desenfoque ya viene horneado
       // (sin filtro CSS a pantalla completa en cada cambio de pista); respaldo .raw si falla.
-      var doneCb = function(u2, raw) { if (myTok !== setCoverTok) return; cb.classList.toggle('raw', !!raw); cb.style.filter = raw ? '' : 'none'; cb.style.backgroundImage = 'url("' + u2 + '")'; cb.classList.add('on'); };
+      var doneCb = function(u2, raw) { if (myTok !== setCoverTok) return; if (raw) { cb.classList.remove('on'); return; } cb.classList.remove('raw'); cb.style.filter = 'none'; cb.style.backgroundImage = 'url("' + u2 + '")'; cb.classList.add('on'); };
       try {
         var im2 = new Image(); im2.crossOrigin = 'anonymous';
         im2.onload = function(){
@@ -1066,7 +1068,7 @@ function setActive(i){
     e.classList.toggle('on', on);
     e.style.opacity = on ? 1 : (i < 0 ? .4 : (side[dd-1] != null ? side[dd-1] : (j < i ? .18 : .25)));
     let b = 0;
-    if (!on && i >= 0 && !document.documentElement.classList.contains('lite')) {
+    if (!on && i >= 0 && !document.documentElement.classList.contains('lite') && !window.__musIOS) {
       // TV: blur suave en TODAS las visibles (tambien las del fondo), radio bajo (max 1.8px)
       b = TV ? Math.min(.6 + dd * .35, 1.8) : Math.min(dd * .8, 3.5);
     }
@@ -1095,6 +1097,7 @@ var seekApiT = null, seekApiV = 0;
 function seekTo(ms){
   ms = Math.max(0, Math.round(ms || 0));
   if (M && M.dur) ms = Math.min(ms, M.dur);
+  window.__seekPending = { target: ms, until: Date.now() + 6000 };
   mediaEpoch++;
   if (localMode) { if (run('seek', Math.round(ms / 1000)) && M) { resync(ms); posDirty = true; } return; }
   if (M) { resync(ms); posDirty = true; }
@@ -1450,7 +1453,7 @@ function onState(s){
   else if (m && m.ctx) window.__musDJ = (m.ctx === DJ_URI);
   else if (m && m.artist && m.artist.indexOf('DJ X') >= 0) window.__musDJ = true;
   if (m && m.sdkSrc) { window.__sdkTrackId = m.id || ''; window.__sdkStateAt = Date.now(); }
-  else if (m && m.title && window.__sdkTrackId && m.id && m.id !== window.__sdkTrackId && Date.now() - (window.__sdkStateAt || 0) < 4000) return; /* poll atrasado vs SDK: no pisar la cancion que ya suena */
+  else if (m && m.title && window.__sdkTrackId && m.id && m.id !== window.__sdkTrackId && Date.now() - (window.__sdkStateAt || 0) < 12000) return; /* poll atrasado vs SDK: no pisar la cancion que ya suena */
   if (hub && !SPOTIFY_MODE) hubUpdate(s);
   if (!m || !m.title) {
     // Estado vacio transitorio (p. ej. el servidor resuelve el siguiente segmento del DJ):
@@ -1474,12 +1477,18 @@ function onState(s){
     else if (m.playing !== pending.playing) { m.playing = pending.playing; m.pos = base; }
     else { confirmed = true; pending = null; }
   }
-  const drift = Math.abs(m.pos - (same ? base + (prevM.playing ? performance.now() - at : 0) : -1e9));
+  const extrap = same ? base + (prevM.playing ? performance.now() - at : 0) : -1e9;
+  const drift = Math.abs(m.pos - extrap);
   M = m;
   try { syncKeepAwake(!!(m.title && m.playing)); } catch (e) {}
   if (window.__musDJ && m.title && m.playing) window.__djFailCount = 0;
+  var seekPend = !!(window.__seekPending && Date.now() < window.__seekPending.until);
+  if (seekPend && Math.abs(m.pos - window.__seekPending.target) <= 2500) { window.__seekPending = null; seekPend = false; }
   if (confirmed && !m.playing) { base = m.pos; at = performance.now(); } // confirma pausa en la posicion del servidor
-  else if (!pending && (!same || prevM.playing !== m.playing || drift > 1200)) { base = m.pos; at = performance.now(); }
+  else if (!pending && !seekPend && (!same || prevM.playing !== m.playing || drift > 1200)) {
+    var backwards = same && m.playing && prevM.playing && m.pos < extrap - 1200;
+    if (!backwards) { base = m.pos; at = performance.now(); }
+  }
   setTxt(E.title, m.title); setTxt(E.artist, [m.artist, m.album].filter(Boolean).join(' — ')); setPlay();
   if (!same) {
     if (mode !== 'lyr') setMode('lyr');
@@ -1512,7 +1521,7 @@ function tickLoop() {
         if (sec % 3 === 0 && M.id && !localMode && !window.__musDJ) { try { localStorage.setItem('sp_resume', JSON.stringify({ id: M.id, uri: 'spotify:track:' + M.id, pos: Math.round(t), playing: !!M.playing, at: Date.now() })); } catch (e) {} }
         if (sec % 3 === 0 && localMode && localFile && M) { try { localStorage.setItem('sp_local_resume', JSON.stringify({ file: localFile, pos: Math.round(t), playing: !!M.playing, at: Date.now() })); } catch (e) {} }
       }
-      const f = M.dur ? Math.round(t/M.dur*400)/400 : 0;
+      const f = M.dur ? Math.max(0, Math.min(1, t/M.dur)) : 0;
       if (f !== lastFill) { lastFill = f; E.fill.style.transform = 'scaleX(' + f + ')'; E.bar.setAttribute('aria-valuenow', Math.round(f*100)); }
       if (L.length && !plain) {
         const li = indexAt(t);
@@ -1934,11 +1943,11 @@ function pickImg(images, target){
   for (var i = 0; i < sorted.length; i++) if ((sorted[i].width || 0) >= target) return sorted[i].url || '';
   return sorted[sorted.length - 1].url || '';
 }
-function spotifyToState(p){
+function spotifyToState(p, ageMs){
   var it = p.item || null;
   if (!it) return { media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false, ctx: (p.context && p.context.uri) || '' } };
   var img = { url: pickImg(it.album && it.album.images, 640) };
-  return { media: { title: it.name || '', artist: (it.artists || []).map(function(a){ return a.name; }).join(', '), album: it.album ? it.album.name : '', posMs: p.progress_ms || 0, durMs: it.duration_ms || 0, playing: !!p.is_playing, id: it.id || '', coverUrl: img.url || '', ctx: (p.context && p.context.uri) || '' } };
+  return { media: { title: it.name || '', artist: (it.artists || []).map(function(a){ return a.name; }).join(', '), album: it.album ? it.album.name : '', posMs: (p.progress_ms || 0) + (p.is_playing && ageMs ? ageMs : 0), durMs: it.duration_ms || 0, playing: !!p.is_playing, id: it.id || '', coverUrl: img.url || '', ctx: (p.context && p.context.uri) || '' } };
 }
 let lastPollTrack = null;
 function pollPlayer(){
@@ -1955,6 +1964,7 @@ function pollPlayer(){
   if (pollInFlight) { if (Date.now() - (window.__pollStartAt || 0) > 25000) { pollInFlight = false; window.__pollGen = (window.__pollGen || 0) + 1; } else { schedulePoll(3000); return; } } /* watchdog + generacion: un fetch suspendido no deja el poll muerto ni pisa respuestas frescas */
   var pbLeft = spBackoffLeft('/me/player', 'GET'); if (pbLeft > 0) { schedulePoll(Math.min(15000, Math.max(1500, pbLeft + 300))); return; }
   pollInFlight = true; window.__pollStartAt = Date.now();
+  var __pollAge0 = Date.now();
   var myPollGen = (window.__pollGen = (window.__pollGen || 0) + 1);
   spotifyApi('/me/player').then(function(r){
     if (myPollGen !== (window.__pollGen || 0)) { schedulePoll(3000); return; }
@@ -1993,7 +2003,7 @@ function pollPlayer(){
       }
       syncKeepAwake(localActive && !!r.json.is_playing);
       updateLocalBtn();
-      if (!(localActive && sdkReady && Date.now() - (window.__sdkStateAt || 0) < 4000)) onState(spotifyToState(r.json)); /* en local manda el SDK, pero si lleva >12 s sin empujar el poll refresca la pantalla */
+      if (!(localActive && sdkReady && Date.now() - (window.__sdkStateAt || 0) < 12000)) onState(spotifyToState(r.json, Date.now() - __pollAge0)); /* en local manda el SDK, pero si lleva >12 s sin empujar el poll refresca la pantalla */
       try { setTxt($('devLine'), localActive ? 'Sonando en esta pantalla' : (currentDeviceName ? 'Sonando en: ' + currentDeviceName : '')); } catch (e) {}
       if (window.__pendingRelogin && !r.json.is_playing) forceRelogin();
       schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 8000 : 15000) : (document.hidden ? 20000 : 8000)) : 15000);
@@ -2057,6 +2067,7 @@ function on404Retry(fn){ return recoverLocal().then(function(ok){ if (!ok) { noD
 window.__musForeground = function(){
   try { pollSoon(); } catch (e) {}
   try { registerMediaSessionHandlers(); if (M && M.title && M.playing) ensureSilentLoop(); } catch (e) {}
+  try { reassertTopSession(); } catch (e) {}
   var wasLocal = false;
   try { wasLocal = !!window.__musWasLocal; window.__musWasLocal = false; } catch (e) {}
   if (wasLocal) { try { recoverLocal(); } catch (e) {} }
@@ -2120,27 +2131,28 @@ function spotifyControl(role, v){
     spotifyToken(false).then(function(){
       if (role === 'seek') {
         return spotifyApi('/me/player/seek?position_ms=' + Math.max(0, Math.round(v * 1000)) + devQ('&'), { method: 'PUT' })
-          .then(function(r){ if (r.status === 404) on404(); pollSoon(); });
+          .then(function(r){ if (r.status === 404) on404(); try { reassertTopSession(); } catch (e) {} pollSoon(); });
       }
       if (role === 'prev' || role === 'next') {
         var ep = '/me/player/' + (role === 'prev' ? 'previous' : 'next');
         return spotifyApi(ep + devQ('?'), { method: 'POST' })
           .then(function(r){
             if (r.status === 404) return on404Retry(function(){ return spotifyApi(ep, { method: 'POST' }); });
+            try { reassertTopSession(); } catch (e) {}
             pollSoon();
           });
       }
       if (role === 'toggle') {
         if (hasTitle && wasPlaying) {
           return spotifyApi('/me/player/pause' + devQ('?'), { method: 'PUT' }).then(function(r){
-            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); pollSoon(); });
+            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); try { reassertTopSession(); } catch (e) {} pollSoon(); });
         }
         if (hasTitle) {
           if (localActive && sdkReady && sdkPlayer && sdkPlayer.resume) {
             /* En este equipo: activar el elemento y reanudar EN el SDK (el play por
                API solo no desbloquea el elemento tras una interrupcion/pausa). */
             return activateSdk().then(function(){ try { var rp5 = sdkPlayer.resume(); if (rp5 && rp5.catch) rp5.catch(function(){}); } catch (e) {} return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }); }).then(function(r){
-              if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); pollSoon(); });
+              if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); try { reassertTopSession(); } catch (e) {} pollSoon(); });
           }
           return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }).then(function(r){
             if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); pollSoon(); });
@@ -2187,7 +2199,9 @@ function ensureSilentLoop(){
     if (!a) {
       a = document.createElement('audio');
       a.loop = true; a.preload = 'auto'; a.volume = 0.01;
-      a.style.display = 'none';
+      /* Grande e invisible (no display:none): asi su sesion gana el arbitraje
+         de WebKit frente al elemento oculto del iframe del SDK. */
+      a.style.position = 'fixed'; a.style.left = '0'; a.style.top = '0'; a.style.width = '100%'; a.style.height = '60%'; a.style.opacity = '0'; a.style.pointerEvents = 'none';
       a.src = ORIGIN + '/local/keepalive.wav';
       document.body.appendChild(a);
       window.__silentLoopEl = a;
@@ -2195,9 +2209,21 @@ function ensureSilentLoop(){
     if (a.paused) { var pr = a.play(); if (pr && pr.catch) pr.catch(function(){}); }
   } catch (e) {}
 }
+/* Re-afirma la sesion de la pagina como activa tras cada cambio del SDK
+   (pausa/seek/cambio de pista): ciclo pausa+play del elemento de silencio
+   (re-admision) y republicacion forzada de metadata. */
+function reassertTopSession(){
+  try {
+    var a = window.__silentLoopEl;
+    if (a) { a.pause(); var pr = a.play(); if (pr && pr.catch) pr.catch(function(){}); }
+    lastMediaKey = '';
+    pushMedia();
+  } catch (e) {}
+}
 /* Precarga la portada de la siguiente pista del SDK (tall + clips al sonar). */
 function prefetchNextArt(st){
   try { var nx = st && st.track_window && st.track_window.next_tracks && st.track_window.next_tracks[0]; if (nx && nx.album && nx.album.images && nx.album.images[0]) { var nu = nx.album.images[0].url; var pim = new Image(); pim.decoding = 'async'; pim.src = nu; if (window.NativeBridge && NativeBridge.prefetchCover) { try { NativeBridge.prefetchCover(nu); } catch (e2) {} } } } catch (e) {}
+  try { reassertTopSession(); } catch (e) {}
 }
 /* Mismo djb2 que Swift stableHash (URLs ASCII): localiza el JPEG vertical
    art-<hash>_tall.jpg que genera el shell para ofrecerlo como artwork alto
@@ -2401,6 +2427,7 @@ function initSdk(){
             if (localMode) return; /* suena un local: el SDK pausado no pisa titulo/letras */
             sdkPlayer.getCurrentState().then(function(st){
               if (!st || !st.track_window || !st.track_window.current_track) return;
+              window.__sdkStateAt = Date.now();
               window.__sdkWatchFails = 0;
               if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) {
                 var ct0 = st.track_window.current_track;
@@ -2842,6 +2869,7 @@ window.addEventListener('offline', function(){ try { toast('Sin conexión: la re
 document.addEventListener('visibilitychange', function(){
   if (document.hidden) {
     try { window.__musWasLocal = !!(localActive && M && M.playing); } catch (e) {}
+    try { reassertTopSession(); } catch (e) {}
     try { if (localMode && localFile && M) localStorage.setItem('sp_local_resume', JSON.stringify({ file: localFile, pos: Math.round(now()), playing: !!M.playing, at: Date.now() })); } catch (e) {}
     return;
   }
@@ -3378,14 +3406,15 @@ function startLocalSync(){
         nativePaused = !pl;
         nativePos = parseInt(p[1], 10) || 0;
         var dur = parseInt(p[2], 10) || 0;
-        if (dur > 0) M && (M.dur = dur);
+        if (dur > 0 && M && (!M.dur || Math.abs(dur - M.dur) / M.dur < 0.2)) M.dur = dur;
         resync(nativePos, pl);
         syncKeepAwake(pl);
+        if (pl && M && M.dur && nativePos >= M.dur - 250 && !window.__localEndFired) { window.__localEndFired = 1; advanceAfterLocalEnded(); }
       }
       return;
     }
     if (!localAudio) return;
-    if (localAudio.duration && isFinite(localAudio.duration)) M && (M.dur = Math.round(localAudio.duration * 1000));
+    if (localAudio.duration && isFinite(localAudio.duration) && (!M || !M.dur || Math.abs(localAudio.duration * 1000 - M.dur) / M.dur < 0.2)) M && (M.dur = Math.round(localAudio.duration * 1000));
     resync(Math.round((localAudio.currentTime || 0) * 1000), !localAudio.paused);
     syncKeepAwake(!localAudio.paused);
   }, 500);
@@ -3434,6 +3463,7 @@ function resumeSpotifyAfterLocal(){
 function playLocalFile(fname, groupName){
   if (window.__musIOS && /\.webm$/i.test(fname)) { toast('Este archivo es WebM y iOS no puede reproducirlo aqui; se usa Spotify', 4500, true); return; }
   expectTrack = null; lastPollTrack = null;
+  window.__localEndFired = 0;
   window.__localGroup = groupName || null;
   window.__musDJ = false;
   window.__ytToken = (window.__ytToken || 0) + 1;
@@ -3684,8 +3714,10 @@ async function playYouTubeInstead(track, learn){
 /* Notificación multimedia del sistema (carátula + controles en bloqueo) */
 window.__localNativeReady = function(durMs){ window.__localErrSkips = 0; if (M && durMs > 0) M.dur = durMs; if (window.__pendingLocalSeek) { var ps = window.__pendingLocalSeek; window.__pendingLocalSeek = 0; try { if (localNativeOn && NativeBridge.seekLocalNative) NativeBridge.seekLocalNative(Math.round(ps)); else if (localAudio) localAudio.currentTime = ps / 1000; } catch (e) {} } };
 function advanceAfterLocalEnded(){
+  if (window.__localEndFired) return;
+  window.__localEndFired = 1;
   if (curRepeat === 'track') {
-    if (localNativeOn) { try { NativeBridge.playLocalFileNative(localFile); } catch (e) {} nativePaused = false; }
+    if (localNativeOn) { try { NativeBridge.playLocalFileNative(localFile); } catch (e) {} nativePaused = false; window.__localEndFired = 0; }
     else if (localAudio) { try { localAudio.currentTime = 0; localAudio.play().catch(function(){}); } catch (e) {} }
     return;
   }

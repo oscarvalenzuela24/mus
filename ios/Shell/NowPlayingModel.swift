@@ -51,10 +51,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
             return data
         }
         if ArtworkComposer.isBackgrounded {
-            if let d = img.jpegData(compressionQuality: 0.85) {
-                previewCache.setObject(d as NSData, forKey: key as NSString)
-                return d
-            }
+            if let d = img.jpegData(compressionQuality: 0.85) { return d } // sin cachear: la plana envenenaria la clave tall
             return transparentPNG
         }
         let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
@@ -68,7 +65,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
         }
         // Sin capas (composicion imposible): la portada tal cual, no un transparente que el sistema pueda cachear.
         if let d = img.jpegData(compressionQuality: 0.85) {
-            previewCache.setObject(d as NSData, forKey: key as NSString)
+            if !tall { previewCache.setObject(d as NSData, forKey: key as NSString) }
             return d
         }
         return transparentPNG

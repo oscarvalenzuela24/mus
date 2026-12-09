@@ -32,8 +32,8 @@ enum ArtworkComposer {
         c.countLimit = 64
         return c
     }()
-    private static let blurSigmas: [Double] = [3, 10, 24, 48]
-    private static let blurBands: [(CGFloat, CGFloat)] = [(0.04, 0.28), (0.24, 0.52), (0.48, 0.78), (0.72, 1.0)]
+    private static let blurSigmas: [Double] = [10, 24, 48, 72]
+    private static let blurBands: [(CGFloat, CGFloat)] = [(0.0, 0.28), (0.24, 0.52), (0.48, 0.78), (0.72, 1.0)]
 
     private static func normalized(_ image: UIImage) -> CGImage? {
         let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
@@ -386,10 +386,24 @@ enum ArtworkComposer {
         //    el color sigue hacia arriba y el detalle se disuelve sin estirar
         //    filas concretas ni espejar formas. Ventana deslizante: O(W) por fila.
         let L = max(8.0, 0.07 * Double(coverH))
-        let topRows = min(coverH, max(2, Int(Double(coverH) * 0.08)))
+        let topRows = min(coverH, max(2, Int(Double(coverH) * 0.20)))
         var far = [Double](repeating: 0, count: stride)
         for y in 0..<topRows { for i in 0..<stride { far[i] += Double(cp[y * stride + i]) } }
         for i in 0..<stride { far[i] /= Double(topRows) }
+        // Levantar el fondo lejano si es casi negro (retratos oscuros): hacia la media de la portada.
+        var farLum = 0.0, farCnt = 0
+        for i in stride(from: 0, to: stride, by: 4) { farLum += 0.299 * far[i + 2] + 0.587 * far[i + 1] + 0.114 * far[i]; farCnt += 1 }
+        farLum /= Double(max(1, farCnt))
+        if farLum < 46 {
+            var meanRGB = [Double](repeating: 0, count: 4)
+            var mCnt = 0
+            for y in stride(from: 0, to: coverH, by: 4) { for i in 0..<stride { meanRGB[i % 4] += Double(cp[y * stride + i]) }; mCnt += 1 }
+            if mCnt > 0 {
+                for c in 0..<4 { meanRGB[c] /= Double(mCnt) }
+                let alpha = min(0.7, (46 - farLum) / 46 * 0.8 + 0.15)
+                for i in 0..<stride where i % 4 != 3 { far[i] = far[i] * (1 - alpha) + meanRGB[i % 4] * alpha }
+            }
+        }
         guard let sctx = CGContext(data: nil, width: W, height: bandH, bitsPerComponent: 8, bytesPerRow: stride,
                                    space: srgb, bitmapInfo: bitmapInfo), let sdata = sctx.data else { return nil }
         let sp = sdata.bindMemory(to: UInt8.self, capacity: stride * bandH)
@@ -412,7 +426,32 @@ enum ArtworkComposer {
                 sp[y * stride + i] = UInt8(max(0, min(255, avg * (1 - wf) + far[i] * wf)))
             }
         }
-        guard let stretched = sctx.makeImage() else { return nil }
+        guard let stretchedRaw = sctx.makeImage() else { return nil }
+        var stretched = stretchedRaw
+        // Texto arriba (mucha energia de borde horizontal): fundir la extension
+        // en horizontal para que el titulo no se duplique en fantasma.
+        var edgeEnergy = 0.0
+        var edgeCnt = 0
+        for y in 0..<topRows {
+            for x in 0..<(W - 1) {
+                let i0 = y * stride + x * 4, i1 = i0 + 4
+                let l0 = 0.299 * Double(cp[i0 + 2]) + 0.587 * Double(cp[i0 + 1]) + 0.114 * Double(cp[i0])
+                let l1 = 0.299 * Double(cp[i1 + 2]) + 0.587 * Double(cp[i1 + 1]) + 0.114 * Double(cp[i1])
+                edgeEnergy += abs(l1 - l0); edgeCnt += 1
+            }
+        }
+        if edgeCnt > 0, edgeEnergy / Double(edgeCnt) > 16 {
+            let sw = max(1, W / 4)
+            if let sctx2 = CGContext(data: nil, width: sw, height: bandH, bitsPerComponent: 8, bytesPerRow: sw * 4, space: srgb, bitmapInfo: bitmapInfo) {
+                sctx2.interpolationQuality = .high
+                sctx2.draw(stretchedRaw, in: CGRect(x: 0, y: 0, width: sw, height: bandH))
+                if let small = sctx2.makeImage(), let bigCtx = CGContext(data: nil, width: W, height: bandH, bitsPerComponent: 8, bytesPerRow: stride, space: srgb, bitmapInfo: bitmapInfo) {
+                    bigCtx.interpolationQuality = .high
+                    bigCtx.draw(small, in: CGRect(x: 0, y: 0, width: W, height: bandH))
+                    if let smeared = bigCtx.makeImage() { stretched = smeared }
+                }
+            }
+        }
 
         // 3) dos composiciones: normal y una mas suave (el "respiro" del Lock
         //    cruza entre ambas; la portada es identica en las dos, no se mueve).
