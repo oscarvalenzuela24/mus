@@ -76,6 +76,18 @@ del Lock no responden. Dos hallazgos:
    la vía que no desplace a WebKit (p. ej. metadatos `navigator.mediaSession`
    del propio WebKit, que el JS ya publica en `pushMedia`).
 
+**Resultado:** controles del Lock funcionando, pero el audio se sigue
+pausando al apagar la pantalla / pasar a segundo plano. Experimento siguiente:
+quitar las dos interferencias restantes mientras suena el SDK web — (a) el
+looper ya no se reinicia *nunca* mientras `webPlaying` (tampoco al bloquear;
+solo sigue sonando si sobrevivió desde el pre-arranque de `init`), y (b)
+ninguna reclamación de primacía iOS 27 (ni `ApplicationPrimary`) mientras
+`webPlaying`, para que la sesión de WebKit sea la única candidata del sistema
+en segundo plano. Si aun así se pausa, la causa ya no está en nuestros
+arranques: quedaría la suspensión del WebContent del iframe del SDK, y la
+salida sería un elemento de audio propio en la página principal manteniendo
+vivo el proceso (o aceptar la sesión de WebKit tal cual viene).
+
 Si aun así se pausa: revisar `keep=` en el debug (`Now Playing iOS`):
 `keep=2` = looper sonando, `keep=0` = pausado, `keep=1` = esperando; y si la
 pausa es al instante de bloquear o tras unos segundos (separa suspensión del

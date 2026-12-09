@@ -140,14 +140,13 @@ final class LocalPlayer: NSObject {
             // categoria/sesion compartida con WebKit en este momento (la pausa).
             self.publish()
             self.requestPrimary27(force: true)
-            if self.webPlaying { self.ensureKeepAlivePlayer(); self.setKeepAlive(true); self.keepAlivePlayer?.play() }
+            if self.webPlaying { self.ensureKeepAlivePlayer(); self.setKeepAlive(true) }
         }
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             if !self.webPlaying { self.keepAlivePlayer?.pause(); return } // sin audio web: no quedarse en segundo plano en silencio
             self.ensureKeepAlivePlayer()
             self.setKeepAlive(true)
-            self.keepAlivePlayer?.play()
         })
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
@@ -477,10 +476,11 @@ final class LocalPlayer: NSObject {
         if on {
             keepAliveOff?.cancel(); keepAliveOff = nil
             ensureKeepAlivePlayer()
-            if UIApplication.shared.applicationState == .active && webPlaying && keepAlivePlayer?.timeControlStatus != .playing {
-                // No REINICIAR el looper en primer plano mientras suena el SDK:
-                // arrancarlo tras una pausa interrumpe a WebKit (pausa a ~1 s).
-                // Pre-arrancado en init, al bloquear ya suena y no hay arranque nuevo.
+            if webPlaying && keepAlivePlayer?.timeControlStatus != .playing {
+                // No REINICIAR el looper mientras suena el SDK (ni al bloquear):
+                // arrancarlo tras una pausa interrumpe a WebKit (pausa a ~1 s,
+                // tambien al bloquear). Pre-arrancado en init: si sigue sonando,
+                // play() es no-op; si WebKit lo pauso al sonar, no se reinicia.
             } else {
                 keepAlivePlayer?.play()
             }
@@ -553,7 +553,7 @@ final class LocalPlayer: NSObject {
     /// Throttle interno (10 s) salvo force; el error se registra en onDebug.
     private func requestPrimary27(force: Bool = false) {
         #if canImport(NowPlaying)
-        if #available(iOS 27.0, *), !title.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
+        if #available(iOS 27.0, *), !title.isEmpty, !webPlaying, let sess = npSession as? MediaSession<NowPlayingModel> {
             if primaryInFlight { return }
             let now = Date()
             if !force && now.timeIntervalSince(lastPrimaryReqAt) < 10 { return }
