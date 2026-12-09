@@ -44,7 +44,10 @@ enum ArtworkComposer {
         ctx.setFillColor(UIColor.black.cgColor)
         ctx.fill(CGRect(origin: .zero, size: size))
         // 1:1 y 3:4: la portada llena el encuadre con zoom suave que vuelve (sin salto).
-        ctx.draw(L.cover, in: fill(L.cover, size, zoom: 1.0 + 0.07 * e))
+        // En vertical la portada llena todo el encuadre (sigue arriba y abajo sin barras);
+        // en cuadrado encaja exacta. Zoom lento ida y vuelta en ambos.
+        let baseZoom = (mode == .tall) ? 1.12 : 1.0
+        ctx.draw(L.cover, in: fill(L.cover, size, zoom: baseZoom + 0.07 * e))
     }
 
     /// Primer fotograma (idéntico al clip): sirve de vista previa estática.
