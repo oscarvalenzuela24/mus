@@ -579,9 +579,14 @@ final class LocalPlayer: NSObject {
     /// publish() lo reintenta. En <27 no hace nada (manda la ruta clasica).
     /// Un solo flujo ordenado en @MainActor: ApplicationPrimary -> SystemPrimary.
     /// Throttle interno (10 s) salvo force; el error se registra en onDebug.
+    /// EXPERIMENTO (commit aparte, revertible): para fuente web se pide solo
+    /// ApplicationPrimary (SystemPrimary sigue solo-local) buscando que el
+    /// Lock pinte el arte animado del framework tambien online. Si el audio
+    /// se pausa al bloquear, revertir este cambio y restaurar la guarda
+    /// `!currentFile.isEmpty` en la condicion exterior.
     private func requestPrimary27(force: Bool = false) {
         #if canImport(NowPlaying)
-        if #available(iOS 27.0, *), !title.isEmpty, !currentFile.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
+        if #available(iOS 27.0, *), !title.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
             if primaryInFlight { return }
             let now = Date()
             if !force && now.timeIntervalSince(lastPrimaryReqAt) < 10 { return }
@@ -596,10 +601,10 @@ final class LocalPlayer: NSObject {
                 if UIApplication.shared.applicationState == .active && !self.currentFile.isEmpty {
                     do { try await sess.requestToBecomeSystemPrimary(); sysOk = true } catch { self.onDebug?("primaria27 system fallo: \((error as NSError).localizedDescription)") }
                 }
-                if appOk && sysOk {
+                if appOk && (sysOk || self.currentFile.isEmpty) {
                     self.lastPrimaryTitle = t
                     self.primaryConfirmed = true
-                    self.onDebug?("primaria27 ok")
+                    self.onDebug?("primaria27 ok app")
                 }
             }
         }
