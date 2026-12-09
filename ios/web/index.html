@@ -646,7 +646,7 @@ html.max #cover::after { content: ""; position: absolute; top: 0; right: 0; bott
   <div class="home-head">
     <div><div id="homeGreet"></div><div id="homeDate"></div></div>
     <div class="sheet-tabs">
-      <button class="tab on" data-nav="hometab" id="homeTabInicio">Inicio</button>
+      <button class="tab" data-nav="homedj" id="homeDj">DJ</button><button class="tab on" data-nav="hometab" id="homeTabInicio">Inicio</button>
       <button class="tab" data-nav="hometabdev" id="homeTabDev">Escuchar en</button>
       <button class="tab" data-nav="homequality" id="homeQuality">Gráficos: Auto</button>
     </div>
@@ -1393,7 +1393,7 @@ function onState(s){
     const meta = $('meta'); meta.classList.remove('fade'); void meta.offsetWidth; meta.classList.add('fade');
     E.fill.style.transition = 'none'; E.fill.style.transform = 'scaleX(0)'; void E.fill.offsetWidth; E.fill.style.transition = '';
     lastSec = -1; lastFill = -1;
-    key = k; artLog = []; T.state = performance.now(); T.sw = T.press ? Math.round(T.state - T.press) : null; T.press = 0; T.ly = T.art = null; clearTimeout(busyT); E.title.style.opacity = ''; paintFav(); checkFavLibrary(); if (!realPal) hashPal(k); loadLyrics(m, k); E.cover.dataset.ak = ak;
+    key = k; artLog = []; T.state = performance.now(); T.sw = T.press ? Math.round(T.state - T.press) : null; T.press = 0; T.ly = T.art = null; clearTimeout(busyT); E.title.style.opacity = ''; paintFav(); checkFavLibrary(); if (!realPal) hashPal(k); if (m.artist && m.artist.indexOf('DJ X') >= 0 && m.dur && m.dur < 20000) { showLyrics([], true); E.note.textContent = 'Tu DJ está hablando…'; } else loadLyrics(m, k); E.cover.dataset.ak = ak;
     if (artMem[k]) setCover(artMem[k]); else loadArt(arts, k); }
   else if (ak !== E.cover.dataset.ak) { E.cover.dataset.ak = ak; loadArt(arts, k); }
   evalHub(); renderDbg();
@@ -2500,6 +2500,19 @@ function playBody(body){
 }
 function playContext(uri, offsetUri){ if (!uri) { toast('Falta el contexto de esa lista', 3500, true); return Promise.resolve(false); } var b = { context_uri: uri }; if (offsetUri) b.offset = { uri: offsetUri }; return playBody(b); }
 function playUris(uris){ return playBody({ uris: uris }); }
+/* DJ de Spotify (contexto especial de la IA de Spotify): en el reproductor local del SDK
+   la sesion continua sola segmento a segmento; por API publica no se puede listar como
+   playlist normal, pero reproducir el contexto si funciona en clientes Harmony/SDK. */
+const DJ_URI = 'spotify:playlist:37i9dQZF1EYkqdzj48dyYq';
+function playDJ(){
+  if (!isLogged()) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return; }
+  toast('Tu DJ de Spotify está eligiendo…', 3000);
+  var pr = playContext(DJ_URI);
+  if (pr && pr.then) pr.then(function(ok){
+    if (ok) { if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false); toast('Suena el DJ de Spotify'); pollSoon(); }
+    else toast('No pude iniciar el DJ desde aquí', 4500, true);
+  });
+}
 function unwrapTrack(it){
   var t = it && it.item ? it.item : (it && it.track ? it.track : it);
   if (t && !t.uri && it && it.track) t = it.track;
@@ -2522,6 +2535,7 @@ async function renderLibHome(keepStack){
   setPanelTitle('Mis playlists'); setPanelNote('Cargando…');
   var body = $('panelBody'); body.textContent = '';
   body.appendChild(panelRow({ name: 'Me gusta', sub: 'Tus canciones guardadas', onclick: function(){ playLikedUris(); } }));
+  body.appendChild(panelRow({ name: 'DJ de Spotify', sub: 'La IA elige, mezcla y presenta por ti', badge: 'IA', onclick: function(){ playDJ(); } }));
   body.appendChild(panelRow({ name: 'Reproducido recientemente', sub: 'Tus últimas canciones', onclick: function(){ libStack.push({ type: 'recent' }); renderRecent(); } }));
   refreshDownloads();
   body.appendChild(panelRow({ name: 'Descargado en este equipo', sub: downloadsCache.length ? downloadsCache.length + ' canciones · Música/mus' : 'Audio de YouTube guardado en el equipo', onclick: function(){ libStack.push({ type: 'downloads' }); renderDownloads(); } }));
@@ -3414,6 +3428,7 @@ $('homeFav').onclick = function(){ $('fav').click(); };
 $('homeClose').onclick = function(){ closeHome(); };
 $('homeRetry').onclick = function(){ loadHomeData(true); };
 $('homeDevChip').onclick = function(){ openPanel('dev'); };
+if ($('homeDj')) $('homeDj').onclick = function(){ playDJ(); };
 $('homeTabDev').onclick = function(){ openPanel('dev'); };
 $('homeTabInicio').onclick = function(){ if (panelOpen && panelTab === 'dev') { setPanelOpen(false); restorePanelFocus(); } try { setFocus($('homeSearchInput')); } catch (e) {} };
 function showKeyboard(){ try { ownImeOpen = !!(window.NativeBridge && NativeBridge.showKeyboard()); } catch (e) { ownImeOpen = false; } }
