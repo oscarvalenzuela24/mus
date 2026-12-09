@@ -211,7 +211,7 @@ final class LocalPlayer: NSObject {
             if !self.currentFile.isEmpty {
                 let wasPlaying = self.isPlayingNow
                 let ct = self.player.currentTime()
-                let snapSec = (ct.isFinite && ct.seconds > 0) ? ct : CMTime(seconds: self.elapsedNow(), preferredTimescale: 600)
+                let snapSec = (ct.seconds.isFinite && ct.seconds > 0) ? ct : CMTime(seconds: self.elapsedNow(), preferredTimescale: 600)
                 let url = MusSchemeHandler.musDir.appendingPathComponent(self.currentFile)
                 self.failedNotified = false
                 self.readyNotified = false
@@ -507,7 +507,7 @@ final class LocalPlayer: NSObject {
         d.append(Data(count: frames * 2))
         let tmp = url.appendingPathExtension("tmp")
         if (try? d.write(to: tmp, options: .atomic)) != nil {
-            try? FileManager.default.replaceItem(at: url, withItemAt: tmp, options: [])
+            try? FileManager.default.replaceItem(at: url, withItemAt: tmp, backupItemName: nil, options: [], resultingItemURL: nil)
         } else {
             try? d.write(to: url, options: .atomic)
         }
