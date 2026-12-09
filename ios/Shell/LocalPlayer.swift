@@ -121,6 +121,7 @@ final class LocalPlayer: NSObject {
                     self.onError?(item.error?.localizedDescription ?? "no se pudo reproducir el archivo")
                 } else if item.status == .readyToPlay, !self.readyNotified {
                     self.readyNotified = true
+                    if item.duration.seconds.isFinite, item.duration.seconds > 0 { self.durationSec = item.duration.seconds }
                     let d = item.duration.seconds.isFinite ? item.duration.seconds : self.durationSec
                     self.onLocalState?("\(self.isPlayingNow)|\(Int(self.elapsedNow() * 1000))|\(Int(d * 1000))|\(self.currentFile)")
                 }
@@ -390,6 +391,7 @@ final class LocalPlayer: NSObject {
     func handleRemoteCommand(_ cmd: String) {
         if cmd == "play", !currentFile.isEmpty { resume(); return }
         if cmd == "pause", !currentFile.isEmpty { pause(); return }
+        if cmd.hasPrefix("seek:"), !currentFile.isEmpty { seek(milliseconds: Double(cmd.dropFirst(5)) ?? 0); return }
         onMediaCommand?(cmd)
     }
     func resume() {
@@ -408,6 +410,7 @@ final class LocalPlayer: NSObject {
                 self.baseElapsed = clamped / 1000
                 self.startedAt = self.isPlayingNow ? Date() : nil
                 self.refreshElapsed()
+                self.publish()
                 self.pushLocalState()
             }
         }
@@ -616,7 +619,7 @@ final class LocalPlayer: NSObject {
         let sq = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
         let tall = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
-        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v5b" : "v5a")"
+        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v6b" : "v6a")"
         let fb = artFullBleed
         if !t.isEmpty && t != lastPrimaryTitle { primaryConfirmed = false }
         Task { @MainActor in
@@ -761,7 +764,7 @@ final class LocalPlayer: NSObject {
         }
     }
 
-    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v5\(artFullBleed ? "b" : "a").mp4" }
+    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v6\(artFullBleed ? "b" : "a").mp4" }
 
     /// Modo de portada elegido en la app (A entera / B pantalla completa):
     /// regenera tall/clips del tema actual en el nuevo modo.
@@ -780,7 +783,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func ensureTallJpeg(image img: UIImage, hash: String) {
-        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B5" : "A5").jpg")
+        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B6" : "A6").jpg")
         if FileManager.default.fileExists(atPath: dest.path) { return }
         guard !tallJpegHashes.contains(hash) else { return }
         tallJpegHashes.insert(hash)
@@ -789,7 +792,7 @@ final class LocalPlayer: NSObject {
             var wrote = false
             if let L = ArtworkComposer.layers(for: img, size: CGSize(width: 720, height: 960), soft: false, fullBleed: fb),
                let frame = ArtworkComposer.firstFrame(L, size: CGSize(width: 720, height: 960), mode: .tall),
-               let data = frame.jpegData(compressionQuality: 0.85) {
+               let data = frame.jpegData(compressionQuality: 0.90) {
                 wrote = (try? data.write(to: dest, options: .atomic)) != nil
             }
             let didWrite = wrote

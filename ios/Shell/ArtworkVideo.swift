@@ -1,5 +1,6 @@
 import AVFoundation
 import UIKit
+import Vision
 
 // Genera el clip de vídeo local que pide MPMediaItemAnimatedArtwork (iOS 26+)
 // desde la portada estática. En vertical la portada va pegada abajo y arriba se
@@ -30,7 +31,7 @@ enum ArtworkComposer {
             let sc = 2048 / longest
             size = CGSize(width: (size.width * sc).rounded(), height: (size.height * sc).rounded())
         }
-        return UIGraphicsImageRenderer(size: size, format: f).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
+        return UIGraphicsImageRenderer(size: size, format: f).image { ctx in ctx.interpolationQuality = .high; image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
     }
 
     static func layers(for image: UIImage, size: CGSize, soft: Bool = true, fullBleed: Bool = false) -> Layers? {
@@ -45,10 +46,9 @@ enum ArtworkComposer {
                 // segura (texto/logos en ambos bordes), cae a la composicion entera.
                 let dec = smartCrop(cg, targetAspect: size.width / size.height)
                 if dec.useFull, let fb = aspectFill(cg, size: size, offX: dec.offX, offY: dec.offY) {
-                    let softFb = soft ? blurred(fb, sigma: 18) : nil
-                    return Layers(cover: fb, ext: fb, extSoft: softFb, fullBleed: true, anchorX: dec.ax, anchorY: dec.ay, zoomFactor: dec.zoom)
+                    return Layers(cover: fb, ext: fb, extSoft: nil, fullBleed: true, anchorX: dec.ax, anchorY: dec.ay, zoomFactor: dec.zoom)
                 }
-                guard let pair = extendedTall(cg, size: size, soft: soft) else { return nil }
+                guard let pair = extendedTall(cg, size: size, soft: false, neutral: true) else { return nil }
                 return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
             }
             // Sin composicion vertical valida: nil (antes se devolvia la portada cuadrada y se estiraba a 3:4).
@@ -101,6 +101,75 @@ enum ArtworkComposer {
         return ctx.makeImage()
     }
 
+    /// Mapas de Vision para el recorte: heatmaps de saliency (atencion 0.7 +
+    /// objectness 0.3, buferes 64/68px remuestreados a la rejilla), cajas
+    /// salientes como suelo y caras como suelo alto con su union en X.
+    /// nil si Vision falla: el llamador sigue con el mapa de gradiente.
+    private static func visionMaps(_ cg: CGImage, tw: Int, th: Int) -> (grid: [Float], faceUnionX: CGRect)? {
+        let src: CGImage
+        let longest = max(CGFloat(max(1, cg.width)), CGFloat(max(1, cg.height)))
+        if longest > 768 {
+            let sc = 768 / longest
+            let w = max(1, Int((CGFloat(cg.width) * sc).rounded())), h = max(1, Int((CGFloat(cg.height) * sc).rounded()))
+            guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
+            ctx.interpolationQuality = .high
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            guard let sm = ctx.makeImage() else { return nil }
+            src = sm
+        } else { src = cg }
+        let att = VNGenerateAttentionBasedSaliencyImageRequest()
+        att.revision = VNGenerateAttentionBasedSaliencyImageRequestRevision1
+        let obj = VNGenerateObjectnessBasedSaliencyImageRequest()
+        obj.revision = VNGenerateObjectnessBasedSaliencyImageRequestRevision1
+        let face = VNDetectFaceRectanglesRequest()
+        if let rev = face.supportedRevisions.max(by: { $0.intValue < $1.intValue }) { face.revision = rev }
+        let handler = VNImageRequestHandler(cgImage: src, orientation: .up, options: [:])
+        do { try handler.perform([att, obj, face]) } catch { return nil }
+        guard let ao = att.results?.first as? VNSaliencyImageObservation else { return nil }
+        var grid = heatGrid(ao.pixelBuffer, tw: tw, th: th) ?? [Float](repeating: 0, count: tw * th)
+        if let oo = obj.results?.first as? VNSaliencyImageObservation, let og = heatGrid(oo.pixelBuffer, tw: tw, th: th) {
+            for i in grid.indices { grid[i] = 0.7 * grid[i] + 0.3 * og[i] }
+        }
+        func rasterize(_ rect: CGRect, _ value: Float) {
+            let x0 = max(0, Int(rect.minX * CGFloat(tw))), x1 = min(tw, Int((rect.maxX * CGFloat(tw)).rounded()))
+            let y0 = max(0, Int(rect.minY * CGFloat(th))), y1 = min(th, Int((rect.maxY * CGFloat(th)).rounded()))
+            guard x1 > x0, y1 > y0 else { return }
+            for gy in y0..<y1 { for gx in x0..<x1 { let i = gy * tw + gx; if value > grid[i] { grid[i] = value } } }
+        }
+        for box in ao.salientObjects ?? [] { rasterize(box.boundingBox, 0.8 * Float(box.confidence)) }
+        if let oo = obj.results?.first as? VNSaliencyImageObservation {
+            for box in oo.salientObjects ?? [] { rasterize(box.boundingBox, 0.8 * Float(box.confidence)) }
+        }
+        var union: CGRect? = nil
+        for f in face.results ?? [] {
+            let b = f.boundingBox
+            union = union?.union(b) ?? b
+            let ex = max(0, b.minX - b.width * 0.25), ey = max(0, b.minY - b.height * 0.2)
+            let e = CGRect(x: ex, y: ey, width: min(1 - ex, b.width * 1.5), height: min(1 - ey, b.height * 1.6))
+            rasterize(e, 0.85)
+        }
+        return (grid, union)
+    }
+
+    private static func heatGrid(_ pb: CVPixelBuffer, tw: Int, th: Int) -> [Float]? {
+        guard CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_OneComponent32Float else { return nil }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
+        guard w > 0, h > 0 else { return nil }
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return nil }
+        var out = [Float](repeating: 0, count: tw * th)
+        for gy in 0..<th { for gx in 0..<tw {
+            let nx = (Float(gx) + 0.5) / Float(tw)
+            let ny = (Float(gy) + 0.5) / Float(th) // rejilla con origen abajo (como el contexto CG)
+            let hx = min(w - 1, max(0, Int(nx * Float(w))))
+            let hyRaw = min(h - 1, max(0, Int(ny * Float(h))))
+            let hy = h - 1 - hyRaw // el buffer de Vision va fila superior primero; la rejilla, al reves
+            out[gy * tw + gx] = base.advanced(by: hy * bpr + hx * 4).assumingMemoryBound(to: Float.self).pointee
+        } }
+        return out
+    }
+
     /// Recorte inteligente (modo B): mapa de importancia (gradiente^1.5 +
     /// desviación + saturación×gradiente) sobre una miniatura de 96 px,
     /// difuminado radio 2; se elige la ventana de menor coste (importancia
@@ -143,6 +212,11 @@ enum ArtworkComposer {
         var bl = [Float](repeating: 0, count: imp.count)
         for y in 0..<TH { for x in 0..<TW { var s: Float = 0; for d in -2...2 { s += tmp[min(TH - 1, max(0, y + d)) * TW + x] }; bl[y * TW + x] = s / 5 } }
         imp = bl
+        var faceUnionX: CGRect? = nil
+        if let vm = visionMaps(cg, tw: TW, th: TH), let vMax = vm.grid.max(), vMax > 0, let gMax = imp.max(), gMax > 0 {
+            for i in imp.indices { imp[i] = 0.65 * (vm.grid[i] / vMax) + 0.35 * (imp[i] / gMax) }
+            faceUnionX = vm.faceUnionX
+        }
         let totalAll = imp.reduce(0, +)
         guard totalAll > 0.001 else { return centerDec }
         func pickAxis(_ sums: [Float], _ n: Int, _ win: Int) -> (off: Int, lost: Float, lostCenter: Float, stripL: Float, stripR: Float) {
@@ -175,8 +249,17 @@ enum ArtworkComposer {
         let srcAspect = scw / sch
         let winW = targetAspect < srcAspect ? min(TW, max(8, Int((CGFloat(TH) * targetAspect).rounded()))) : TW
         let winH = targetAspect > srcAspect ? min(TH, max(8, Int((CGFloat(TW) / targetAspect).rounded()))) : TH
-        let axr = pickAxis(colSums, TW, winW)
+        var axr = pickAxis(colSums, TW, winW)
         let ayr = pickAxis(rowSums, TH, winH)
+        if let f = faceUnionX, winW < TW {
+            let winN = CGFloat(winW) / CGFloat(TW)
+            if f.width <= winN {
+                var offN = CGFloat(axr.off) / CGFloat(TW)
+                offN = min(max(offN, f.maxX - winN), f.minX)
+                offN = min(max(offN, 0), 1 - winN)
+                axr.off = Int((offN * CGFloat(TW)).rounded())
+            }
+        }
         let lostBest = max(axr.lost, ayr.lost)
         let lostCenter = max(axr.lostCenter, ayr.lostCenter)
         let bothRich = (axr.stripL > 0.08 && axr.stripR > 0.08) || (ayr.stripL > 0.08 && ayr.stripR > 0.08)
@@ -229,7 +312,7 @@ enum ArtworkComposer {
     /// promedio por columna de las filas superiores con ventana creciente
     /// (exacto en la costura, disolviéndose lejos), desenfoque progresivo,
     /// mezcla de paleta y oscurecido para el reloj. Sin espejo ni filas estiradas.
-    private static func extendedTall(_ cg: CGImage, size: CGSize, soft: Bool) -> (ext: CGImage, soft: CGImage?)? {
+    private static func extendedTall(_ cg: CGImage, size: CGSize, soft: Bool, neutral: Bool = false) -> (ext: CGImage, soft: CGImage?)? {
         let W = Int(size.width), H = Int(size.height)
         let coverH = Int((CGFloat(cg.height) * size.width / CGFloat(max(1, cg.width))).rounded())
         guard coverH >= 2 else { return nil }
@@ -291,17 +374,17 @@ enum ArtworkComposer {
         // 3) dos composiciones: normal y una mas suave (el "respiro" del Lock
         //    cruza entre ambas; la portada es identica en las dos, no se mueve).
         guard let normal = tallComposition(cg, stretched: stretched, sigmas: blurSigmas,
-                                           W: W, H: H, coverH: coverH, bot: bot, bandH: bandH) else { return nil }
+                                           W: W, H: H, coverH: coverH, bot: bot, bandH: bandH, neutral: neutral) else { return nil }
         if !soft { return (normal, nil) }
         let softImg = tallComposition(cg, stretched: stretched, sigmas: blurSigmas.map { $0 * 1.6 },
-                                      W: W, H: H, coverH: coverH, bot: bot, bandH: bandH)
+                                      W: W, H: H, coverH: coverH, bot: bot, bandH: bandH, neutral: neutral)
         return (normal, softImg)
     }
 
     /// Compone la portada pegada abajo + extension con los niveles de desenfoque
     /// dados, paleta y sombra. La portada se dibuja igual en ambas variantes.
     private static func tallComposition(_ cg: CGImage, stretched: CGImage, sigmas: [Double],
-                                        W: Int, H: Int, coverH: Int, bot: Int, bandH: Int) -> CGImage? {
+                                        W: Int, H: Int, coverH: Int, bot: Int, bandH: Int, neutral: Bool = false) -> CGImage? {
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: srgb, bitmapInfo: bitmapInfo) else { return nil }
         ctx.interpolationQuality = .high
@@ -331,6 +414,7 @@ enum ArtworkComposer {
                 ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.draw(lv, in: bandRect); ctx.restoreGState()
             }
         }
+        if !neutral {
         // paleta global de la portada al 18 % (colores armónicos hacia arriba),
         // calculada en miniatura: con sigma 60 el detalle fino no existe.
         let pw = max(8, W / 8), ph = max(8, bandH / 8)
@@ -351,6 +435,7 @@ enum ArtworkComposer {
             ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: CGFloat(coverH + bot)), end: CGPoint(x: 0, y: CGFloat(H)), options: [])
         }
         ctx.restoreGState()
+        }
         // borde inferior (8 px con la última fila) y portada
         if let last = cg.cropping(to: CGRect(x: 0, y: cg.height - 1, width: cg.width, height: 1)) {
             ctx.draw(last, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(bot)))
@@ -385,18 +470,8 @@ enum ArtworkComposer {
         ctx.fill(CGRect(origin: .zero, size: size))
         if mode == .tall {
             if L.fullBleed {
-                // Modo B: pantalla completa con zoom lento anclado en el sujeto
-                // (no en el centro) y cruce a suave; el factor lo baja si el
-                // recorte ya va justo de bordes.
-                let z = CGFloat(1.0 + 0.05 * e * Double(L.zoomFactor))
-                let r = CGRect(x: L.anchorX * size.width * (1 - z), y: L.anchorY * size.height * (1 - z), width: size.width * z, height: size.height * z)
-                ctx.draw(L.ext, in: r)
-                let a = CGFloat(0.45 * e)
-                if a > 0.002, let softImg = L.extSoft {
-                    ctx.setAlpha(a)
-                    ctx.draw(softImg, in: r)
-                    ctx.setAlpha(1)
-                }
+                // Modo B estatico: sin zoom ni cruce (sin movimiento ni cambio de brillo).
+                ctx.draw(L.ext, in: CGRect(origin: .zero, size: size))
             } else {
                 // Sin movimiento del album: la extension respira entre dos niveles de
                 // suavidad (cruce lento) y el encuadre queda fijo.
@@ -425,7 +500,7 @@ enum ArtworkComposer {
 enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, onTallDone: (() -> Void)? = nil) {
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: fullBleed,
-               out: dir.appendingPathComponent("art-\(hash)_3x4v5\(fullBleed ? "b" : "a").mp4"))
+               out: dir.appendingPathComponent("art-\(hash)_3x4v6\(fullBleed ? "b" : "a").mp4"))
         onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
                out: dir.appendingPathComponent("art-\(hash)_1x1v3.mp4"))
@@ -446,7 +521,7 @@ enum ArtworkVideoMaker {
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2],
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: mode == .tall ? 3_500_000 : 2_500_000,
+                AVVideoAverageBitRateKey: mode == .tall ? 5_000_000 : 2_500_000,
                 AVVideoMaxKeyFrameIntervalKey: 24,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel],
         ]

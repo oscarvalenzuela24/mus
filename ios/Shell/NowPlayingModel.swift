@@ -50,7 +50,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
         // soft: false: en el primer fotograma la segunda variante no se ve.
         if let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fullBleed),
            let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square),
-           let d = f.jpegData(compressionQuality: 0.85) {
+           let d = f.jpegData(compressionQuality: 0.90) {
             previewCache.setObject(d as NSData, forKey: key as NSString)
             return d
         }

@@ -361,7 +361,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             // iOS cierra los sockets de escucha al suspender la app: revivir el servidor local.
             LocalServer.shared.ensureRunning()
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
-            self?.flushPendingMediaCmds()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self else { return }
+                if self.pendingLocalEnded { self.pendingLocalEnded = false; self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()", completionHandler: nil) }
+                self.flushPendingMediaCmds()
+            }
         })
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -374,8 +378,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         pushLowPower()
         player.onEnded = { [weak self] in
             guard let self else { return }
-            DispatchQueue.main.async {
-                self.webView.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()", completionHandler: nil)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.webView.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()") { [weak self] _, error in
+                    if error != nil { self?.pendingLocalEnded = true }
+                }
             }
         }
         player.onError = { [weak self] msg in
@@ -454,7 +461,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var migrationScript: WKUserScript?
     private var migrationPending = false
     private var pendingCache: [String: String] = [:]
-    private var pendingMediaCmds: [String] = []
+    private var pendingMediaCmds: [(String, Date)] = []
+    private var pendingLocalEnded = false
     private var shellTokens: [NSObjectProtocol] = []
     private var lastRecoverAt: Date = .distantPast
     private var recoverAttempts = 0
@@ -482,16 +490,21 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private func enqueueMediaCmd(_ cmd: String) {
-        if cmd.hasPrefix("seek:") { pendingMediaCmds.removeAll { $0.hasPrefix("seek:") } }
-        pendingMediaCmds.append(cmd)
+        if cmd.hasPrefix("seek:") { pendingMediaCmds.removeAll { $0.0.hasPrefix("seek:") } }
+        pendingMediaCmds.append((cmd, Date()))
         if pendingMediaCmds.count > 8 { pendingMediaCmds.removeFirst(pendingMediaCmds.count - 8) }
     }
 
     private func flushPendingMediaCmds() {
-        guard !pendingMediaCmds.isEmpty else { return }
-        let cmds = pendingMediaCmds
+        let now = Date()
+        let fresh = pendingMediaCmds.filter { now.timeIntervalSince($0.1) < 15 }
         pendingMediaCmds = []
-        for cmd in cmds { execMediaCommand(cmd) }
+        var last: String? = nil
+        for (cmd, _) in fresh {
+            if (cmd == "play" || cmd == "pause"), cmd == last { continue }
+            last = cmd
+            execMediaCommand(cmd)
+        }
     }
 
     private func execMediaCommand(_ cmd: String) {

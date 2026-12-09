@@ -50,6 +50,14 @@ struct MusApp: App {
             }
             UserDefaults.standard.set(true, forKey: "artClipsV17")
         }
+        // v6: smart-crop con Vision y B estatico; barrer v5 y _tallA5/_tallB5.
+        if !UserDefaults.standard.bool(forKey: "artClipsV18") {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
+            for name in names where name.hasSuffix("_3x4v5a.mp4") || name.hasSuffix("_3x4v5b.mp4") || name.hasSuffix("_tallA5.jpg") || name.hasSuffix("_tallB5.jpg") {
+                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
+            }
+            UserDefaults.standard.set(true, forKey: "artClipsV18")
+        }
         // Barrer descargas interrumpidas (.part) de sesiones anteriores.
         if let names = try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path) {
             for name in names where name.contains(".part-") {

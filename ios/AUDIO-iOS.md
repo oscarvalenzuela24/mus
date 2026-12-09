@@ -410,3 +410,34 @@ comandos y reintento tras 404), B1/B2/B4–B7/B9.
   aleatorio, también sin red. Borrar una descarga ya limpia su `dlmeta`.
 - **Lock al día**: `setPositionState` se refresca cada 2 s en `tickLoop`
   sin reconstruir metadata (la clave de dedupe no incluía posición).
+
+## 8. Smart-crop con Vision, B estático y comunicaciones del Lock
+
+- **Smart crop v6 con Vision** (`smartCrop`): además del gradiente, se
+  combinan saliency de atención (0.65) + objectness (0.3 dentro del mapa
+  de visión) con el mapa de gradiente normalizado (0.35); las cajas
+  salientes son suelo de importancia y las caras (rect expandido) suelo
+  0.85 con clamp de la ventana para contener la unión de caras. Todo en
+  una miniatura de `<=768 px`; si Vision falla, queda el gradiente. La
+  investigación confirma que Apple no recorta en runtime: el artista
+  recompone el 3:4 protegiendo texto/logos en la safe area — esto
+  aproxima ese juicio. Umbrales sin cambio (fracciones de importancia).
+- **B estático**: sin zoom Ken Burns ni cruce a la variante borrosa
+  (adiós movimiento y cambios de brillo); el fallback a entera en modo B
+  va en neutro (sin mezcla de paleta ni oscurecido superior). Calidad:
+  interpolación `.high` también al normalizar, JPEG alto 0.90, bitrate
+  alto del clip 5 Mbps, lienzo 720×960 (la fuente Spotify ya es 640 px:
+  lienzos mayores no inventan detalle).
+- **Comunicaciones del Lock**: handlers de `mediaSession` registrados de
+  forma idempotente siempre en iOS (ya no dependen de crear el elemento
+  ni de que la sesión no nazca en local); `seekbackward/seekforward` usan
+  `details.seekOffset || 15` simétrico (en iOS esos botones desplazan a
+  prev/next en el Lock — es el comportamiento del sistema); play/pause
+  del Lock son absolutos e idempotentes; next/prev/seek revalidan el
+  dispositivo si la foto es vieja y reintentan una vez tras recuperarse
+  de un 404; la cola nativa lleva timestamp (TTL 15 s, play/pause
+  repetidos colapsan); el fin de tema local no se pierde si el WebContent
+  está suspendido (`pendingLocalEnded` al volver); en offline el seek del
+  Lock va directo a `AVPlayer.seek` sin pasar por JS; duración nativa
+  desde el ítem y `publish()` tras seek; clave de `pushMedia` con id de
+  pista; el elemento JS se pausa al entrar en local.
