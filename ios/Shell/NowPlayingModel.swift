@@ -82,10 +82,10 @@ final class NowPlayingModel: MediaSessionRepresentable {
                 id: animID,
                 supportedAspectRatios: [.tall, .square],
                 preview: { _, ratio in
-                    guard let img else { throw NSError(domain: "mus", code: 3, userInfo: [NSLocalizedDescriptionKey: "arte aun no disponible"]) }
-                    let d = Self.previewData(img, tall: ratio == .tall, artID: animID)
-                    if d == Self.transparentPNG { throw NSError(domain: "mus", code: 4, userInfo: [NSLocalizedDescriptionKey: "preview aun no disponible"]) }
-                    return try ArtworkRepresentation(data: d)
+                    if let img {
+                        return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall, artID: animID))
+                    }
+                    return try ArtworkRepresentation(data: Self.transparentPNG)
                 },
                 video: { _, ratio in
                     let u = ratio == .tall ? tall : sq

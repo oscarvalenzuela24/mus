@@ -37,7 +37,7 @@ final class LocalPlayer: NSObject {
     private var title = "", artist = "", coverRef = "", coverBase: String?
     private var durationSec: TimeInterval = 0
     private var artworkImage: UIImage?
-    private var generatingHash: String?
+    private var generatingHashes = Set<String>()
     private var animCache: [String: AnyObject] = [:]
     private var prefetching = Set<String>()
     private let artQueue = DispatchQueue(label: "mus.artclips", qos: .utility)
@@ -450,17 +450,7 @@ final class LocalPlayer: NSObject {
         queue.volume = 0.01 // las muestras ya son cero digital: sigue inaudible, pero el player "esta reproduciendo"
         keepAliveLooper = AVPlayerLooper(player: queue, templateItem: AVPlayerItem(url: silentWavURL()))
         keepAlivePlayer = queue
-        queue.preroll(atRate: 1.0) { [weak self] err in
-            if err != nil {
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.webPlaying else { return }
-                    self.keepAlivePlayer = nil; self.keepAliveLooper = nil
-                    self.lastKeepAliveRecreateAt = Date()
-                    self.ensureKeepAlivePlayer()
-                    self.keepAlivePlayer?.play()
-                }
-            }
-        }
+        // Sin preroll: exige readyToPlay y lanza una excepcion ObjC si el item aun no cargo (crash al primer titulo).
     }
 
     /// Mantiene vivo el proceso en segundo plano mientras el SDK suena dentro
@@ -507,7 +497,12 @@ final class LocalPlayer: NSObject {
         d.append(Data(count: frames * 2))
         let tmp = url.appendingPathExtension("tmp")
         if (try? d.write(to: tmp, options: .atomic)) != nil {
-            try? FileManager.default.replaceItem(at: url, withItemAt: tmp, backupItemName: nil, options: [], resultingItemURL: nil)
+            do {
+                try FileManager.default.replaceItem(at: url, withItemAt: tmp, backupItemName: nil, options: [], resultingItemURL: nil)
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                try? FileManager.default.moveItem(at: tmp, to: url)
+            }
         } else {
             try? d.write(to: url, options: .atomic)
         }
@@ -550,15 +545,15 @@ final class LocalPlayer: NSObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer { self.primaryInFlight = false }
-                do {
-                    try await sess.requestToBecomeApplicationPrimary()
-                    try await sess.requestToBecomeSystemPrimary()
+                var appOk = false, sysOk = false
+                do { try await sess.requestToBecomeApplicationPrimary(); appOk = true } catch { self.onDebug?("primaria27 app fallo: \((error as NSError).localizedDescription)") }
+                if UIApplication.shared.applicationState == .active {
+                    do { try await sess.requestToBecomeSystemPrimary(); sysOk = true } catch { self.onDebug?("primaria27 system fallo: \((error as NSError).localizedDescription)") }
+                }
+                if appOk && sysOk {
                     self.lastPrimaryTitle = t
                     self.primaryConfirmed = true
                     self.onDebug?("primaria27 ok")
-                } catch {
-                    self.primaryConfirmed = false
-                    self.onDebug?("primaria27 fallo: \((error as NSError).localizedDescription)")
                 }
             }
         }
@@ -624,11 +619,6 @@ final class LocalPlayer: NSObject {
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
             syncModel27(m)
-            if !primaryConfirmed {
-                // Fallback sincrono mientras el sistema no confirma la sesion
-                // framework: ultimo escritor como en la ruta clasica.
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = classicNowPlayingInfo()
-            }
             claimAudioSession()
             onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed)")
             return
@@ -719,8 +709,8 @@ final class LocalPlayer: NSObject {
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
         let tall = dir.appendingPathComponent("art-\(hash)_3x4v3.mp4")
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
-        guard generatingHash != hash, !prefetching.contains("clip-" + hash) else { return }
-        generatingHash = hash
+        guard !generatingHashes.contains(hash), !prefetching.contains("clip-" + hash) else { return }
+        generatingHashes.insert(hash)
         Task.detached(priority: .medium) { [weak self] in
             ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir) { [weak self] in
                 DispatchQueue.main.async { [weak self] in
@@ -730,7 +720,7 @@ final class LocalPlayer: NSObject {
             }
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                if self.generatingHash == hash { self.generatingHash = nil }
+                self.generatingHashes.remove(hash)
                 if Self.stableHash(self.coverRef) == hash { self.publish() }
             }
         }
@@ -786,7 +776,7 @@ final class LocalPlayer: NSObject {
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
         let tall = dir.appendingPathComponent("art-\(hash)_3x4v3.mp4")
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
-        guard generatingHash != hash, !prefetching.contains("clip-" + hash) else { return }
+        guard !generatingHashes.contains(hash), !prefetching.contains("clip-" + hash) else { return }
         prefetching.insert("clip-" + hash)
         artQueue.async { [weak self] in
             ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir)

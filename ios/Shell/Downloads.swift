@@ -378,17 +378,24 @@ enum Innertube {
             for (k, v) in t.headers { req.setValue(v, forHTTPHeaderField: k) }
             req.setValue("bytes=\(written)-\(written + chunk - 1)", forHTTPHeaderField: "Range")
             var code = -1
-            var data = Data()
+            var tmpURL: URL?
             var resp: HTTPURLResponse?
             var attempt = 0
             chunkFetch: while true {
                 attempt += 1
-                var result: (Int, Data, HTTPURLResponse?)?
+                var result: (Int, URL?, HTTPURLResponse?)?
                 var failure: Error?
                 let sem = DispatchSemaphore(value: 0)
-                let task = URLSession.shared.dataTask(with: req) { d, r, error in
+                // downloadTask a disco: si el servidor ignora el Range, el cuerpo
+                // completo no pasa por RAM (antes: dataTask lo acumulaba entero).
+                let task = URLSession.shared.downloadTask(with: req) { loc, r, error in
                     if let error { failure = error }
-                    result = ((r as? HTTPURLResponse)?.statusCode ?? -1, d ?? Data(), r as? HTTPURLResponse)
+                    var saved: URL?
+                    if let loc {
+                        let dest = FileManager.default.temporaryDirectory.appendingPathComponent("mus-chunk-\(UUID().uuidString).tmp")
+                        if (try? FileManager.default.copyItem(at: loc, to: dest)) != nil { saved = dest }
+                    }
+                    result = ((r as? HTTPURLResponse)?.statusCode ?? -1, saved, r as? HTTPURLResponse)
                     sem.signal()
                 }
                 task.resume()
@@ -411,7 +418,7 @@ enum Innertube {
                     Thread.sleep(forTimeInterval: 0.6)
                     continue chunkFetch
                 }
-                code = r.0; data = r.1; resp = r.2
+                code = r.0; tmpURL = r.1; resp = r.2
                 break chunkFetch
             }
             // Total del Content-Range tambien en 416 ("bytes */TOTAL"), y en 206 el rango debe empezar en lo ya escrito.
@@ -440,13 +447,27 @@ enum Innertube {
             if expected < 0, code == 200, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
                 expected = Int(cl.trimmingCharacters(in: .whitespaces)) ?? -1
             }
-            if written + data.count > maxBytes { throw err("descarga demasiado grande") }
-            if !data.isEmpty { try handle.write(contentsOf: data) }
-            written += data.count
+            var chunkCount = 0
+            if let tmpURL {
+                defer { try? FileManager.default.removeItem(at: tmpURL) }
+                let tmpSize = (try? FileManager.default.attributesOfItem(atPath: tmpURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+                if written + Int(tmpSize) > maxBytes { throw err("descarga demasiado grande") }
+                if let th = try? FileHandle(forReadingFrom: tmpURL) {
+                    defer { try? th.close() }
+                    while true {
+                        let part = (try? th.read(upToCount: 256 * 1024)) ?? nil
+                        guard let part, !part.isEmpty else { break }
+                        try handle.write(contentsOf: part)
+                        chunkCount += part.count
+                        if shouldCancel?() == true { throw err("cancelled") }
+                    }
+                }
+            }
+            written += chunkCount
             if Date() > downloadDeadline { throw err("descarga excedio el tiempo") }
             if code == 200 { break }
-            if data.count == 0 { break }
-            if data.count < chunk && (expected < 0 || written >= expected) { break }
+            if chunkCount == 0 { break }
+            if chunkCount < chunk && (expected < 0 || written >= expected) { break }
         }
         if written == 0 { throw err("descarga vacía") }
         if expected > 0, written != expected { throw err("descarga incompleta (\(written)/\(expected) bytes)") }

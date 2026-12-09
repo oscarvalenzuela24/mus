@@ -303,10 +303,13 @@ enum ArtworkVideoMaker {
         }
         input.markAsFinished()
         let sem = DispatchSemaphore(value: 0)
-        writer.finishWriting { sem.signal() }
+        writer.finishWriting { [writer] in
+            _ = writer // retenerlo hasta que el sistema confirme el fin: soltarlo antes puede colgar el pipeline
+            sem.signal()
+        }
         if sem.wait(timeout: .now() + 10) == .timedOut {
             writer.cancelWriting()
-            _ = sem.wait(timeout: .now() + 5)
+            if sem.wait(timeout: .now() + 20) == .timedOut { return }
         }
         if writer.status == .completed && written == frames && !abort {
             try? fm.removeItem(at: out); try? fm.moveItem(at: tmpOut, to: out)

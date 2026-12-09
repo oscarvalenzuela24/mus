@@ -72,10 +72,33 @@ if (!window.NativeBridge) {
 
 final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
     private var cancelledTasks: Set<ObjectIdentifier> = []
+    private var activeTasks: [ObjectIdentifier: WKURLSchemeTask] = [:]
     private let cancelledLock = NSLock()
     private func isCancelled(_ task: WKURLSchemeTask) -> Bool {
         cancelledLock.lock(); defer { cancelledLock.unlock() }
         return cancelledTasks.contains(ObjectIdentifier(task))
+    }
+    // Envio atomico check+call bajo el mismo lock que marca stop():
+    // llamar didReceive/didFinish en una tarea parada lanza NSException.
+    private func sendLocked(_ task: WKURLSchemeTask, _ body: () -> Void) -> Bool {
+        cancelledLock.lock(); defer { cancelledLock.unlock() }
+        if cancelledTasks.contains(ObjectIdentifier(task)) { return false }
+        body()
+        return true
+    }
+    private func finishTask(_ task: WKURLSchemeTask) {
+        cancelledLock.lock(); defer { cancelledLock.unlock() }
+        let id = ObjectIdentifier(task)
+        if !cancelledTasks.contains(id) { task.didFinish() }
+        activeTasks.removeValue(forKey: id)
+        cancelledTasks.remove(id)
+    }
+    private func failTask(_ task: WKURLSchemeTask, _ err: Error) {
+        cancelledLock.lock(); defer { cancelledLock.unlock() }
+        let id = ObjectIdentifier(task)
+        if !cancelledTasks.contains(id) { task.didFailWithError(err) }
+        activeTasks.removeValue(forKey: id)
+        cancelledTasks.remove(id)
     }
     static let musDir: URL = {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -207,19 +230,29 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
 
     // Streaming por chunks (sin cargar el fichero entero en memoria).
     private func streamLocalFile(task: WKURLSchemeTask, url: URL, rawName: String) {
+        // Registrar primero (retencion fuerte: el identificador no se reutiliza
+        // mientras la tarea vive) y limpiar cualquier rastro heredado.
+        cancelledLock.lock()
+        cancelledTasks.remove(ObjectIdentifier(task))
+        activeTasks[ObjectIdentifier(task)] = task
+        cancelledLock.unlock()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.pumpStream(task: task, url: url, rawName: rawName)
+        }
+    }
+
+    private func pumpStream(task: WKURLSchemeTask, url: URL, rawName: String) {
         guard let name = Self.safeName(rawName) else {
-            task.didFailWithError(NSError(domain: "mus", code: 403))
+            failTask(task, NSError(domain: "mus", code: 403))
             return
         }
         let fileURL = Self.musDir.appendingPathComponent(name)
         guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
-            task.didFailWithError(NSError(domain: "mus", code: 404))
+            failTask(task, NSError(domain: "mus", code: 404))
             return
         }
-        defer {
-            try? handle.close()
-            cancelledLock.lock(); cancelledTasks.remove(ObjectIdentifier(task)); cancelledLock.unlock()
-        }
+        defer { try? handle.close() }
         let total = (try? handle.seekToEndOfFile()) ?? 0
         let mime = Self.mime(for: name)
         var start: UInt64 = 0
@@ -236,9 +269,9 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         if unsatisfiable {
             let h416 = ["Content-Type": mime, "Content-Length": "0", "X-Content-Type-Options": "nosniff", "Content-Range": "bytes */\(total)", "Accept-Ranges": "bytes"]
             if let resp = HTTPURLResponse(url: url, statusCode: 416, httpVersion: "HTTP/1.1", headerFields: h416) {
-                task.didReceive(resp)
+                _ = sendLocked(task) { task.didReceive(resp) }
             }
-            task.didFinish()
+            finishTask(task)
             return
         }
         try? handle.seek(toOffset: start)
@@ -246,20 +279,20 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         var headers = ["Content-Type": mime, "Content-Length": "\(length)", "X-Content-Type-Options": "nosniff", "Accept-Ranges": "bytes"]
         if statusCode == 206 { headers["Content-Range"] = "bytes \(start)-\(end)/\(total)" }
         guard let resp = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else {
-            task.didFailWithError(NSError(domain: "mus", code: 500))
+            failTask(task, NSError(domain: "mus", code: 500))
             return
         }
-        task.didReceive(resp)
+        guard sendLocked(task, { task.didReceive(resp) }) else { return }
         var remaining = length
         while remaining > 0 {
             if isCancelled(task) { return }
             let chunkSize = Int(min(remaining, 256 * 1024))
             let chunk = (try? handle.read(upToCount: chunkSize)) ?? nil
             guard let chunk, !chunk.isEmpty else { break }
-            task.didReceive(chunk)
+            if !sendLocked(task, { task.didReceive(chunk) }) { return }
             remaining -= UInt64(chunk.count)
         }
-        if !isCancelled(task) { task.didFinish() }
+        finishTask(task)
     }
 
     func webView(_ webView: WKWebView, stop urlSchemeHandlerTask: WKURLSchemeTask) {
