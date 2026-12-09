@@ -717,7 +717,9 @@ html.max #cover::after { content: ""; position: absolute; top: 0; right: 0; bott
 <script>
 const SC = { prev:'pb-prev', toggle:'pb-toggle', next:'pb-next', seek:'pb-seek' };
 const SPOTIFY_MODE = true; /* sin PhoneBox: Spotify Web API + Web Playback SDK (audio en este equipo) */
-const ORIGIN = window.__musIOS ? 'musapp://app' : 'https://appassets.androidplatform.net';
+/* Migracion de origen (musapp:// -> http://127.0.0.1): importar antes de leer tokens. */
+try { if (window.__migratedStorage) { var _mo = window.__migratedStorage; Object.keys(_mo).forEach(function(k){ try { localStorage.setItem(k, _mo[k]); } catch (e) {} }); window.__migratedStorage = null; } } catch (e) {}
+const ORIGIN = window.__musIOS ? location.origin : 'https://appassets.androidplatform.net';
 const UA = navigator.userAgent || '';
 const TV_NATIVE = !!(window.NativeBridge && NativeBridge.isTv && NativeBridge.isTv());
 if (window.__musIOS) document.documentElement.classList.add('ios');
@@ -2318,6 +2320,7 @@ function initSdk(){
       }
     });
     sdkPlayer.addListener('not_ready', function(d){
+      if (localMode) return; /* suena un local: no secuestrar la reproduccion */
       if (d.device_id === localDeviceId) { window.__sdkWasLocalPlaying = !!(M && M.playing); localDeviceId = ''; sdkState = 'desregistrado'; updateLocalBtn(); }
       if (window.__sdkReconnectAt && Date.now() - window.__sdkReconnectAt < 8000) return;
       window.__sdkReconnectAt = Date.now();
@@ -3599,7 +3602,7 @@ async function renderDevices(){
   diagLine('Modo visual', (document.documentElement.classList.contains('max') ? 'máximo' : (document.documentElement.classList.contains('rich') ? 'rico' : (document.documentElement.classList.contains('lite') ? 'ligero' : 'medio'))) + (qualityPref !== 'auto' ? ' (' + qualityPref + ')' : ''));
   body.appendChild(diag);
   if (!sdkReady) {
-    body.appendChild(panelRow({ name: 'Abrir mus en Chrome', sub: SP.webUrl ? 'En Chrome el local puede funcionar (Widevine)' : 'Publica la web en Cloudflare y pega su URL (sp_web_url)', onclick: function(){ if (SP.webUrl) { try { if (window.NativeBridge && NativeBridge.openExternal) NativeBridge.openExternal(SP.webUrl); else window.open(SP.webUrl); } catch (e) {} } else toast('Primero publica index.html en Cloudflare Pages y guarda su URL en localStorage sp_web_url', 6000, true); } }));
+    if (!window.__musIOS) body.appendChild(panelRow({ name: 'Abrir mus en Chrome', sub: SP.webUrl ? 'En Chrome el local puede funcionar (Widevine)' : 'Publica la web en Cloudflare y pega su URL (sp_web_url)', onclick: function(){ if (SP.webUrl) { try { if (window.NativeBridge && NativeBridge.openExternal) NativeBridge.openExternal(SP.webUrl); else window.open(SP.webUrl); } catch (e) {} } else toast('Primero publica index.html en Cloudflare Pages y guarda su URL en localStorage sp_web_url', 6000, true); } }));
   }
   if (!window.__musIOS) body.appendChild(panelRow({ name: 'Actualizar WebView / Chrome', sub: 'Si es muy viejo, actualízalo en Play Store y reabre mus', onclick: function(){ openWebViewUpdate(); } }));
   body.appendChild(panelRow({ name: 'Desconectar Spotify', sub: 'Para volver a entrar con permisos de playlists', onclick: function(){ logoutSpotify(); } }));
@@ -3806,7 +3809,7 @@ function updateHomeNow(){
   var has = !!(M && M.title);
   setTxt($('homeTitle'), has ? M.title : 'Nada sonando');
   setTxt($('homeArtist'), has ? [M.artist, M.album].filter(Boolean).join(' — ') : 'Elige una playlist o canción');
-  $('homeCoverImg').style.display = has ? '' : 'none';
+  $('homeCoverImg').style.display = has && M.coverUrl ? '' : 'none';
   $('homeCoverPh').style.display = has ? 'none' : 'grid';
   if (has && M.coverUrl && $('homeCoverImg').getAttribute('src') !== M.coverUrl) $('homeCoverImg').src = M.coverUrl;
   var f = (has && M.dur) ? Math.min(1, now() / M.dur) : 0;

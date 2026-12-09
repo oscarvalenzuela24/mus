@@ -257,6 +257,7 @@ final class LocalPlayer: NSObject {
     }
 
     deinit {
+        for token in centerTokens { NotificationCenter.default.removeObserver(token) }
         publishTimer?.invalidate()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
     }
@@ -404,6 +405,10 @@ final class LocalPlayer: NSObject {
     }
 
     private func elapsedNow() -> TimeInterval {
+        if !currentFile.isEmpty {
+            let t = player.currentTime().seconds
+            if t.isFinite { return max(0, durationSec > 0 ? min(t, durationSec) : t) }
+        }
         var v = baseElapsed
         if let startedAt { v = baseElapsed + Date().timeIntervalSince(startedAt) }
         v = max(0, v)
@@ -428,8 +433,10 @@ final class LocalPlayer: NSObject {
         webPlaying = playing && currentFile.isEmpty
         // Anclar el progreso a la posición real que reporta el JS (SDK/local):
         // el sistema anima la barra desde elapsed+rate, no hace falta republicar posición.
-        baseElapsed = posMs / 1000
-        startedAt = playing ? Date() : nil
+        if currentFile.isEmpty { // en local manda AVPlayer: no pisar su progreso con el del JS
+            baseElapsed = posMs / 1000
+            startedAt = playing ? Date() : nil
+        }
         if changed { loadArtwork(cover: cover) }
         publish()
         if playing { requestPrimary27(force: true) }
@@ -523,7 +530,7 @@ final class LocalPlayer: NSObject {
         lastPrimaryTitle = ""; primaryConfirmed = false; webPlaying = false
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        title = ""; artist = ""; coverRef = ""; artworkImage = nil
+        title = ""; artist = ""; coverRef = ""; artworkImage = nil; durationSec = 0
         currentFile = ""; durationSec = 0; baseElapsed = 0; startedAt = nil
         isPlayingNow = false
     }

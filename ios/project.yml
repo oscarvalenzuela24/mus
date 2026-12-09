@@ -25,7 +25,9 @@ targets:
               - mus
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
-        UILaunchStoryboardName: ""
+        UILaunchScreen: {}
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

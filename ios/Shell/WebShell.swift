@@ -35,6 +35,7 @@ if (!window.NativeBridge) {
     deviceModel: function(){ return __cache.deviceModel || 'iPhone'; },
     openAuth: function(u){ call('openAuth', [u]); },
     clearHistory: function(){ call('clearHistory'); },
+    migrateStorage: function(j){ call('migrateStorage', [j]); },
     consumeCode: function(){ var v = __cache.oauthCode || ''; __cache.oauthCode = ''; call('consumeCode', []); return v; },
     setKeepAwake: function(on){ call('setKeepAwake', [on ? 1 : 0]); },
     setFullscreen: function(f){ call('setFullscreen', [f ? 1 : 0]); },
@@ -140,6 +141,9 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
             }
             fileURL = Self.musDir.appendingPathComponent(name)
             mime = Self.mime(for: name)
+        } else if path.hasSuffix("/migrate.html") {
+            fileURL = Bundle.main.url(forResource: "migrate", withExtension: "html")
+            mime = "text/html; charset=utf-8"
         } else if path == "/" || path.hasSuffix("/index.html") {
             fileURL = Bundle.main.url(forResource: "index", withExtension: "html")
             mime = "text/html; charset=utf-8"
@@ -362,8 +366,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         view.addSubview(webView)
 
         player.onMediaCommand = { [weak self] cmd in self?.execMediaCommand(cmd) }
-        NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoPowerStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() }
-        NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoThermalStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() }
+        shellTokens.append(NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoPowerStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() })
+        shellTokens.append(NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoThermalStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() })
         pushLowPower()
         player.onEnded = { [weak self] in
             guard let self else { return }
@@ -382,13 +386,16 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
         downloader.onChanged = { [weak self] in self?.refreshDownloadsCache() }
         push(cacheKey: "deviceModel", value: UIDevice.current.model)
+        if LocalServer.shared.start() { serverOrigin = "http://127.0.0.1:\(LocalServer.port)" }
         refreshDownloadsCache()
-        loadApp(code: nil)
+        startApp()
         flushStoredOAuthCode()
     }
 
     func teardownBridge() {
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "musBridge")
+        for t in shellTokens { NotificationCenter.default.removeObserver(t) }
+        shellTokens.removeAll()
     }
 
     deinit {
@@ -407,16 +414,42 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private func loadApp(code: String?, state: String? = nil) {
-        var url = URL(string: "musapp://app/index.html")!
+        var url = URL(string: (serverOrigin ?? "musapp://app") + "/index.html")!
         var items: [URLQueryItem] = []
         if let code, !code.isEmpty { items.append(URLQueryItem(name: "code", value: code)) }
         if let state, !state.isEmpty { items.append(URLQueryItem(name: "state", value: state)) }
         if !items.isEmpty { url = url.appending(queryItems: items) }
+        if serverOrigin != nil, migrationScript == nil,
+           let mig = UserDefaults.standard.string(forKey: "musMigratedStorage"), !mig.isEmpty {
+            let sc = WKUserScript(source: "window.__migratedStorage = \(mig);", injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            webView.configuration.userContentController.addUserScript(sc)
+            migrationScript = sc
+            migrationPending = true
+        }
         webView.load(URLRequest(url: url))
     }
 
+    // Primer arranque: pasar del origen musapp:// al servidor local sin perder
+    // la sesion guardada (migrate.html lee el localStorage antiguo y lo envia).
+    private func startApp() {
+        if serverOrigin != nil, !UserDefaults.standard.bool(forKey: "musOriginMigrated") {
+            webView.load(URLRequest(url: URL(string: "musapp://app/migrate.html")!))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+                guard let self, !UserDefaults.standard.bool(forKey: "musOriginMigrated") else { return }
+                UserDefaults.standard.set(true, forKey: "musOriginMigrated")
+                self.loadApp(code: nil)
+            }
+            return
+        }
+        loadApp(code: nil)
+    }
+
+    private var serverOrigin: String?
+    private var migrationScript: WKUserScript?
+    private var migrationPending = false
     private var pendingCache: [String: String] = [:]
     private var pendingMediaCmds: [String] = []
+    private var shellTokens: [NSObjectProtocol] = []
     private var lastRecoverAt: Date = .distantPast
     private var recoverAttempts = 0
     private var recoverScheduled = false
@@ -496,7 +529,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     // MARK: Login Spotify (ASWebAuthenticationSession, callback mus://)
 
     private func openAuth(urlString: String) {
-        guard authSession == nil, let url = URL(string: urlString) else { return }
+        guard authSession == nil, let url = URL(string: urlString), url.scheme == "https" || url.scheme == "http" else { return }
         let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "mus") { [weak self] callback, error in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -546,11 +579,17 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
               let m = body["m"] as? String else { return }
         let id = body["id"] as? Int ?? 0
         let a = body["a"] as? [Any] ?? []
-        func s(_ i: Int) -> String { a.indices.contains(i) ? String(describing: a[i]) : "" }
+        func s(_ i: Int) -> String { a.indices.contains(i) ? (a[i] as? String ?? "") : "" }
         func n(_ i: Int) -> Double { a.indices.contains(i) ? (a[i] as? NSNumber)?.doubleValue ?? 0 : 0 }
 
         switch m {
         case "openAuth": openAuth(urlString: s(0))
+        case "migrateStorage":
+            if !UserDefaults.standard.bool(forKey: "musOriginMigrated") {
+                UserDefaults.standard.set(s(0), forKey: "musMigratedStorage")
+                UserDefaults.standard.set(true, forKey: "musOriginMigrated")
+                loadApp(code: nil)
+            }
         case "consumeCode": pendingCache.removeValue(forKey: "oauthCode")
         case "clearCookies":
             WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
@@ -595,11 +634,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         // Los push hechos antes de que cargara la página se pierden en el shim:
         // se repiten aquí (deviceModel, downloads, oauthCode, localState…).
-        push(cacheKey: "deviceModel", value: UIDevice.current.model)
-        pushLowPower()
         refreshDownloadsCache()
-        replayPending()
+        replayPending() // ya incluye deviceModel/lowPower/downloads cacheados
         recoverAttempts = 0
+        if migrationPending {
+            migrationPending = false
+            UserDefaults.standard.removeObject(forKey: "musMigratedStorage")
+            if let sc = migrationScript { webView.configuration.userContentController.removeUserScript(sc); migrationScript = nil }
+        }
         if let code = pendingCache["oauthCode"], !code.isEmpty {
             let state = pendingCache["oauthState"] ?? ""
             pendingCache.removeValue(forKey: "oauthCode")
@@ -632,6 +674,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         }
         lastRecoverAt = now
         recoverAttempts += 1
+        UIApplication.shared.isIdleTimerDisabled = false
         loadApp(code: nil)
     }
 
@@ -655,6 +698,10 @@ private func jsQuote(_ s: String) -> String {
 
 extension WKWebViewController: ASWebAuthenticationPresentationContextProviding {
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        view.window ?? ASPresentationAnchor()
+        if let win = view.window { return win }
+        if let ws = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }) {
+            return UIWindow(windowScene: ws)
+        }
+        return ASPresentationAnchor()
     }
 }

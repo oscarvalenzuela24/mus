@@ -1,0 +1,21 @@
+<!doctype html><meta charset="utf-8"><title>mus</title>
+<script>
+// Migracion unica: copia el localStorage del origen antiguo (musapp://app)
+// al nuevo (http://127.0.0.1) antes de cargar la app.
+(function(){
+  var out = {};
+  try { for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); out[k] = localStorage.getItem(k); } } catch (e) {}
+  var json = '{}';
+  try {
+    json = JSON.stringify(out);
+    if (json.length > 1500000) {
+      var ess = {};
+      Object.keys(out).forEach(function(k){
+        if (k.indexOf('sp_') === 0 || k.indexOf('fav:') === 0 || k.indexOf('dlmeta:') === 0) ess[k] = out[k];
+      });
+      json = JSON.stringify(ess);
+    }
+  } catch (e) { json = '{}'; }
+  try { if (window.NativeBridge && NativeBridge.migrateStorage) NativeBridge.migrateStorage(json); } catch (e) {}
+})();
+</script>

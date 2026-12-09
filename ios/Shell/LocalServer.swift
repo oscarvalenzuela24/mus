@@ -1,0 +1,168 @@
+import Foundation
+import Network
+
+// Servidor HTTP local en 127.0.0.1 (puerto fijo para conservar el origen y su
+// localStorage entre lanzamientos). Bajo musapp:// WKWebView no garantiza
+// contexto seguro; sin el, Media Session y EME (FairPlay del SDK de Spotify)
+// quedan restringidos. http://127.0.0.1 es un origen de confianza.
+final class LocalServer {
+    static let shared = LocalServer()
+    static let port: UInt16 = 8787
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "mus.localserver")
+    private(set) var running = false
+
+    func start() -> Bool {
+        if running { return true }
+        guard let nwPort = NWEndpoint.Port(rawValue: Self.port) else { return false }
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)
+        guard let l = try? NWListener(using: params) else { return false }
+        l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        l.stateUpdateHandler = { st in
+            switch st {
+            case .ready: ok = true; sem.signal()
+            case .failed, .cancelled: sem.signal()
+            default: break
+            }
+        }
+        l.start(queue: queue)
+        _ = sem.wait(timeout: .now() + 3)
+        listener = ok ? l : nil
+        running = ok
+        return ok
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        readRequest(conn, buffer: Data())
+    }
+
+    private func readRequest(_ conn: NWConnection, buffer: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
+            guard let self else { conn.cancel(); return }
+            var buf = buffer
+            if let data { buf.append(data) }
+            if let headEnd = buf.range(of: Data("\r\n\r\n".utf8)) {
+                let head = String(decoding: buf[buf.startIndex..<headEnd.lowerBound], as: UTF8.self)
+                self.respond(conn, head: head)
+                return
+            }
+            if error != nil || isComplete || buf.count > 256 * 1024 { conn.cancel(); return }
+            self.readRequest(conn, buffer: buf)
+        }
+    }
+
+    private func respond(_ conn: NWConnection, head: String) {
+        let lines = head.components(separatedBy: "\r\n")
+        guard let first = lines.first else { conn.cancel(); return }
+        let parts = first.split(separator: " ")
+        guard parts.count >= 2 else { conn.cancel(); return }
+        let method = String(parts[0])
+        let rawPath = String(parts[1])
+        let path = rawPath.split(separator: "?").first.map(String.init) ?? rawPath
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let c = line.firstIndex(of: ":") else { continue }
+            headers[line[..<c].lowercased()] = line[line.index(after: c)...].trimmingCharacters(in: .whitespaces)
+        }
+        if path == "/" || path.hasSuffix("/index.html") {
+            guard let url = Bundle.main.url(forResource: "index", withExtension: "html"),
+                  let data = try? Data(contentsOf: url) else {
+                send(conn, status: "404 Not Found", headers: ["Content-Type": "text/plain"], body: Data()); return
+            }
+            send(conn, status: "200 OK", headers: ["Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache"], body: method == "HEAD" ? Data() : data, contentLength: data.count)
+            return
+        }
+        if path.hasPrefix("/local/") {
+            let raw = String(path.dropFirst("/local/".count))
+            guard let name = MusSchemeHandler.safeName(raw),
+                  let file = try? FileHandle(forReadingFrom: MusSchemeHandler.musDir.appendingPathComponent(name)) else {
+                send(conn, status: "404 Not Found", headers: ["Content-Type": "text/plain"], body: Data()); return
+            }
+            defer { try? file.close() }
+            let total = (try? file.seekToEndOfFile()) ?? 0
+            var start: UInt64 = 0, end: UInt64 = total > 0 ? total - 1 : 0
+            var status = "200 OK"
+            var extra: [String: String] = [:]
+            if total > 0, let range = headers["range"] {
+                if let r = Self.parseRange(range, total: total) {
+                    start = r.0; end = r.1; status = "206 Partial Content"
+                    extra["Content-Range"] = "bytes \(start)-\(end)/\(total)"
+                } else {
+                    var h416 = ["Content-Range": "bytes */\(total)", "Content-Type": MusSchemeHandler.mime(for: name), "Content-Length": "0"]
+                    h416["Connection"] = "close"
+                    var out = "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                    for (k, v) in h416 { out += "\(k): \(v)\r\n" }
+                    out += "\r\n"
+                    conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                    return
+                }
+            }
+            try? file.seek(toOffset: start)
+            var h = extra
+            h["Content-Type"] = MusSchemeHandler.mime(for: name)
+            h["Accept-Ranges"] = "bytes"
+            h["Content-Length"] = "\(end - start + 1)"
+            h["Connection"] = "close"
+            var out = "HTTP/1.1 \(status)\r\n"
+            for (k, v) in h { out += "\(k): \(v)\r\n" }
+            out += "\r\n"
+            conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in })
+            if method == "HEAD" { conn.cancel(); return }
+            sendFileChunks(conn, handle: file, remaining: end - start + 1)
+            return
+        }
+        send(conn, status: "404 Not Found", headers: ["Content-Type": "text/plain"], body: Data())
+    }
+
+    private func send(_ conn: NWConnection, status: String, headers: [String: String], body: Data, contentLength: Int? = nil) {
+        var h = headers
+        h["Content-Length"] = "\(contentLength ?? body.count)"
+        h["Connection"] = "close"
+        var out = "HTTP/1.1 \(status)\r\n"
+        for (k, v) in h { out += "\(k): \(v)\r\n" }
+        out += "\r\n"
+        var payload = Data(out.utf8)
+        payload.append(body)
+        conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+    }
+
+    private func sendFileChunks(_ conn: NWConnection, handle: FileHandle, remaining: UInt64) {
+        var left = remaining
+        func step() {
+            if left == 0 { conn.cancel(); return }
+            let n = Int(min(left, 256 * 1024))
+            guard let chunk = (try? handle.read(upToCount: n)) ?? nil, !chunk.isEmpty else { conn.cancel(); return }
+            left -= UInt64(chunk.count)
+            conn.send(content: chunk, completion: .contentProcessed { err in
+                if err != nil { conn.cancel() } else { step() }
+            })
+        }
+        step()
+    }
+
+    static func parseRange(_ header: String, total: UInt64) -> (UInt64, UInt64)? {
+        guard header.hasPrefix("bytes="), total > 0 else { return nil }
+        let spec = header.dropFirst(6).split(separator: ",").first.map(String.init) ?? ""
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        func u64(_ s: Substring) -> UInt64? { UInt64(s.trimmingCharacters(in: .whitespaces)) }
+        var start: UInt64 = 0, end: UInt64 = total - 1
+        if parts[0].isEmpty {
+            let suffix = u64(parts[1]) ?? UInt64.max
+            guard suffix > 0 else { return nil }
+            start = suffix >= total ? 0 : total - suffix
+        } else {
+            guard let st = u64(parts[0]) else { return nil }
+            start = st
+            if !parts[1].isEmpty { end = u64(parts[1]) ?? UInt64.max }
+        }
+        if start > end || start >= total { return nil }
+        if end >= total { end = total - 1 }
+        return (start, end)
+    }
+}
