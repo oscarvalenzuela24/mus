@@ -1003,8 +1003,8 @@ function setActive(i){
     e.style.opacity = on ? 1 : (i < 0 ? .4 : (side[dd-1] != null ? side[dd-1] : (j < i ? .18 : .25)));
     let b = 0;
     if (!on && i >= 0 && !document.documentElement.classList.contains('lite')) {
-      // TV: blur solo en las 3 vecinas y suave; difuminar 13 lineas en cada cambio trababa la UI
-      b = TV ? (dd <= 3 ? Math.min(dd * .7, 2) : 0) : Math.min(dd * .8, 3.5);
+      // TV: blur suave en TODAS las visibles (tambien las del fondo), radio bajo (max 1.8px)
+      b = TV ? Math.min(.6 + dd * .35, 1.8) : Math.min(dd * .8, 3.5);
     }
     e.style.filter = b > .1 ? 'blur(' + b.toFixed(2) + 'px)' : '';
   }
