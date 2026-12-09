@@ -2524,11 +2524,25 @@ function playDJ(){
   if (!isLogged()) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return; }
   if (window.__musDJ && M && M.title) { toast('El DJ ya está sonando'); if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false); return; }
   toast('Tu DJ de Spotify está eligiendo…', 3000);
-  var pr = playContext(DJ_URI);
-  if (pr && pr.then) pr.then(function(ok){
-    if (ok) { if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false); toast('Suena el DJ de Spotify'); pollSoon(); }
-    else toast('No pude iniciar el DJ desde aquí', 4500, true);
-  });
+  function goLocalDJ(){
+    return spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId), { method: 'PUT', json: { context_uri: DJ_URI } }).then(function(r){
+      if (r.status >= 200 && r.status < 300) {
+        window.__musDJ = true; window.__preferLocal = true;
+        if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false);
+        toast('Suena el DJ de Spotify'); pollSoon(); return true;
+      }
+      return false;
+    }, function(){ return false; });
+  }
+  // El DJ nace en el reproductor local de esta pantalla (la sesion continua segmento a segmento ahi)
+  if (localDeviceId) { goLocalDJ().then(function(ok){ if (!ok) { var pr0 = playContext(DJ_URI); if (pr0 && pr0.catch) pr0.catch(function(){}); } }); return; }
+  initSdk();
+  try { if (sdkPlayer) sdkPlayer.connect(); } catch (e) {}
+  toast('Conectando el reproductor local para el DJ…', 3000);
+  setTimeout(function(){
+    if (localDeviceId) goLocalDJ();
+    else { var pr = playContext(DJ_URI); if (pr && pr.then) pr.then(function(ok){ if (ok) toast('Suena el DJ de Spotify'); }); }
+  }, 2600);
 }
 function unwrapTrack(it){
   var t = it && it.item ? it.item : (it && it.track ? it.track : it);
