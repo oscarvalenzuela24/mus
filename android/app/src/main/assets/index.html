@@ -1521,11 +1521,26 @@ const SP = {
   nativeRedirect: 'phoneboxhub://callback',
   webUrl: (function(){ try { return localStorage.getItem('sp_web_url') || ''; } catch (e) { return ''; } })(),
   scopes: 'streaming user-read-email user-read-private user-read-playback-state user-modify-playback-state user-read-currently-playing user-library-read user-library-modify playlist-read-private playlist-read-collaborative user-read-recently-played',
-  backoffUntil: 0
+  backoffUntil: 0,
+  buckets: {}
 };
 /* El Web Playback SDK verifica con check_scope que el token tenga streaming +
    user-read-email + user-read-private; sin los tres: "Invalid token scopes".
    Un refresh NO agrega scopes: solo un login nuevo con la lista completa. */
+function spBucketKey(path, method){
+  var pp = String(path).split('?')[0];
+  pp = pp.replace(/\/(playlists|albums|tracks|artists|shows|episodes)\/[^\/]+/g, '/$1/ID');
+  return (((method || 'GET') + ' ' + pp)).toUpperCase();
+}
+function spBucket(path, method){
+  if (!SP.buckets) SP.buckets = {};
+  var kk = spBucketKey(path, method);
+  return SP.buckets[kk] || (SP.buckets[kk] = { until: 0, streak: 0, at: 0 });
+}
+function spBackoffLeft(path, method){
+  var bb = SP.buckets && SP.buckets[spBucketKey(path, method)];
+  return bb ? Math.max(0, bb.until - Date.now()) : 0;
+}
 function musScopeMissing(sc){
   if (!sc) return 'streaming';
   var req = ['streaming', 'user-read-email', 'user-read-private'];
@@ -1773,7 +1788,7 @@ function logApi(status, path){
   try { var lg = window.__apiLog; lg.push(status + ' ' + path); if (lg.length > 12) lg.shift(); } catch (e) {}
 }
 function spotifyApiReq(path, opts, tries){
-  if (tries === 0 && SP.backoffUntil > Date.now() && (opts.method || 'GET') === 'GET') return Promise.resolve({ status: 429, json: null });
+  if (tries === 0 && (opts.method || 'GET') === 'GET' && spBackoffLeft(path, 'GET') > 0) { logApi('429e', path); return Promise.resolve({ status: 429, json: null, synthetic: true }); }
   return spotifyToken(false).then(function(token){
     if (!token) { var er = new Error('no-token'); er.status = 0; throw er; }
     function doFetch(t){
@@ -1790,25 +1805,31 @@ function spotifyApiReq(path, opts, tries){
       return r;
     }).then(function(r){
       if (r.status === 429) {
-        var ra = parseInt(r.headers.get('Retry-After') || '5', 10) || 5;
-        /* Si el 429 se repite seguido, la ventana de espera se duplica (máx 60 s):
-           reintentar demasiado pronto solo alarga el castigo de Spotify. */
-        var streak = (Date.now() - (SP.backoffAt || 0) < 90000) ? (SP.backoffStreak || 1) + 1 : 1;
-        SP.backoffStreak = streak; SP.backoffAt = Date.now();
-        var wait = Math.min(60, Math.max(ra, ra * streak));
-        SP.backoffUntil = Date.now() + wait * 1000;
+        /* El limite es POR ENDPOINT (verificado: /me/player 200 mientras
+           recently-played da 429): cada ruta tiene su propio backoff y un
+           429 en una NO debe bloquear a las demas. */
+        var raHdr = r.headers.get('Retry-After');
+        var ra = parseInt(raHdr || '5', 10) || 5;
+        var bk = spBucket(path, opts.method || 'GET');
+        var streak = (Date.now() - bk.at < 120000) ? bk.streak + 1 : 1;
+        bk.streak = streak; bk.at = Date.now();
+        var wait = Math.min(90, Math.max(ra, ra * streak));
+        bk.until = Date.now() + wait * 1000;
+        if (bk.until > (SP.backoffUntil || 0)) SP.backoffUntil = bk.until;
         try { window.__last429 = path + ' · ' + wait + 's · ' + new Date().toLocaleTimeString(); } catch (e) {}
         logApi('429', path);
-        /* Un 429 en un play/next no debe perder la acción: se reintenta UNA vez
-           tras el Retry-After (los GET se frenan con el backoff global). */
-        if (tries < 1 && wait <= 8) {
+        /* Reintento inmediato UNA vez: mutaciones (un play/next no se pierde) o
+           GET con Retry-After real y corto. Un GET sin cabecera contra un bucket
+           agotado no se repite al momento: solo alimenta el castigo. */
+        var isGet429 = (opts.method || 'GET') === 'GET';
+        if (tries < 1 && wait <= 8 && (!isGet429 || raHdr)) {
           toast('Spotify pide esperar ' + wait + ' s (' + String(path).split('?')[0] + ')', 2500, true);
           return new Promise(function(res){ setTimeout(res, wait * 1000); })
             .then(function(){ return spotifyApiReq(path, opts, tries + 1); });
         }
         toast('Spotify pide esperar ' + wait + ' s (' + String(path).split('?')[0] + ')', 3500, true);
       }
-      if (r.status >= 300) logApi(r.status, path);
+      if (r.status >= 300 && r.status !== 429) logApi(r.status, path);
       if (r.status === 204) return { status: 204, json: null };
       return r.json().catch(function(){ return null; }).then(function(j){ return { status: r.status, json: j }; });
     }).catch(function(e){ logApi('red', path); throw e; });
@@ -1884,7 +1905,7 @@ function pollPlayer(){
   if (!isLogged()) return; /* sin sesion no hay poll zombi cada 8 s */
   if (document.hidden && M && !M.playing) { schedulePoll(30000); return; }
   if (pollInFlight) { schedulePoll(3000); return; }
-  if (Date.now() < SP.backoffUntil) { schedulePoll(5000); return; }
+  var pbLeft = spBackoffLeft('/me/player', 'GET'); if (pbLeft > 0) { schedulePoll(Math.max(1500, pbLeft + 300)); return; }
   pollInFlight = true;
   spotifyApi('/me/player').then(function(r){
     pollInFlight = false;
@@ -1921,7 +1942,7 @@ function pollPlayer(){
       }
       syncKeepAwake(localActive && !!r.json.is_playing);
       updateLocalBtn();
-      if (!(localActive && sdkReady)) onState(spotifyToState(r.json)); /* en local manda el SDK: el poll llega atrasado en transiciones del DJ y pisaba la cancion/letra */
+      if (!(localActive && sdkReady && Date.now() - (window.__sdkStateAt || 0) < 12000)) onState(spotifyToState(r.json)); /* en local manda el SDK, pero si lleva >12 s sin empujar el poll refresca la pantalla */
       try { setTxt($('devLine'), localActive ? 'Sonando en esta pantalla' : (currentDeviceName ? 'Sonando en: ' + currentDeviceName : '')); } catch (e) {}
       if (window.__pendingRelogin && !r.json.is_playing) forceRelogin();
       schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 8000 : 15000) : (document.hidden ? 20000 : 8000)) : 15000);
@@ -1951,7 +1972,7 @@ function waitReady(ms){ return new Promise(function(res){ var t0 = Date.now();
   (function wk(){ if (sdkReady && localDeviceId) return res(true); if (Date.now() - t0 > ms) return res(false); setTimeout(wk, 250); })(); }); }
 function recoverLocal(force){
   if (window.__recovering || !sdkPlayer || !isLogged()) return Promise.resolve(false);
-  if (!force && SP.backoffUntil > Date.now()) return Promise.resolve(false);
+  if (!force && spBackoffLeft('/me/player/devices', 'GET') > 0) return Promise.resolve(false);
   window.__recovering = true;
   var wasPlaying = force || !!(M && M.playing), pos = M ? Math.round(now()) : 0, id = M && M.id;
   return sdkPlayer.getCurrentState().catch(function(){ return null; }).then(function(st){
@@ -1979,7 +2000,7 @@ function recoverLocal(force){
   }).catch(function(){ return false; })
     .then(function(v){ window.__recovering = false; pollSoon(); return v; });
 }
-function on404(){ if (SP.backoffUntil > Date.now()) return; recoverLocal().then(function(ok){ if (!ok) noDeviceToast(); }); }
+function on404(){ if (spBackoffLeft('/me/player/devices', 'GET') > 0) return; recoverLocal().then(function(ok){ if (!ok) noDeviceToast(); }); }
 window.__musForeground = function(){
   try { pollSoon(); } catch (e) {}
   var wasLocal = false;
@@ -2121,10 +2142,12 @@ function startSomewhere(){
 }
 /* --- Favorito contra la biblioteca (ruta nueva /me/library, respaldo /me/tracks) --- */
 function libContains(id){
+  /* null = no se pudo saber (fallo/429): el llamador NO debe cachear un falso. */
   return spotifyApi('/me/library/contains?uris=' + encodeURIComponent('spotify:track:' + id)).then(function(r){
-    if (r.status === 404) return spotifyApi('/me/tracks/contains?ids=' + encodeURIComponent(id));
-    return r;
-  }).then(function(r){ return !!(r.json && r.json[0]); });
+    if (r.status === 200) return !!(r.json && r.json[0]);
+    if (r.status === 404) return spotifyApi('/me/tracks/contains?ids=' + encodeURIComponent(id)).then(function(r2){ return r2.status === 200 ? !!(r2.json && r2.json[0]) : null; }); /* en 429 no: /me/tracks/contains da 403 en esta cuenta (verificado en vivo) */
+    return null;
+  }).catch(function(){ return null; });
 }
 function libSet(id, on){
   return spotifyApi('/me/library?uris=' + encodeURIComponent('spotify:track:' + id), { method: on ? 'PUT' : 'DELETE' }).then(function(r){
@@ -2132,12 +2155,15 @@ function libSet(id, on){
     return r;
   });
 }
+var favTryAt = {};
 function checkFavLibrary(){
   if (!M || !M.id || !isLogged()) return;
   var k = key, id = M.id;
   if (favs[k] !== undefined) { paintFav(); return; }   /* ya conocido: sin gastar una petición por pista */
-  if (SP.backoffUntil > Date.now()) return;           /* rate limit activo: nada accesorio */
-  libContains(id).then(function(v){ if (k === key) { favs[k] = v; paintFav(); } }).catch(function(){});
+  if (spBackoffLeft('/me/library/contains', 'GET') > 0 || spBackoffLeft('/me/tracks/contains', 'GET') > 0) return; /* bucket en espera: nada accesorio */
+  if (Date.now() - (favTryAt[k] || 0) < 20000) return; /* ya se intentó hace poco con esta pista */
+  favTryAt[k] = Date.now();
+  libContains(id).then(function(v){ if (k === key) { if (v !== null) favs[k] = v; paintFav(); } }).catch(function(){});
 }
 function spotifyToggleFav(){
   if (!M || !M.id) { toast('Sin canción de Spotify', 3000, true); return; }
@@ -2225,7 +2251,7 @@ function initSdk(){
       if (!window.__sdkWatch) {
         window.__sdkWatch = setInterval(function(){
           try {
-            if (!sdkPlayer || !sdkReady || !localActive) return;
+            if (!sdkPlayer || !sdkReady) return;
             sdkPlayer.getCurrentState().then(function(st){
               if (!st || !st.track_window || !st.track_window.current_track) return;
               if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) {
@@ -2233,6 +2259,7 @@ function initSdk(){
                 if (!(ct0 && M.id && ct0.id && ct0.id !== M.id) && !(ct0 && M.title && ct0.name && ct0.name !== M.title)) return;
               }
               var t = st.track_window.current_track;
+              localActive = true;
               onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '', sdkSrc: 1 } });
       try { var nx = st.track_window.next_tracks && st.track_window.next_tracks[0]; if (nx && nx.album && nx.album.images && nx.album.images[0]) { var nu = nx.album.images[0].url; var pim = new Image(); pim.decoding = 'async'; pim.src = nu; if (window.NativeBridge && NativeBridge.prefetchCover) { try { NativeBridge.prefetchCover(nu); } catch (e2) {} } } } catch (e) {}
             }).catch(function(){});
@@ -2247,11 +2274,12 @@ function initSdk(){
       setTimeout(function(){ try { if (sdkPlayer && !localDeviceId) sdkPlayer.connect(); } catch (e) {} }, 2500);
     });
     sdkPlayer.addListener('player_state_changed', function(st){
-      if (!st || !localActive) return;
+      if (!st) return;
       window.__preferLocal = true;
       syncKeepAwake(!st.paused);
       var t = st.track_window && st.track_window.current_track;
       if (!t) return;
+      localActive = true;
       try { onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: t.duration_ms || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '', sdkSrc: 1 } }); } catch (e) {}
     });
     sdkPlayer.addListener('initialization_error', function(e){
@@ -2402,7 +2430,7 @@ function afterLogin(){
   setHubStatus('Spotify conectado', 'Buscando reproducción…', 'Connect');
   initSdk();
   pollPlayer();
-  try { loadHomeData(); } catch (e) {}
+  setTimeout(function(){ try { loadHomeData(); } catch (e) {} }, 1500);
   [80, 400, 1200].forEach(function(ms){ setTimeout(ensureFocus, ms); });
 }
 if (SPOTIFY_MODE) {
@@ -2637,7 +2665,7 @@ document.addEventListener('visibilitychange', function(){
 async function fetchPaged(pathBase, maxPages){
   var cacheKey = pathBase + '|' + maxPages;
   var hit = pageCache[cacheKey];
-  if (hit && Date.now() - hit.at < 60000) return hit.data.slice();
+  if (hit && Date.now() - hit.at < 60000) { fetchStatus = 200; return hit.data.slice(); }
   var ep = pathBase;
   async function page(off){
     var sep = ep.indexOf('?') >= 0 ? '&' : '?';
@@ -2648,7 +2676,7 @@ async function fetchPaged(pathBase, maxPages){
   var first = await page(0);
   fetchStatus = first.status;
   if (first.status === 404 && ep.indexOf('/items') >= 0) { ep = ep.replace('/items', '/tracks'); first = await page(0); fetchStatus = first.status; }
-  if (first.status !== 200 || !first.json) return [];
+  if (first.status !== 200 || !first.json) return hit ? hit.data.slice() : []; /* fallo: datos viejos antes que vacio */
   var out = (first.json.items || []).slice();
   var complete = true;
   var total = first.json.total || out.length;
@@ -2707,7 +2735,7 @@ function playDJ(force){
   function goLocalDJ(){
     return spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId), { method: 'PUT', json: { context_uri: DJ_URI } }).then(function(r){
       if (r.status >= 200 && r.status < 300) {
-        window.__musDJ = true; window.__preferLocal = true; expectTrack = null; lastPollTrack = null;
+        window.__musDJ = true; window.__preferLocal = true; expectTrack = null; lastPollTrack = null; localActive = true;
         if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false);
         toast('Suena el DJ de Spotify'); pollSoon(); return true;
       }
@@ -2732,6 +2760,11 @@ function unwrapTrack(it){
 let panelSeq = 0;
 function panelSeqNext(){ return ++panelSeq; }
 function panelSeqOk(seq){ return seq === panelSeq && panelOpen; }
+let panelRetryTimer = null;
+function schedulePanelRetry(fn, delayMs){
+  if (panelRetryTimer) clearTimeout(panelRetryTimer);
+  panelRetryTimer = setTimeout(function(){ panelRetryTimer = null; if (panelOpen) { try { fn(); } catch (e) {} } }, Math.max(800, delayMs || 1200));
+}
 function renderLibView(view){
   if (view.type === 'playlist') renderPlaylist(view.pl);
   else if (view.type === 'recent') renderRecent();
@@ -2741,6 +2774,7 @@ function renderLibView(view){
   else renderLibHome(true);
 }
 async function renderLibHome(keepStack){
+  var seq = panelSeqNext();
   panelTab = 'lib'; syncTabs();
   if (!keepStack) libStack = [{ type: 'home' }];
   setPanelTitle('Mis playlists'); setPanelNote('Cargando…');
@@ -2752,6 +2786,8 @@ async function renderLibHome(keepStack){
   body.appendChild(panelRow({ name: 'Descargado en este equipo', sub: downloadsCache.length ? downloadsCache.length + ' canciones · Música/mus' : 'Audio de YouTube guardado en el equipo', onclick: function(){ libStack.push({ type: 'downloads' }); renderDownloads(); } }));
   focusFirstRow();
   var pls = await fetchPaged('/me/playlists', 5);
+  if (!panelSeqOk(seq)) return;
+  if (fetchStatus === 429) schedulePanelRetry(function(){ if (panelSeqOk(seq)) renderLibHome(true); }, spBackoffLeft('/me/playlists', 'GET') + 500);
   if (fetchStatus === 403) { setPanelNote('Faltan permisos de playlists: pulsa «Desconectar Spotify» en el inicio y vuelve a conectarte.'); return; }
   if (fetchStatus !== 200 && !pls.length) { setPanelNote('No se pudieron cargar las playlists (' + fetchStatus + ').'); return; }
   setPanelNote('');
@@ -2769,7 +2805,8 @@ async function renderPlaylist(pl){
   body.appendChild(panelRow({ name: 'Reproducir todo', sub: 'Desde el principio', img: pickImg(pl.images, 300), onclick: function(){ playContext(pl.uri || ('spotify:playlist:' + pl.id)); } }));
   var items = await fetchPaged('/playlists/' + pl.id + '/items', 5);
   if (!panelSeqOk(seq)) return;
-  setPanelNote(fetchStatus === 200 ? '' : 'No se pudieron cargar las canciones (' + fetchStatus + ').');
+  if (fetchStatus === 429) schedulePanelRetry(function(){ if (panelSeqOk(seq)) renderPlaylist(pl); }, spBackoffLeft('/playlists/' + pl.id + '/items', 'GET') + 500);
+  setPanelNote(fetchStatus === 200 ? '' : (items.length ? 'Mostrando datos anteriores… (' + fetchStatus + ')' : 'No se pudieron cargar las canciones (' + fetchStatus + ').'));
   var n = 0;
   items.forEach(function(it){
     /* Formato nuevo: items[].item (track plano); antiguo: items[].track */
@@ -2792,6 +2829,7 @@ async function renderRecent(){
   var r = await spotifyApi('/me/player/recently-played?limit=10');
   if (!panelSeqOk(seq)) return;
   fetchStatus = r.status;
+  if (r.status === 429) schedulePanelRetry(function(){ if (panelSeqOk(seq)) renderRecent(); }, spBackoffLeft('/me/player/recently-played', 'GET') + 500);
   if (r.status !== 200) { setPanelNote('No se pudo cargar el historial (' + r.status + ').'); try { ensureFocus(); } catch (e) {} return; }
   setPanelNote('');
   var seen = {};
@@ -2833,6 +2871,7 @@ async function renderQueue(){
   var r = await spotifyApi('/me/player/queue');
   if (!panelSeqOk(seq)) return;
   fetchStatus = r.status;
+  if (r.status === 429) schedulePanelRetry(function(){ if (panelSeqOk(seq)) renderQueue(); }, spBackoffLeft('/me/player/queue', 'GET') + 500);
   if (r.status !== 200 || !r.json) { setPanelNote('No se pudo cargar la cola (' + r.status + '). Reproduce algo primero.'); try { ensureFocus(); } catch (e) {} return; }
   setPanelNote('');
   var n = 0;
@@ -3398,6 +3437,7 @@ async function renderDevices(){
   var r = await spotifyApi('/me/player/devices');
   if (!panelSeqOk(seq)) return;
   fetchStatus = r.status;
+  if (r.status === 429) schedulePanelRetry(function(){ if (panelSeqOk(seq)) renderDevices(); }, spBackoffLeft('/me/player/devices', 'GET') + 500);
   if (r.status !== 200) { setPanelNote('No se pudieron listar los dispositivos (' + r.status + ').'); try { ensureFocus(); } catch (e) {} return; }
   setPanelNote('Si tu Alexa no aparece, reproduce algo en ella una vez y vuelve a abrir esta lista.');
   var devs = (r.json && r.json.devices) || [];
@@ -3548,21 +3588,39 @@ function homeCard(opts){
   if (opts.onclick) b.addEventListener('click', opts.onclick);
   return b;
 }
+let homeLoading = false, homeTryAt = { recent: 0, pls: 0 }, homeRetryTimer = null;
+function scheduleHomeRetry(){
+  if (homeRetryTimer) clearTimeout(homeRetryTimer);
+  var w = Math.max(spBackoffLeft('/me/player/recently-played', 'GET'), spBackoffLeft('/me/playlists', 'GET')) + 500;
+  homeRetryTimer = setTimeout(function(){ homeRetryTimer = null; if (homeOpen) { try { loadHomeData(true); } catch (e) {} } }, Math.max(1500, w));
+}
 async function loadHomeData(force){
-  if (!force && homeCache.at && homeCache.ok && Date.now() - homeCache.at < 60000) { renderHomeCards(); return homeCache; }
-  var st = 0;
+  if (!force && homeCache.at && homeCache.ok && Date.now() - homeCache.at < 300000) { renderHomeCards(); return homeCache; }
+  if (homeLoading) return homeCache;
+  homeLoading = true;
+  var nowT = Date.now(), recOk = false, plsOk = false, rec = homeCache.recent || [], pls = homeCache.playlists || [];
   try {
-    var rr = await spotifyApi('/me/player/recently-played?limit=10');
-    st = rr.status || 0;
-    var seen = {}, rec = [];
-    ((rr.json && rr.json.items) || []).forEach(function(it){ var t = unwrapTrack(it); if (t && t.id && !seen[t.id]) { seen[t.id] = 1; rec.push(t); } });
-    var pls = await fetchPaged('/me/playlists', 3);
-    var ok = (st === 200 || rec.length > 0 || pls.length > 0);
-    homeCache = { at: ok ? Date.now() : 0, ok: ok, recent: rec, playlists: pls, status: ok ? 200 : (fetchStatus || st) };
-  } catch (e) {
-    homeCache = { at: 0, ok: false, recent: homeCache.recent || [], playlists: homeCache.playlists || [], status: fetchStatus || st };
-  }
+    if (force || nowT - (homeTryAt.recent || 0) >= 45000) {
+      homeTryAt.recent = nowT;
+      try {
+        var rr = await spotifyApi('/me/player/recently-played?limit=10');
+        if (rr.status === 200) { recOk = true; var seen = {}, r2 = []; ((rr.json && rr.json.items) || []).forEach(function(it){ var t = unwrapTrack(it); if (t && t.id && !seen[t.id]) { seen[t.id] = 1; r2.push(t); } }); rec = r2; }
+      } catch (e) {}
+    }
+    if (force || Date.now() - (homeTryAt.pls || 0) >= 45000) {
+      homeTryAt.pls = Date.now();
+      try {
+        var pl2 = await fetchPaged('/me/playlists', 3);
+        if (fetchStatus === 200) plsOk = true;
+        if (pl2.length || fetchStatus === 200) pls = pl2;
+      } catch (e) {}
+    }
+  } catch (e) {}
+  var ok = recOk || plsOk || rec.length > 0 || pls.length > 0;
+  homeCache = { at: (recOk && plsOk) ? Date.now() : (homeCache.at || 0), ok: ok, recent: rec, playlists: pls, status: ok ? 200 : (fetchStatus || 0) };
+  homeLoading = false;
   renderHomeCards();
+  if (spBackoffLeft('/me/player/recently-played', 'GET') > 0 || spBackoffLeft('/me/playlists', 'GET') > 0) scheduleHomeRetry();
   return homeCache;
 }
 function renderHomeCards(){
@@ -3613,7 +3671,8 @@ async function renderLiked(){
   body.appendChild(panelRow({ name: 'Reproducir todo', sub: 'Tus canciones guardadas', onclick: function(){ playLikedUris(); } }));
   var items = await fetchPaged('/me/tracks', 5);
   if (!panelSeqOk(seq)) return;
-  setPanelNote(fetchStatus === 200 ? '' : 'No se pudo cargar la lista (' + fetchStatus + '). Puedes reproducir todo con el botón de arriba.');
+  if (fetchStatus === 429) schedulePanelRetry(function(){ if (panelSeqOk(seq)) renderLiked(); }, spBackoffLeft('/me/tracks', 'GET') + 500);
+  setPanelNote(fetchStatus === 200 ? '' : (items.length ? 'Mostrando datos anteriores… (' + fetchStatus + ')' : 'No se pudo cargar la lista (' + fetchStatus + '). Puedes reproducir todo con el botón de arriba.'));
   var n = 0;
   items.forEach(function(it){
     var t = unwrapTrack(it);
