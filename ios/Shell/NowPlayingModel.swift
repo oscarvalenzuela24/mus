@@ -36,7 +36,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
     /// (el sistema la pide varias veces y la composicion extendida es pesada).
     private static let previewCache = NSCache<NSString, NSData>()
 
-    private static func previewData(_ img: UIImage, tall: Bool, artID: String) -> Data {
+    nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String) -> Data {
         let key = artID + (tall ? "|tall" : "|square")
         if let hit = previewCache.object(forKey: key as NSString) { return hit as Data }
         let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
