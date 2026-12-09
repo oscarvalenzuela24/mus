@@ -215,7 +215,7 @@ html.portrait .nowcard { flex-direction: row; text-align: left; align-items: cen
 html.portrait .nowcard img, html.portrait .nowph { width: calc(84px * var(--u)); height: calc(84px * var(--u)); max-height: none; flex: 0 0 auto; }
 html.portrait .nowmain { flex: 1; min-width: 0; }
 /* Dispositivos potentes: más brillo y movimiento (en TV/LITE se queda quieto y rápido) */
-html.rich .mesh { animation: meshDrift 26s ease-in-out infinite alternate; will-change: transform; }
+html.rich .mesh.on { animation: meshDrift 26s ease-in-out infinite alternate; will-change: transform; }
 /* En TVs, ni Alto activa los efectos de pantalla completa (GPU débil: son los que trababan la UI) */
 html.tv.tizen #coverbg { display: none !important; }
 html.tv.tizen .mesh { animation: none !important; }
@@ -258,7 +258,8 @@ html:not(.booting) #boot { opacity: 0; }
 .boot-mark { font-family: var(--font-big); font-size: calc(56px * var(--u)); font-weight: 700; letter-spacing: .22em; text-indent: .22em; color: #fff; animation: bootPulse 1.1s ease-in-out infinite alternate; }
 @keyframes bootPulse { from { opacity: .45; transform: scale(.98); } to { opacity: 1; transform: scale(1); } }
 html.lite .boot-mark { animation: none; }
-#coverbg { position: fixed; top:-14%;right:-14%;bottom:-14%;left:-14%; z-index: 0; opacity: 0; transition: opacity var(--d-amb) ease; background-size: cover; background-position: center; filter: blur(54px) saturate(1.7) brightness(.8); display: none; pointer-events: none; }
+#coverbg { position: fixed; top:-14%;right:-14%;bottom:-14%;left:-14%; z-index: 0; opacity: 0; transition: opacity var(--d-amb) ease; background-size: cover; background-position: center; display: none; pointer-events: none; }
+#coverbg.raw { filter: blur(54px) saturate(1.7) brightness(.8); }
 html.rich #coverbg, html.med #coverbg { display: block; }
 html.rich #coverbg.on, html.med #coverbg.on { opacity: .62; }
 html.max #coverbg.on { opacity: .7; }
@@ -569,10 +570,13 @@ html.tv.tizen .mesh { display: none !important; }
 html.tv.keynav [data-nav].focused { outline: 2px solid rgba(255,255,255,.65); outline-offset: 2px; }
 html.tv.keynav #cover.focused { outline-offset: 2px; }
 html.tv.keynav button.focused, html.tv.keynav #cover.focused { animation: none; }
-html.max #cover .cv.on { animation: coverZoom 36s ease-in-out infinite alternate; }
+html.max #cover .cv.on { animation: coverZoom 36s ease-in-out infinite alternate; will-change: transform; }
 @keyframes coverZoom { from { transform: scale(1.02); } to { transform: scale(1.1); } }
 html.rich #fill, html.med #fill { box-shadow: 0 0 calc(12px * var(--u)) var(--edge-glow, rgba(255,255,255,.35)); background: linear-gradient(90deg, var(--edge, #fff), #fff); }
 html.rich .l.on, html.med .l.on { background-image: linear-gradient(90deg, #fff var(--lp, 100%), rgba(255,255,255,.45) var(--lp, 100%)); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; text-shadow: none; }
+html.rich .l.split.on, html.med .l.split.on { background-image: none; }
+html.rich .l.split .lr, html.med .l.split .lr { background-image: linear-gradient(90deg, #fff var(--lp, 100%), rgba(255,255,255,.45) var(--lp, 100%)); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
+.l .lr { display: block; }
 html.max #cover::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: linear-gradient(115deg, transparent 30%, rgba(255,255,255,.13) 48%, transparent 62%); animation: sheen 7s ease-in-out infinite alternate; pointer-events: none; }
 @keyframes sheen { from { transform: translateX(-60%); } to { transform: translateX(60%); } }
 </style>
@@ -871,7 +875,26 @@ function setCover(url){
   const myTok = ++setCoverTok;
   const im = CV[cvOn ^= 1], old = CV[cvOn ^ 1];
   const show = () => { if (myTok !== setCoverTok) return; im.classList.add('on'); old.classList.remove('on'); E.cover.firstChild.nodeValue = ''; if (typeof extractPalette === 'function') extractPalette(url);
-    var cb = document.getElementById('coverbg'); if (cb) { cb.style.backgroundImage = 'url("' + String(url).replace(/"/g, '') + '")'; cb.classList.add('on'); } };
+    var cb = document.getElementById('coverbg');
+    if (cb) {
+      // Ambiental pre-difuminado en canvas pequeno: el desenfoque ya viene horneado
+      // (sin filtro CSS a pantalla completa en cada cambio de pista); respaldo .raw si falla.
+      var doneCb = function(u2, raw) { if (myTok !== setCoverTok) return; cb.classList.toggle('raw', !!raw); cb.style.backgroundImage = 'url("' + u2 + '")'; cb.classList.add('on'); };
+      try {
+        var im2 = new Image(); im2.crossOrigin = 'anonymous';
+        im2.onload = function(){
+          try {
+            var c2 = document.createElement('canvas'); c2.width = 192; c2.height = 192;
+            var x2 = c2.getContext('2d'); x2.filter = 'blur(5px) saturate(1.7) brightness(.82)';
+            var sc2 = Math.max(192 / im2.width, 192 / im2.height), w2 = im2.width * sc2, h2 = im2.height * sc2;
+            x2.drawImage(im2, (192 - w2) / 2, (192 - h2) / 2, w2, h2);
+            doneCb(c2.toDataURL('image/jpeg', .72), false);
+          } catch (e) { doneCb(String(url).replace(/"/g, ''), true); }
+        };
+        im2.onerror = function(){ doneCb(String(url).replace(/"/g, ''), true); };
+        im2.src = url;
+      } catch (e) { doneCb(String(url).replace(/"/g, ''), true); }
+    } };
   if (im.getAttribute('src') === url && im.complete && im.naturalWidth) return show();
   im.onload = show; im.onerror = () => { if (!im._retry) { im._retry = true; im.src = url; } }; im._retry = false; im.src = url;
 }
@@ -975,6 +998,27 @@ async function loadLyrics(m, k, attempt){
 }
 const W = LITE ? 6 : 8;
 function indexAt(t){ let a = 0, b = L.length; while (a < b) { const m = (a+b)>>1; L[m].t <= t + TICK + 100 ? a = m+1 : b = m; } return a-1; }
+function splitRows(el){
+  if (el.dataset.rows != null) return;
+  var node = el.firstChild;
+  if (!node || node.nodeType !== 3 || !node.nodeValue) { el.dataset.rows = '1'; return; }
+  try {
+    var txt = node.nodeValue, range = document.createRange(), rows = [], cur = '', lastTop = null;
+    for (var i = 0; i < txt.length; i++) {
+      range.setStart(node, i); range.setEnd(node, i + 1);
+      var top = Math.round(range.getBoundingClientRect().top);
+      if (lastTop !== null && Math.abs(top - lastTop) > 2) { rows.push(cur); cur = ''; }
+      cur += txt.charAt(i); lastTop = top;
+    }
+    rows.push(cur);
+    el.dataset.rows = String(rows.length);
+    if (rows.length > 1) {
+      el.classList.add('split');
+      el.textContent = '';
+      rows.forEach(function(r){ var sp = document.createElement('span'); sp.className = 'lr'; sp.textContent = r.replace(/\s+$/, ''); el.appendChild(sp); });
+    }
+  } catch (e) { el.dataset.rows = '1'; }
+}
 function setActive(i){
   const lo = Math.max(0, Math.min(i, idx) - W), hi = Math.min(els.length - 1, Math.max(i, idx) + W); idx = i;
   const past = [.40, .26, .16], future = [.60, .40, .25];
@@ -983,9 +1027,13 @@ function setActive(i){
     e.classList.toggle('on', on);
     e.style.opacity = on ? 1 : (i < 0 ? .4 : (side[dd-1] != null ? side[dd-1] : (j < i ? .18 : .25)));
     let b = 0;
-    if (!on && i >= 0) b = document.documentElement.classList.contains('lite') ? 0 : Math.min(dd*.8, 3.5);
+    if (!on && i >= 0 && !document.documentElement.classList.contains('lite')) {
+      // TV: blur solo en las 3 vecinas y suave; difuminar 13 lineas en cada cambio trababa la UI
+      b = TV ? (dd <= 3 ? Math.min(dd * .7, 2) : 0) : Math.min(dd * .8, 3.5);
+    }
     e.style.filter = b > .1 ? 'blur(' + b.toFixed(2) + 'px)' : '';
   }
+  if (i >= 0 && els[i] && !plain) splitRows(els[i]);
   place();
 }
 
@@ -1393,8 +1441,19 @@ function tickLoop() {
         if (li !== idx) setActive(li);
         if (idx >= 0 && els[idx]) {
           const lt = L[idx].t, nt = (idx + 1 < L.length) ? L[idx + 1].t : (M.dur || lt + 1000);
-          const pct = nt > lt ? Math.round(Math.max(0, Math.min(100, (t - lt) / (nt - lt) * 100))) : 100;
-          if (els[idx].dataset.lp !== String(pct)) { els[idx].dataset.lp = String(pct); els[idx].style.setProperty('--lp', pct + '%'); }
+          const pct = nt > lt ? Math.max(0, Math.min(100, (t - lt) / (nt - lt) * 100)) : 100;
+          const elx = els[idx];
+          if (elx.dataset.rows && +elx.dataset.rows > 1) {
+            // Linea con dos renglones: el relleno va uno y luego el otro, no los dos juntos
+            const R = +elx.dataset.rows, kids = elx.children, units = pct / 100 * R;
+            for (let r2 = 0; r2 < kids.length; r2++) {
+              const lp2 = Math.round(Math.max(0, Math.min(1, units - r2)) * 100);
+              if (kids[r2].dataset.lp !== String(lp2)) { kids[r2].dataset.lp = String(lp2); kids[r2].style.setProperty('--lp', lp2 + '%'); }
+            }
+          } else {
+            const pctR = Math.round(pct);
+            if (elx.dataset.lp !== String(pctR)) { elx.dataset.lp = String(pctR); elx.style.setProperty('--lp', pctR + '%'); }
+          }
         }
       }
     }
