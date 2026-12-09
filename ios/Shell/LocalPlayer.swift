@@ -20,6 +20,7 @@ final class LocalPlayer: NSObject {
     var onDebug: ((String) -> Void)?
     var onEnded: (() -> Void)?
     var onError: ((String) -> Void)?
+    var onTallReady: ((String) -> Void)?
     private var wasPlayingBeforeInterruption = false
     private var interruptionActive = false
     private var localItemTokens: [NSObjectProtocol] = []
@@ -144,7 +145,7 @@ final class LocalPlayer: NSObject {
         publishTimer = publishT
         // Al bloquearse/pasar a segundo plano, WebKit puede recuperar la sesión:
         // reclamar de nuevo justo en ese momento para que mande la nuestra.
-        NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        observe(UIApplication.willResignActiveNotification) { [weak self] _ in
             guard let self, !self.title.isEmpty else { return }
             // Al bloquear: primacia + keepAlive ya en marcha. Nada de tocar la
             // categoria/sesion compartida con WebKit en este momento (la pausa).
@@ -174,7 +175,7 @@ final class LocalPlayer: NSObject {
             self.publish()
         })
         // Interrupciones (llamada, Siri, otra app): pausar y reanudar si toca.
-        NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+        observe(AVAudioSession.interruptionNotification) { [weak self] note in
             guard let self else { return }
             guard let info = note.userInfo,
                   let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -202,7 +203,7 @@ final class LocalPlayer: NSObject {
                     self.requestPrimary27(force: true)
                     if self.currentFile.isEmpty {
                         if opts.contains(.shouldResume) { self.setKeepAlive(true) }
-                        else { self.webPlaying = false; self.markPlaying(false); self.setKeepAlive(false) }
+                        else { self.markPlaying(false); self.setKeepAlive(false) }
                     }
                 }
                 self.wasPlayingBeforeInterruption = false
@@ -210,19 +211,19 @@ final class LocalPlayer: NSObject {
             }
         }
         // Desconexion de auriculares/BT: pausar y reflejarlo (sin auto-resume).
-        NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+        observe(AVAudioSession.routeChangeNotification) { [weak self] note in
             guard let self else { return }
             guard let info = note.userInfo,
                   let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
                   reason == .oldDeviceUnavailable else { return }
             if self.currentFile.isEmpty {
-                if self.webPlaying || self.keepAliveActive { self.onMediaCommand?("pause"); self.markPlaying(false); self.webPlaying = false; self.setKeepAlive(false) }
+                if self.webPlaying || self.keepAliveActive { self.onMediaCommand?("pause"); self.markPlaying(false); self.setKeepAlive(false) }
             } else if self.isPlayingNow {
                 self.pause()
             }
         }
-        NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: nil, queue: .main) { [weak self] _ in
+        observe(AVAudioSession.mediaServicesWereLostNotification) { [weak self] _ in
             guard let self else { return }
             if !self.currentFile.isEmpty {
                 let wasPlaying = self.isPlayingNow
@@ -245,7 +246,7 @@ final class LocalPlayer: NSObject {
                 self.setKeepAlive(true)
             }
         }
-        NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
+        observe(AVAudioSession.mediaServicesWereResetNotification) { [weak self] _ in
             guard let self else { return }
             if !self.currentFile.isEmpty {
                 self.lastClaimAt = .distantPast
@@ -270,6 +271,11 @@ final class LocalPlayer: NSObject {
         }
     }
 
+    /// Observer con token retenido (se retira en deinit).
+    private func observe(_ name: Notification.Name, _ block: @escaping (Notification) -> Void) {
+        centerTokens.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main, using: block))
+    }
+
     deinit {
         for token in centerTokens { NotificationCenter.default.removeObserver(token) }
         publishTimer?.invalidate()
@@ -287,7 +293,7 @@ final class LocalPlayer: NSObject {
     /// en cada publicación. NUNCA tocar `playbackState` por KVC: en dispositivo altera
     /// la elección de la app.
     private func claimAudioSession() {
-        if currentFile.isEmpty && webPlaying { return } // online sonando: la sesion es de WebKit; no tocarla
+        if currentFile.isEmpty && !title.isEmpty { return } // fuente web (suene o pausada): la sesion es de WebKit; no tocarla
         if interruptionActive { return }
         let now = Date()
         guard now.timeIntervalSince(lastClaimAt) > 10 else { return }
@@ -307,7 +313,8 @@ final class LocalPlayer: NSObject {
             lastClaimAt = now // no reintentar en cada publish si falla
             return
         }
-        session?.becomeActiveIfPossible(completion: nil)
+        // Solo con fichero local: con fuente web (aunque este en pausa) la primaria es de WebKit.
+        if !currentFile.isEmpty { session?.becomeActiveIfPossible(completion: nil) }
     }
 
     // MARK: Reproducción local (mismos nombres que el puente Android)
@@ -326,6 +333,8 @@ final class LocalPlayer: NSObject {
             return
         }
         currentFile = fileName
+        lastClaimAt = .distantPast
+        claimAudioSession() // ya con la fuente local marcada: activa la sesion para esta pista
         for token in localItemTokens { NotificationCenter.default.removeObserver(token) }
         localItemTokens.removeAll()
         let item = AVPlayerItem(url: url)
@@ -749,12 +758,18 @@ final class LocalPlayer: NSObject {
         guard !tallJpegHashes.contains(hash) else { return }
         tallJpegHashes.insert(hash)
         Task.detached(priority: .utility) { [weak self] in
+            var wrote = false
             if let L = ArtworkComposer.layers(for: img, size: CGSize(width: 720, height: 960), soft: false),
                let frame = ArtworkComposer.firstFrame(L, size: CGSize(width: 720, height: 960), mode: .tall),
                let data = frame.jpegData(compressionQuality: 0.85) {
-                try? data.write(to: dest, options: .atomic)
+                wrote = (try? data.write(to: dest, options: .atomic)) != nil
             }
-            await MainActor.run { [weak self] in self?.tallJpegHashes.remove(hash) }
+            let didWrite = wrote
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.tallJpegHashes.remove(hash)
+                if didWrite { self.onTallReady?(hash) } // avisa al JS: su sondeo puede haber expirado (A1)
+            }
         }
     }
 

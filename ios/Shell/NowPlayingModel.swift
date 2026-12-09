@@ -53,6 +53,11 @@ final class NowPlayingModel: MediaSessionRepresentable {
             previewCache.setObject(d as NSData, forKey: key as NSString)
             return d
         }
+        // Sin capas (composicion imposible): la portada tal cual, no un transparente que el sistema pueda cachear.
+        if let d = img.jpegData(compressionQuality: 0.85) {
+            previewCache.setObject(d as NSData, forKey: key as NSString)
+            return d
+        }
         return transparentPNG
     }
 

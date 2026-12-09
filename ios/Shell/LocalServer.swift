@@ -10,12 +10,35 @@ final class LocalServer {
     static let port: UInt16 = 8787
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "mus.localserver")
+    private let ctl = DispatchQueue(label: "mus.localserver.ctl")
     private(set) var running = false
 
     func start() -> Bool {
         if running { return true }
         if bind(requiredEndpoint: true) { return true }
         return bind(requiredEndpoint: false)
+    }
+
+    /// Revive el listener si iOS lo mato al suspender la app (NWListener pasa a .failed
+    /// y `running` seguia en true: el WebView y los ficheros locales quedaban sin servidor).
+    func ensureRunning() {
+        ctl.async { [weak self] in
+            guard let self else { return }
+            if let l = self.listener, self.running {
+                var alive = false
+                switch l.state { case .ready, .waiting: alive = true; default: break }
+                if !alive { self.running = false; self.listener = nil; l.cancel() }
+            }
+            _ = self.start()
+        }
+    }
+
+    private func listenerDied(_ l: NWListener?) {
+        ctl.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, let l, self.listener === l else { return }
+            self.running = false; self.listener = nil; l.cancel()
+            _ = self.start()
+        }
     }
 
     private func bind(requiredEndpoint: Bool) -> Bool {
@@ -31,10 +54,14 @@ final class LocalServer {
         l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
         let sem = DispatchSemaphore(value: 0)
         var ok = false
-        l.stateUpdateHandler = { st in
+        var signaled = false // el handler corre siempre en `queue` (serie)
+        l.stateUpdateHandler = { [weak self, weak l] st in
             switch st {
-            case .ready: ok = true; sem.signal()
-            case .failed, .cancelled: sem.signal()
+            case .ready:
+                if !signaled { signaled = true; ok = true; sem.signal() }
+            case .failed, .cancelled:
+                if !signaled { signaled = true; sem.signal() }
+                else { self?.listenerDied(l) }
             default: break
             }
         }
@@ -76,6 +103,11 @@ final class LocalServer {
         for line in lines.dropFirst() {
             guard let c = line.firstIndex(of: ":") else { continue }
             headers[line[..<c].lowercased()] = line[line.index(after: c)...].trimmingCharacters(in: .whitespaces)
+        }
+        // Anti DNS-rebinding: solo atender el Host propio (otras webs en Safari no deben leer ficheros locales).
+        if let host = headers["host"]?.lowercased(),
+           !(host == "127.0.0.1:\(Self.port)" || host == "localhost:\(Self.port)" || host == "127.0.0.1" || host == "localhost") {
+            send(conn, status: "403 Forbidden", headers: ["Content-Type": "text/plain"], body: Data()); return
         }
         if path == "/" || path.hasSuffix("/index.html") {
             guard let url = Bundle.main.url(forResource: "index", withExtension: "html"),

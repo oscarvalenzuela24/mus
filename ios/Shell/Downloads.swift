@@ -37,6 +37,7 @@ final class DownloadManager {
         let cleaned = String(s).trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty { return "mus" }
         var out = String(cleaned.prefix(120))
+        if out.hasPrefix("art-") { out = "art_" + String(out.dropFirst(4)) } // "art-*" lo ocultan las listas de descargas
         while out.utf8.count > 180 { out.removeLast() } // limite en bytes UTF-8, con margen para extension y .part
         return out
     }
@@ -60,17 +61,27 @@ final class DownloadManager {
         }
     }
 
+    private final class BGBox {
+        private var id: UIBackgroundTaskIdentifier = .invalid
+        private let lock = NSLock()
+        func set(_ v: UIBackgroundTaskIdentifier) { lock.lock(); id = v; lock.unlock() }
+        func take() -> UIBackgroundTaskIdentifier { lock.lock(); defer { lock.unlock() }; let v = id; id = .invalid; return v }
+    }
+
     func download(videoId: String, baseName: String, id: Int) {
-        let bgTask = UIApplication.shared.beginBackgroundTask(withName: "mus-download-\(id)") { [weak self] in
+        // El handler de expiracion DEBE terminar la tarea: si no, iOS mata la app.
+        let box = BGBox()
+        box.set(UIApplication.shared.beginBackgroundTask(withName: "mus-download-\(id)") { [weak self, box] in
             self?.cancelDownload(id: id)
-        }
+            let t = box.take(); if t != .invalid { UIApplication.shared.endBackgroundTask(t) }
+        })
         let cancelGen = beginDownload(id: id)
         let base = sanitize(baseName)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             defer {
                 self?.clearCancelled(id: id, gen: cancelGen)
-                if bgTask != .invalid {
-                    DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(bgTask) }
+                DispatchQueue.main.async {
+                    let t = box.take(); if t != .invalid { UIApplication.shared.endBackgroundTask(t) }
                 }
             }
             self?.onStatus?(id, "working")
@@ -339,6 +350,7 @@ enum Innertube {
                     }
                     lastError = err("\(c.nameV): sin URLs de audio directas")
                 } catch {
+                    if shouldCancel?() == true { throw error }
                     lastError = error
                 }
             }
@@ -380,6 +392,7 @@ enum Innertube {
             var code = -1
             var tmpURL: URL?
             var resp: HTTPURLResponse?
+            defer { if let t = tmpURL { try? FileManager.default.removeItem(at: t) } } // parciales/errores: no dejar basura en tmp
             var attempt = 0
             chunkFetch: while true {
                 attempt += 1
@@ -415,6 +428,7 @@ enum Innertube {
                     throw err("sin respuesta")
                 }
                 if r.0 != 200 && r.0 != 206 && r.0 != 416 && attempt < 3 && (r.0 == 403 || r.0 == 429 || r.0 >= 500) {
+                    if let junk = r.1 { try? FileManager.default.removeItem(at: junk) }
                     Thread.sleep(forTimeInterval: 0.6)
                     continue chunkFetch
                 }

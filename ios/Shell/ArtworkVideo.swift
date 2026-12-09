@@ -39,7 +39,9 @@ enum ArtworkComposer {
         // variantes de suavidad para el respiro lento); el album no se mueve.
         // `soft: false` omite la segunda variante: la preview solo usa la primera.
         guard let cg = normalized(image) else { return nil }
-        if size.height > size.width, let pair = extendedTall(cg, size: size, soft: soft) {
+        if size.height > size.width {
+            // Sin composicion vertical valida: nil (antes se devolvia la portada cuadrada y se estiraba a 3:4).
+            guard let pair = extendedTall(cg, size: size, soft: soft) else { return nil }
             return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft)
         }
         return Layers(cover: cg, ext: cg, extSoft: nil)
@@ -79,7 +81,7 @@ enum ArtworkComposer {
         let W = Int(size.width), H = Int(size.height)
         let coverH = Int((CGFloat(cg.height) * size.width / CGFloat(max(1, cg.width))).rounded())
         guard coverH >= 2 else { return nil }
-        if coverH >= H {
+        if coverH >= H - 8 { // con 1..8 px de margen bandH <= 0 y se caia al fallback estirado
             guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: srgb, bitmapInfo: bitmapInfo) else { return nil }
             ctx.interpolationQuality = .high

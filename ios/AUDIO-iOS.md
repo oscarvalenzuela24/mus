@@ -331,3 +331,25 @@ cuadrado, se borra el camino tall del online y no se invierte más ahí.
 6. **Limpieza por etapas**: sesión clásica del 27 fuera (tras seek nativo
    local), looper nativo fuera para web, clips solo para local — cada
    etapa con su matriz en dispositivo y el IPA bueno respaldado.
+
+#### Parche externo aplicado sobre esta auditoría
+
+Se aplicó `mus-ios-auditoria.patch` (38 hunks) con veredicto conservador:
+**aplicados** A1 (aviso Swift→JS `__tallReady` + sondeo que se libera),
+A2 (re-arranque del elemento en `pushMedia`/`__musForeground`, pausa
+diferida 20 s), A3 (guarda por fuente en `claimAudioSession`, completada
+aquí también en la entrada), B8 (interrupción/ruta ya no voltean
+`webPlaying`), B3-parcial (handlers `seekto/seekbackward/seekforward` +
+seek sin debounce oculto), watchdog de `pollInFlight` con generación,
+servidor local que se revalida/revive (`ensureRunning`, `.waiting` cuenta
+como vivo) con allowlist de Host, fin de background task de descargas con
+lock end-once, `layers()` nil sin fallback estirado (+ preview de la
+portada tal cual en vez de transparente), `push()` con dedupe,
+`consumeCode` limpia también `state`, tokens de observers, liberación de
+tareas del scheme handler, `musDjb2` UTF-8 exacto, `sanitize` `art_`,
+cancelación que no recorre clientes, temporales de chunks, rama muerta
+`/local/` del scheme handler fuera (la viva es `streamLocalFile`).
+**Rechazados:** ticks del writer 1000→5000 y el rechazo JS de `state`
+OAuth (redundante con el chequeo existente, riesgo en logins legítimos).
+**Siguen pendientes (pasos 3–4 del orden):** A5/A6 (identidad/edad de
+comandos y reintento tras 404), B1/B2/B4–B7/B9.

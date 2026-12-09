@@ -1091,7 +1091,8 @@ function seekTo(ms){
   if (M) { resync(ms); posDirty = true; }
   seekApiV = Math.round(ms / 1000);
   if (seekApiT) clearTimeout(seekApiT);
-  seekApiT = setTimeout(function(){ seekApiT = null; run('seek', seekApiV); }, 250);
+  if (document.hidden) { seekApiT = null; run('seek', seekApiV); }
+  else seekApiT = setTimeout(function(){ seekApiT = null; run('seek', seekApiV); }, 250);
 }
 $('prev').onclick = () => { if (run('prev')) { T.press = performance.now(); busy(); } }; $('next').onclick = () => { if (run('next')) { T.press = performance.now(); busy(); } };
 $('play').onclick = () => {
@@ -1940,10 +1941,12 @@ function pollPlayer(){
   }
   if (!isLogged()) return; /* sin sesion no hay poll zombi cada 8 s */
   if (document.hidden && M && !M.playing) { if (window.__pendingRelogin) { forceRelogin(true); return; } schedulePoll(30000); return; }
-  if (pollInFlight) { schedulePoll(3000); return; }
+  if (pollInFlight) { if (Date.now() - (window.__pollStartAt || 0) > 25000) { pollInFlight = false; window.__pollGen = (window.__pollGen || 0) + 1; } else { schedulePoll(3000); return; } } /* watchdog + generacion: un fetch suspendido no deja el poll muerto ni pisa respuestas frescas */
   var pbLeft = spBackoffLeft('/me/player', 'GET'); if (pbLeft > 0) { schedulePoll(Math.min(15000, Math.max(1500, pbLeft + 300))); return; }
-  pollInFlight = true;
+  pollInFlight = true; window.__pollStartAt = Date.now();
+  var myPollGen = (window.__pollGen = (window.__pollGen || 0) + 1);
   spotifyApi('/me/player').then(function(r){
+    if (myPollGen !== (window.__pollGen || 0)) { schedulePoll(3000); return; }
     pollInFlight = false;
     if (r.status === 200 && r.json) {
       localActive = !!(localDeviceId && r.json.device && r.json.device.id === localDeviceId);
@@ -1994,7 +1997,7 @@ function pollPlayer(){
       schedulePoll(12000);
     } else if (r.status === 403 || r.status === 404) { if (window.__pendingRelogin && !(M && M.playing)) { forceRelogin(true); return; } refreshExtDevice(); schedulePoll(15000); }
     else schedulePoll(8000);
-  }).catch(function(){ pollInFlight = false; schedulePoll(8000); });
+  }).catch(function(){ if (myPollGen !== (window.__pollGen || 0)) { schedulePoll(3000); return; } pollInFlight = false; schedulePoll(8000); });
 }
 /* --- Controles --- */
 function devParam(sep){ return (localActive && localDeviceId) ? sep + 'device_id=' + encodeURIComponent(localDeviceId) : ''; }
@@ -2040,6 +2043,7 @@ function recoverLocal(force){
 function on404(){ if (spBackoffLeft('/me/player/devices', 'GET') > 0) return; recoverLocal().then(function(ok){ if (!ok) noDeviceToast(); }); }
 window.__musForeground = function(){
   try { pollSoon(); } catch (e) {}
+  try { if (M && M.title && M.playing) ensureSilentLoop(); } catch (e) {}
   var wasLocal = false;
   try { wasLocal = !!window.__musWasLocal; window.__musWasLocal = false; } catch (e) {}
   if (wasLocal) { try { recoverLocal(); } catch (e) {} }
@@ -2152,6 +2156,9 @@ function ensureSilentLoop(){
           navigator.mediaSession.setActionHandler('pause', act('pause'));
           navigator.mediaSession.setActionHandler('previoustrack', act('prev'));
           navigator.mediaSession.setActionHandler('nexttrack', act('next'));
+          try { navigator.mediaSession.setActionHandler('seekto', function(d){ try { if (d && typeof d.seekTime === 'number' && window.__mediaCommand) window.__mediaCommand('seek:' + Math.round(d.seekTime * 1000)); } catch (e) {} }); } catch (e) {}
+          try { navigator.mediaSession.setActionHandler('seekbackward', function(){ try { if (window.__mediaCommand) window.__mediaCommand('seek:' + Math.max(0, Math.round(now() - 10000))); } catch (e) {} }); } catch (e) {}
+          try { navigator.mediaSession.setActionHandler('seekforward', function(){ try { if (window.__mediaCommand) window.__mediaCommand('seek:' + Math.round(now() + 30000)); } catch (e) {} }); } catch (e) {}
         }
       } catch (e) {}
     }
@@ -2161,7 +2168,7 @@ function ensureSilentLoop(){
 /* Mismo djb2 que Swift stableHash (URLs ASCII): localiza el JPEG vertical
    art-<hash>_tall.jpg que genera el shell para ofrecerlo como artwork alto
    (720x960, fade extendido) en la metadata de WebKit. */
-function musDjb2(s){ var h = 5381n; var m = (1n << 64n) - 1n; for (var i = 0; i < s.length; i++) { h = (((h << 5n) + h) + BigInt(s.charCodeAt(i))) & m; } return h.toString(16); }
+function musDjb2(s){ var h = 5381n; var m = (1n << 64n) - 1n; var b; s = String(s); try { b = new TextEncoder().encode(s); } catch (e) { b = []; for (var j = 0; j < s.length; j++) b.push(s.charCodeAt(j) & 255); } for (var i = 0; i < b.length; i++) { h = (((h << 5n) + h) + BigInt(b[i])) & m; } return h.toString(16); }
 function probeTallArt(cover){
   if (!window.__musIOS || !cover) return;
   window.__tallArtOk = window.__tallArtOk || {}; window.__tallProbing = window.__tallProbing || {};
@@ -2170,11 +2177,15 @@ function probeTallArt(cover){
   var tries = 0;
   (function probe(){
     var im = new Image();
-    im.onload = function(){ window.__tallArtOk[cover] = 1; mediaEpoch++; };
-    im.onerror = function(){ if (++tries < 10) setTimeout(probe, 1200); };
+    im.onload = function(){ window.__tallProbing[cover] = 0; window.__tallArtOk[cover] = 1; mediaEpoch++; };
+    im.onerror = function(){ if (++tries < 10) setTimeout(probe, 1200); else window.__tallProbing[cover] = 0; /* no bloquear para siempre (A1) */ };
     im.src = ORIGIN + '/local/art-' + musDjb2(cover) + '_tall.jpg?t=' + tries;
   })();
 }
+/* Swift avisa al escribir art-<hash>_tall.jpg: relanza el sondeo si la portada actual es esa. */
+window.__tallReady = function(hash){
+  try { var cu = M && M.coverUrl; if (cu && musDjb2(cu) === hash && !(window.__tallArtOk && window.__tallArtOk[cu])) { if (window.__tallProbing) window.__tallProbing[cu] = 0; probeTallArt(cu); } } catch (e) {}
+};
 function transferLocal(){
   if (!localDeviceId) { toast('Este equipo aún no puede reproducir localmente (' + sdkState + ')', 4500, true); return Promise.resolve(false); }
   try { ensureSilentLoop(); } catch (e) {}
@@ -3538,6 +3549,8 @@ function pushMedia(){
   try {
     var hasNative = !!(window.NativeBridge && NativeBridge.setMediaInfo);
     var has = !!(M && M.title);
+    /* A2: el elemento de silencio es el guardian del WebContent; si algo lo pauso, re-armarlo antes del dedupe. */
+    if (has) { try { clearTimeout(window.__silentOffT); if (M.playing && window.__silentLoopEl && window.__silentLoopEl.paused) ensureSilentLoop(); probeTallArt(M.coverUrl); } catch (e) {} }
     var key = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.playing ? '1' : '0') + '|' + mediaEpoch + '|' + Math.round((M.dur || 0) / 1000)) : '';
     if (key === lastMediaKey) return;
     lastMediaKey = key;
@@ -3548,7 +3561,8 @@ function pushMedia(){
           if (lsP.length >= 4 && lsP[3] && lsP[0] === 'true') { var rf = lsP[3]; setTimeout(function(){ if (!localMode && !(M && M.title)) { localFile = rf; localMode = true; localNativeOn = true; nativePaused = false; enterLocalMode(rf, true); } }, 0); return; }
         } catch (e) {}
       }
-      try { if (window.__silentLoopEl && !window.__silentLoopEl.paused) window.__silentLoopEl.pause(); } catch (e) {}
+      /* Pausa diferida: un estado vacio transitorio (204, poll lento en segundo plano) no debe matar al guardian. */
+      try { clearTimeout(window.__silentOffT); window.__silentOffT = setTimeout(function(){ try { if (!(M && M.title) && window.__silentLoopEl && !window.__silentLoopEl.paused) window.__silentLoopEl.pause(); } catch (e) {} }, 20000); } catch (e) {}
       try { if (navigator.mediaSession) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; } document.title = 'mus'; } catch (e) {}
       if (hasNative) { try { NativeBridge.clearMedia(); } catch (e) {} } return;
     }

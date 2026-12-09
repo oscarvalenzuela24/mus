@@ -94,6 +94,14 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         activeTasks.removeValue(forKey: id)
         cancelledTasks.remove(id)
     }
+    /// Limpia el registro de una tarea cancelada por WebKit (stop) que el pump abandona:
+    /// sin esto activeTasks retenia cada tarea cancelada para siempre.
+    private func releaseTask(_ task: WKURLSchemeTask) {
+        cancelledLock.lock(); defer { cancelledLock.unlock() }
+        let id = ObjectIdentifier(task)
+        activeTasks.removeValue(forKey: id)
+        cancelledTasks.remove(id)
+    }
     private func failTask(_ task: WKURLSchemeTask, _ err: Error) {
         cancelledLock.lock(); defer { cancelledLock.unlock() }
         let id = ObjectIdentifier(task)
@@ -133,15 +141,7 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         let fileURL: URL?
         let mime: String
         var isIndex = false
-        if path.hasPrefix("/local/") {
-            let rawName = String(path.dropFirst("/local/".count))
-            guard let name = Self.safeName(rawName) else {
-                urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 403))
-                return
-            }
-            fileURL = Self.musDir.appendingPathComponent(name)
-            mime = Self.mime(for: name)
-        } else if path.hasSuffix("/migrate.html") {
+        if path.hasSuffix("/migrate.html") {
             fileURL = Bundle.main.url(forResource: "migrate", withExtension: "html")
             mime = "text/html; charset=utf-8"
         } else if path == "/" || path.hasSuffix("/index.html") {
@@ -286,14 +286,14 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
             failTask(task, NSError(domain: "mus", code: 500))
             return
         }
-        guard sendLocked(task, { task.didReceive(resp) }) else { return }
+        guard sendLocked(task, { task.didReceive(resp) }) else { releaseTask(task); return }
         var remaining = length
         while remaining > 0 {
-            if isCancelled(task) { return }
+            if isCancelled(task) { releaseTask(task); return }
             let chunkSize = Int(min(remaining, 256 * 1024))
             let chunk = (try? handle.read(upToCount: chunkSize)) ?? nil
             guard let chunk, !chunk.isEmpty else { break }
-            if !sendLocked(task, { task.didReceive(chunk) }) { return }
+            if !sendLocked(task, { task.didReceive(chunk) }) { releaseTask(task); return }
             remaining -= UInt64(chunk.count)
         }
         finishTask(task)
@@ -356,10 +356,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
         // Al volver a primer plano, avisar al JS: puede haber perdido el
         // dispositivo Connect (404) y necesita reconectar/reanudar.
-        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+        shellTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            // iOS cierra los sockets de escucha al suspender la app: revivir el servidor local.
+            LocalServer.shared.ensureRunning()
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
             self?.flushPendingMediaCmds()
-        }
+        })
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
@@ -382,6 +384,9 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         }
         player.onLocalState = { [weak self] s in self?.push(cacheKey: "localState", value: s) }
         player.onDebug = { [weak self] s in self?.push(cacheKey: "nowPlayingDebug", value: s) }
+        player.onTallReady = { [weak self] hash in
+            self?.webView?.evaluateJavaScript("window.__tallReady && window.__tallReady(\(jsQuote(hash)))", completionHandler: nil)
+        }
         downloader.onStatus = { [weak self] id, status in self?.push(cacheKey: "dl:\(id)", value: status) }
         downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
         downloader.onChanged = { [weak self] in self?.refreshDownloadsCache() }
@@ -454,9 +459,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var recoverAttempts = 0
     private var recoverScheduled = false
 
-    private func push(cacheKey: String, value: String) {
+    private func push(cacheKey: String, value: String, force: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            // Sin cambios no hay que despertar al WebContent (localState/debug se empujaban 0,5-2 s sin parar).
+            if !force, self.pendingCache[cacheKey] == value { return }
             self.pendingCache[cacheKey] = value
             let js = "window.__bridgePush && window.__bridgePush(\(jsQuote(cacheKey)), \(jsQuote(value)))"
             self.webView?.evaluateJavaScript(js, completionHandler: nil)
@@ -464,7 +471,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private func replayPending() {
-        for (k, v) in pendingCache { push(cacheKey: k, value: v) }
+        for (k, v) in pendingCache { push(cacheKey: k, value: v, force: true) }
     }
 
     private func reply(id: Int, value: String?) {
@@ -592,7 +599,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 UserDefaults.standard.set(true, forKey: "musOriginMigrated")
                 loadApp(code: nil)
             }
-        case "consumeCode": pendingCache.removeValue(forKey: "oauthCode")
+        case "consumeCode": pendingCache.removeValue(forKey: "oauthCode"); pendingCache.removeValue(forKey: "oauthState")
         case "clearCookies":
             WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
                 for c in cookies where c.domain.contains("spotify") {
