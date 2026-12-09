@@ -887,8 +887,20 @@ function setCover(url){
           try {
             var c2 = document.createElement('canvas'); c2.width = 512; c2.height = 512;
             var x2 = c2.getContext('2d'); x2.filter = 'blur(16px) saturate(1.7) brightness(.82)';
-            var sc2 = Math.max(512 / im2.width, 512 / im2.height), w2 = im2.width * sc2, h2 = im2.height * sc2;
-            x2.drawImage(im2, (512 - w2) / 2, (512 - h2) / 2, w2, h2);
+            var canFilter = !!x2.filter && x2.filter !== 'none';
+            if (canFilter) {
+              cb.style.filter = '';
+              var sc2 = Math.max(512 / im2.width, 512 / im2.height), w2 = im2.width * sc2, h2 = im2.height * sc2;
+              x2.drawImage(im2, (512 - w2) / 2, (512 - h2) / 2, w2, h2);
+            } else {  // WebKit sin ctx.filter: desenfoque por reduccion/ampliacion
+              var t2 = document.createElement('canvas'); t2.width = t2.height = 20;
+              var tx = t2.getContext('2d'); tx.imageSmoothingQuality = 'high';
+              var s3 = Math.max(20 / im2.width, 20 / im2.height);
+              tx.drawImage(im2, (20 - im2.width * s3) / 2, (20 - im2.height * s3) / 2, im2.width * s3, im2.height * s3);
+              x2.imageSmoothingEnabled = true; x2.imageSmoothingQuality = 'high';
+              x2.drawImage(t2, 0, 0, 512, 512);
+              cb.style.filter = 'saturate(1.7) brightness(.82)';
+            }
             doneCb(c2.toDataURL('image/jpeg', .85), false);
           } catch (e) { doneCb(String(url).replace(/"/g, ''), true); }
         };

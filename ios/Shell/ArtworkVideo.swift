@@ -2,12 +2,11 @@ import AVFoundation
 import UIKit
 
 // Genera el clip de vídeo local que pide MPMediaItemAnimatedArtwork (iOS 26+)
-// desde la portada estática. El sistema lo muestra a pantalla completa en el
-// Lock, así que en vertical la portada se compone inmersiva: centro nítido y
-// continuación espejada y suavizada arriba/abajo que se funde a negro donde
-// se asientan el reloj y los controles (como una extensión del wallpaper, sin
-// bandas duras). El bucle (e = 0→1→0) cierra sin salto. Se genera una vez por
-// portada y se cachea junto a las descargas:
+// desde la portada estática. En vertical la portada va pegada abajo y arriba se
+// extiende con sus propias filas superiores estiradas y muy desenfocadas,
+// oscurecidas hacia arriba y fundidas sin costura (el sistema muestra el clip a
+// pantalla completa en el Lock, como parte del wallpaper). El bucle (e = 0→1→0)
+// cierra sin salto. Se genera una vez por portada y se cachea junto a las descargas:
 //   art-<hash>_1x1.mp4  (720x720)
 //   art-<hash>_3x4.mp4  (720x960)
 
@@ -17,7 +16,8 @@ enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    struct Layers { let base: CGImage }
+    struct Layers { let cover: CGImage; let ext: CGImage }
+    private static let ci = CIContext()
 
     private static func normalized(_ image: UIImage) -> CGImage? {
         let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
@@ -26,70 +26,71 @@ enum ArtworkComposer {
 
     static func layers(for image: UIImage, size: CGSize) -> Layers? {
         // Cuadrado: portada a pantalla completa con zoom suave.
-        // Vertical (Lock): composicion inmersiva ya horneada una sola vez; cada
-        // fotograma solo la dibuja. Sin CoreImage: preview y clips rapidos.
+        // Vertical (Lock): composicion extendida horneada una sola vez; cada
+        // fotograma solo la dibuja, preview y clips siguen siendo rapidos.
         guard let cg = normalized(image) else { return nil }
-        let base = size.height > size.width ? (immersive(cg, size: size) ?? cg) : cg
-        return Layers(base: base)
+        let ext = size.height > size.width ? (extendedTall(cg, size: size) ?? cg) : cg
+        return Layers(cover: cg, ext: ext)
     }
 
-    /// Portada inmersiva 3:4: el cuadrado nitido ocupa el ancho completo y las
-    /// franjas de arriba/abajo continuan la imagen espejada, suavizada y fundida
-    /// a negro en los bordes exteriores (donde el sistema pone reloj y controles).
-    private static func immersive(_ cg: CGImage, size: CGSize) -> CGImage? {
-        guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
-                                  bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
+    /// Máscara gris para fundir el borde superior de la portada con la extensión:
+    /// 0 en el borde (se ve la extensión) → 1 a `seam` px hacia adentro.
+    private static func seamMask(width: Int, height: Int, seam: CGFloat) -> CGImage? {
+        let gray = CGColorSpaceCreateDeviceGray()
+        let seam = min(seam, CGFloat(height))
+        guard seam > 0,
+              let m = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                space: gray, bitmapInfo: CGImageAlphaInfo.none.rawValue),
+              let g = CGGradient(colorsSpace: gray,
+                                 colors: [CGColor(gray: 0, alpha: 1), CGColor(gray: 0.22, alpha: 1), CGColor(gray: 1, alpha: 1)] as CFArray,
+                                 locations: [0, 0.5, 1]) else { return nil }
+        let h = CGFloat(height)
+        m.drawLinearGradient(g, start: CGPoint(x: 0, y: h), end: CGPoint(x: 0, y: h - seam), options: [.drawsAfterEndLocation])
+        return m.makeImage()
+    }
+
+    /// Portada pegada abajo; arriba, extensión = filas del borde superior estiradas y muy
+    /// desenfocadas, oscurecidas hacia arriba y fundidas con la portada (sin costura).
+    private static func extendedTall(_ cg: CGImage, size: CGSize) -> CGImage? {
+        let W = size.width, H = size.height
+        let coverH = (CGFloat(cg.height) * W / CGFloat(max(1, cg.width))).rounded()
+        guard let ctx = CGContext(data: nil, width: Int(W), height: Int(H), bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: srgb, bitmapInfo: bitmapInfo) else { return nil }
         ctx.interpolationQuality = .high
-        ctx.setFillColor(UIColor.black.cgColor)
-        ctx.fill(CGRect(origin: .zero, size: size))
-        let side = size.width
-        let band = (size.height - side) / 2
-        let y0 = band
-        ctx.draw(cg, in: CGRect(x: 0, y: y0, width: side, height: side))
-        if band >= 2 {
-            drawExtension(ctx, cg: cg, size: size, band: band, top: true)
-            drawExtension(ctx, cg: cg, size: size, band: band, top: false)
+        if coverH >= H {
+            let sc = max(W / CGFloat(max(1, cg.width)), H / CGFloat(max(1, cg.height)))
+            let w = CGFloat(cg.width) * sc, h = CGFloat(cg.height) * sc
+            ctx.draw(cg, in: CGRect(x: (W - w) / 2, y: (H - h) / 2, width: w, height: h))
+            return ctx.makeImage()
         }
-        return ctx.makeImage()
-    }
-
-    /// Dibuja una banda de continuacion desde el borde correspondiente de la
-    /// portada: espejo vertical + suavizado barato (mini lienzo) + fundido a negro
-    /// hacia el borde exterior. Coste: una vez por portada, no por fotograma.
-    private static func drawExtension(_ ctx: CGContext, cg: CGImage, size: CGSize, band: CGFloat, top: Bool) {
-        let srcH = CGFloat(cg.height) * band / size.width
-        let srcRect = CGRect(x: 0, y: top ? CGFloat(cg.height) - srcH : 0,
-                             width: CGFloat(cg.width), height: srcH)
-        guard srcH >= 1, let strip = cg.cropping(to: srcRect) else { return }
-
-        // Mini lienzo: dibujamos la franja espejada ahi y al escalarla al ancho
-        // real queda un degradado suave (un blur barato).
-        let smallW = max(16, Int(size.width / 8))
-        let smallH = max(4, Int(band / 8))
-        guard let sctx = CGContext(data: nil, width: smallW, height: smallH, bitsPerComponent: 8,
-                                   bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return }
-        sctx.interpolationQuality = .high
-        // espejo vertical: la fila 0 de la portada queda pegada a la costura
-        sctx.translateBy(x: 0, y: CGFloat(smallH))
-        sctx.scaleBy(x: 1, y: -1)
-        sctx.draw(strip, in: CGRect(x: 0, y: 0, width: smallW, height: smallH))
-        guard let soft = sctx.makeImage() else { return }
-
-        let rect = CGRect(x: 0, y: top ? size.height - band : 0, width: size.width, height: band)
-        ctx.saveGState()
-        ctx.clip(to: rect)
-        ctx.draw(soft, in: rect)
-        // fundido a negro: transparente en la costura, opaco en el borde exterior
-        let clear = UIColor.black.withAlphaComponent(0).cgColor
-        let dark = UIColor.black.withAlphaComponent(0.9).cgColor
+        let bot: CGFloat = 8, seam: CGFloat = 96
+        let bandH = H - coverH - bot + seam
+        let rowsH = max(1, Int(Double(cg.height) * 0.05))
+        guard let rows = cg.cropping(to: CGRect(x: 0, y: 0, width: CGFloat(cg.width), height: CGFloat(rowsH))) else { return nil }
+        var e = CIImage(cgImage: rows)
+        e = e.transformed(by: CGAffineTransform(scaleX: W / e.extent.width, y: bandH / e.extent.height))
+        let rect = CGRect(x: 0, y: 0, width: W, height: bandH)
+        e = e.clampedToExtent().applyingGaussianBlur(sigma: 34).cropped(to: rect)
+        guard let extCG = ci.createCGImage(e, from: rect, format: .BGRA8, colorSpace: srgb) else { return nil }
+        let bandRect = CGRect(x: 0, y: H - bandH, width: W, height: bandH)
+        ctx.draw(extCG, in: bandRect)
+        ctx.saveGState(); ctx.clip(to: bandRect)
         if let g = CGGradient(colorsSpace: srgb,
-                             colors: (top ? [clear, dark] : [dark, clear]) as CFArray,
+                             colors: [UIColor.black.withAlphaComponent(0).cgColor,
+                                      UIColor.black.withAlphaComponent(0.40).cgColor] as CFArray,
                              locations: [0, 1]) {
-            let seam = CGPoint(x: 0, y: top ? rect.minY : rect.maxY)
-            let edge = CGPoint(x: 0, y: top ? rect.maxY : rect.minY)
-            ctx.drawLinearGradient(g, start: seam, end: edge, options: [])
+            ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: H - bandH), end: CGPoint(x: 0, y: H), options: [])
         }
         ctx.restoreGState()
+        if let last = cg.cropping(to: CGRect(x: 0, y: CGFloat(cg.height - 1), width: CGFloat(cg.width), height: 1)) {
+            ctx.draw(last, in: CGRect(x: 0, y: 0, width: W, height: bot))
+        }
+        let coverRect = CGRect(x: 0, y: bot, width: W, height: coverH)
+        if let mask = seamMask(width: Int(W), height: Int(coverH), seam: seam) {
+            ctx.saveGState(); ctx.clip(to: coverRect, mask: mask)
+            ctx.draw(cg, in: coverRect); ctx.restoreGState()
+        } else { ctx.draw(cg, in: coverRect) }
+        return ctx.makeImage()
     }
 
     private static func fill(_ img: CGImage, _ size: CGSize, zoom: Double) -> CGRect {
@@ -105,8 +106,14 @@ enum ArtworkComposer {
         ctx.interpolationQuality = .high
         ctx.setFillColor(UIColor.black.cgColor)
         ctx.fill(CGRect(origin: .zero, size: size))
-        // La composicion ya llena el encuadre; el zoom lento va y vuelve sin salto.
-        ctx.draw(L.base, in: fill(L.base, size, zoom: 1.0 + 0.07 * e))
+        if mode == .tall {
+            // Zoom anclado abajo: el borde inferior no se mueve; va y vuelve sin salto.
+            let z = CGFloat(1.0 + 0.06 * e)
+            let w = size.width * z, h = size.height * z
+            ctx.draw(L.ext, in: CGRect(x: (size.width - w) / 2, y: 0, width: w, height: h))
+        } else {
+            ctx.draw(L.cover, in: fill(L.cover, size, zoom: 1.0 + 0.07 * e))
+        }
     }
 
     /// Primer fotograma (idéntico al clip): sirve de vista previa estática.
