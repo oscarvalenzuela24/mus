@@ -730,7 +730,7 @@ final class LocalPlayer: NSObject {
             }
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.generatingHash = nil
+                if self.generatingHash == hash { self.generatingHash = nil }
                 if Self.stableHash(self.coverRef) == hash { self.publish() }
             }
         }
@@ -754,7 +754,7 @@ final class LocalPlayer: NSObject {
                (response as? HTTPURLResponse)?.statusCode == 200,
                let img = UIImage(data: data) {
                 try? data.write(to: dest, options: .atomic)
-                generateClipsDetached(image: img, hash: hash)
+                await MainActor.run { [weak self] in self?.generateClipsDetached(image: img, hash: hash) }
             }
             _ = await MainActor.run { [weak self] in self?.prefetching.remove(hash) }
         }
