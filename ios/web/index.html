@@ -3298,7 +3298,7 @@ function storeDlMeta(fname, t, coverOverride, plName, ord){
   try { localStorage.setItem('dlmeta:' + fname, JSON.stringify({ cover: coverOverride || (pickImg(t.album && t.album.images, 300)), dur: t.duration_ms || 0, spid: t.id || '', title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), pl: plName || '', ord: (typeof ord === 'number' ? ord : undefined) })); } catch (e) {}
 }
 async function saveCoverForTrack(t, base){
-  var url = pickImg(t.album && t.album.images, 300);
+  var url = pickImg(t.album && t.album.images, 640);
   if (!url || !(window.NativeBridge && NativeBridge.saveFile)) return '';
   try {
     var resp = await fetch(url);
@@ -3951,12 +3951,65 @@ function renderHomeSkeletons(){
   skelCards(4).forEach(function(c){ p.appendChild(c); });
   setTxt($('homeNote'), 'Cargando…');
 }
+/* Foco vertical para el hero 21:10: ventana de filas de menor perdida de
+   importancia (misma idea que el pickAxis nativo, solo eje Y). Solo hero:
+   el resto de superficies son 1:1->1:1 y no recortan. */
+var heroFocalCache = {};
+function heroFocal(url, im){
+  if (!url || !im) return;
+  var apply = function(fyPct){ try { if (im.dataset.focalUrl === url) im.style.objectPosition = '50% ' + fyPct + '%'; } catch (e) {} };
+  if (heroFocalCache[url] != null) { apply(heroFocalCache[url]); return; }
+  if (window.__musTizen || (typeof musLowPower === 'function' && musLowPower()) || document.documentElement.classList.contains('lite') || document.hidden) return;
+  im.dataset.focalUrl = url;
+  var probe = new Image();
+  probe.crossOrigin = 'anonymous';
+  probe.onload = function(){
+    try {
+      var TW = 96, TH = Math.max(16, Math.min(192, Math.round(TW * probe.naturalHeight / Math.max(1, probe.naturalWidth))));
+      var c = document.createElement('canvas'); c.width = TW; c.height = TH;
+      var cx2 = c.getContext('2d', { willReadFrequently: true });
+      cx2.drawImage(probe, 0, 0, TW, TH);
+      var d = cx2.getImageData(0, 0, TW, TH).data;
+      var lum = new Float32Array(TW * TH), imp = new Float32Array(TW * TH), mean = 0;
+      for (var i = 0, p = 0; i < d.length; i += 4, p++) { var yv = (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255; lum[p] = yv; mean += yv; }
+      mean /= (TW * TH);
+      for (var y2 = 0; y2 < TH; y2++) for (var x2 = 0; x2 < TW; x2++) {
+        var pp = y2 * TW + x2, o4 = pp * 4;
+        var xm = Math.max(0, x2 - 1), xp = Math.min(TW - 1, x2 + 1), ym = Math.max(0, y2 - 1), yp = Math.min(TH - 1, y2 + 1);
+        var g = Math.abs(lum[y2 * TW + xp] - lum[y2 * TW + xm]) + Math.abs(lum[yp * TW + x2] - lum[ym * TW + x2]);
+        var mx = Math.max(d[o4], d[o4 + 1], d[o4 + 2]), mn = Math.min(d[o4], d[o4 + 1], d[o4 + 2]);
+        var sat = (mx - mn) / 255, dev = Math.abs(lum[pp] - mean);
+        imp[pp] = Math.pow(g, 1.5) + 0.25 * dev * dev + 0.20 * sat * g;
+      }
+      var rows = new Float32Array(TH), tot = 0;
+      for (var yy = 0; yy < TH; yy++) { var s = 0; for (var xx = 0; xx < TW; xx++) s += imp[yy * TW + xx]; rows[yy] = s; tot += s; }
+      if (tot <= 0) return;
+      var pref = new Float32Array(TH + 1);
+      for (var k2 = 0; k2 < TH; k2++) pref[k2 + 1] = pref[k2] + rows[k2];
+      var winH = Math.max(8, Math.round(TH * 10 / 21)), slack = TH - winH, center = slack >> 1;
+      var best = center, bestJ = Infinity;
+      for (var dist = 0; dist <= slack; dist++) {
+        var cands = [center - dist, center + dist];
+        for (var ci = 0; ci < cands.length; ci++) {
+          var cand = cands[ci]; if (cand < 0 || cand > slack) continue;
+          var lost = 1 - (pref[cand + winH] - pref[cand]) / tot;
+          var cd = slack > 0 ? Math.abs(cand - center) / (slack / 2) : 0;
+          var j = lost + 0.03 * cd * cd;
+          if (j < bestJ) { bestJ = j; best = cand; }
+        }
+      }
+      var fy = Math.min(85, Math.max(15, ((best + winH / 2) / TH) * 100));
+      heroFocalCache[url] = fy; apply(fy);
+    } catch (e) {}
+  };
+  probe.src = url;
+}
 function homeCard(opts){
   var b = document.createElement('button'); b.className = 'card'; b.setAttribute('data-nav', 'card');
   b.style.setProperty('--i', document.querySelectorAll('#home .card').length);
   if (opts.hero) b.classList.add('hero');
   if (opts.liked) { var d = document.createElement('div'); d.className = 'cimg cimg-liked'; d.textContent = '♪'; b.appendChild(d); }
-  else if (opts.img) { var im = document.createElement('img'); im.alt = ''; im.decoding = 'async'; im.loading = 'lazy'; im.fetchPriority = 'low'; im.onerror = function(){ im.style.display = 'none'; }; im.src = opts.img; b.appendChild(im); }
+  else if (opts.img) { var im = document.createElement('img'); im.alt = ''; im.decoding = 'async'; im.loading = 'lazy'; im.fetchPriority = 'low'; im.onerror = function(){ im.style.display = 'none'; }; im.src = opts.img; b.appendChild(im); if (opts.hero) heroFocal(opts.img, im); }
   else { var d2 = document.createElement('div'); d2.className = 'cimg'; b.appendChild(d2); }
   var nm = document.createElement('div'); nm.className = 'cname'; nm.textContent = opts.name || ''; b.appendChild(nm);
   var sb = document.createElement('div'); sb.className = 'csub'; sb.textContent = opts.sub || ''; b.appendChild(sb);
@@ -4025,7 +4078,7 @@ function renderHomeCards(){
   pc.appendChild(homeCard({ name: 'Me gusta', sub: 'Canciones guardadas', liked: true, onclick: function(){ openLikedView(); } }));
   (homeCache.playlists || []).slice(0, 12).forEach(function(pl, pidx){
     if (!pl || !pl.id) return;
-    pc.appendChild(homeCard({ name: pl.name, sub: (pl.tracks && pl.tracks.total != null ? pl.tracks.total + ' canciones' : ''), img: pickImg(pl.images, 300), hero: pidx === 0, onclick: function(){ openPlaylistView(pl); } }));
+    pc.appendChild(homeCard({ name: pl.name, sub: (pl.tracks && pl.tracks.total != null ? pl.tracks.total + ' canciones' : ''), img: pickImg(pl.images, 640), hero: pidx === 0, onclick: function(){ openPlaylistView(pl); } }));
   });
 }
 function openPlaylistView(pl){

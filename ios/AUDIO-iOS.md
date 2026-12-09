@@ -441,3 +441,49 @@ comandos y reintento tras 404), B1/B2/B4–B7/B9.
   Lock va directo a `AVPlayer.seek` sin pasar por JS; duración nativa
   desde el ítem y `publish()` tras seek; clave de `pushMedia` con id de
   pista; el elemento JS se pausa al entrar en local.
+
+## 9. Smart-crop v6 con Vision, B estático y Lock comunicado
+
+- **Señales Vision ampliadas** (auditoría de señales): texto con
+  `VNRecognizeTextRequest` Rev3 `.accurate` (caja de observación, confianza
+  ≥0.3, suelo `min(.95, .45+1.5√area)`) y cuerpos con
+  `VNDetectHumanRectanglesRequest` Rev2 `upperBodyOnly` (suelo 0.80, bajo
+  el de caras 0.85), además de saliency+objectness+caras existentes.
+  La máscara de instancia se **descartó**: cara, sin API de caja, falla en
+  simulador y envenena el `perform` compartido.
+- **Decisión memoizada** por hash de miniatura + aspecto destino
+  (`cropCache`): JPEG, clips y previews comparten un solo análisis.
+  Clamp por caja *dentro* de `pickAxis` (penalización por violación de
+  cajas de caras/texto/cuerpos que caben en la ventana) con la pérdida
+  recalculada sobre el candidato elegido — corrige también la
+  inconsistencia previa de umbrales pre-clamp.
+- **B estático**: sin zoom ni cruce de brillo (frames idénticos); el
+  fallback a entera en modo B va en neutro (sin paleta ni oscurecido).
+  Calidad: JPEG alto 0.90, bitrate alto 5 Mbps, interpolación alta también
+  al normalizar, lienzo 720×960 (la fuente Spotify es 640 px: más píxeles
+  no inventan detalle). Versión de ficheros v6 (`_3x4v6a/b`, `_tallA6/B6`).
+- **Guarda de background para la GPU**: flag de ciclo de vida
+  (`ArtworkComposer.isBackgrounded`); la generación se difiere entre
+  etapas si la app está en segundo plano y se re-dispara al volver; las
+  previews en background caen a la imagen plana en vez de componer.
+  `beginBackgroundTask` no protege la GPU (y la entitlement GPU de iOS 26
+  no existe en iPhone), por eso no se usa como escudo.
+- **Previews desde disco**: los handlers leen primero el `_tallA6/B6.jpg`
+  ya generado (sin recomponer); `animatedArtwork: nil` solo si faltan
+  ambos clips. Sin `_prev.jpg` nuevos: el tall ya era ese fichero.
+- **Lock comunicado**: handlers `mediaSession` registrados siempre en iOS
+  (idempotente, fuera de la creación del elemento), seek ±15 s desde
+  `details.seekOffset` (simétrico; en iOS desplazan a prev/next, es el
+  comportamiento del sistema), play/pause absolutos e idempotentes,
+  revalidación de dispositivo y reintento único tras 404 para
+  next/prev, cola nativa con timestamp (TTL 15 s), fin de tema local
+  reentregado al volver si el WebContent estaba suspendido, seek de
+  Lock offline directo a `AVPlayer.seek`, duración nativa desde el ítem
+  y `publish()` tras seek, clave de `pushMedia` con id de pista.
+- **Web**: portada local guardada a 640 px (antes 300) y hero a 640 px;
+  foco vertical calculado (`heroFocal`, Canvas 96 px con la misma
+  importancia, ventana 21:10 de menor pérdida) aplicado solo al hero —
+  el resto de superficies son 1:1→1:1 y no recortan — con compuertas
+  Tizen/lite/lowPower/oculto y caché por URL. Sin canal push nativo
+  nuevo: en iOS el hero usa el mismo analizador ligero (la nativa no
+  veía el hero, solo la portada que suena).

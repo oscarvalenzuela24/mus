@@ -159,6 +159,7 @@ final class LocalPlayer: NSObject {
         }
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
+            ArtworkComposer.setBackgrounded(true)
             if !self.webPlaying && self.currentFile.isEmpty { self.keepAlivePlayer?.pause(); return } // sin audio web ni local: no quedarse en segundo plano en silencio
             self.ensureKeepAlivePlayer()
             self.setKeepAlive(true)
@@ -166,6 +167,8 @@ final class LocalPlayer: NSObject {
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.interruptionActive = false // defensivo: un ended perdido no debe bloquear claim/sync para siempre
+            ArtworkComposer.setBackgrounded(false)
+            if self.artworkImage != nil { self.ensureTallJpeg(); self.ensureAnimatedClips() } // completar lo diferido en background
             if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
                 self.player.play()
             }
@@ -626,10 +629,11 @@ final class LocalPlayer: NSObject {
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
         let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v6b" : "v6a")"
         let fb = artFullBleed
+        let tjURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_tall\(fb ? "B6" : "A6").jpg")
         if !t.isEmpty && t != lastPrimaryTitle { primaryConfirmed = false }
         Task { @MainActor in
             m.title = t; m.artist = a; m.durationSec = dur; m.elapsedSec = el; m.timestamp = Date()
-            m.isPlaying = playing; m.artworkImage = img; m.artworkID = artID; m.artFullBleed = fb
+            m.isPlaying = playing; m.artworkImage = img; m.artworkID = artID; m.artFullBleed = fb; m.tallJpegURL = tjURL
             m.clipSquareURL = sq; m.clipTallURL = tall; m.animatedArtworkID = animID
         }
         if !t.isEmpty { requestPrimary27() }
@@ -788,6 +792,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func ensureTallJpeg(image img: UIImage, hash: String) {
+        if ArtworkComposer.isBackgrounded { return }
         let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B6" : "A6").jpg")
         if FileManager.default.fileExists(atPath: dest.path) { return }
         guard !tallJpegHashes.contains(hash) else { return }
@@ -819,8 +824,9 @@ final class LocalPlayer: NSObject {
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
         let tall = dir.appendingPathComponent(tallClipName(hash))
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
-        guard !generatingHashes.contains(hash), !prefetching.contains("clip-" + hash) else { return }
-        generatingHashes.insert(hash)
+        let gkey = "\(hash)|\(artFullBleed ? "b" : "a")"
+        guard !generatingHashes.contains(gkey), !prefetching.contains("clip-" + gkey) else { return }
+        generatingHashes.insert(gkey)
         let fb = artFullBleed
         Task.detached(priority: .medium) { [weak self] in
             ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir, fullBleed: fb) { [weak self] in
@@ -831,7 +837,7 @@ final class LocalPlayer: NSObject {
             }
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.generatingHashes.remove(hash)
+                self.generatingHashes.remove(gkey)
                 if Self.stableHash(self.coverRef) == hash { self.publish() }
             }
         }
@@ -888,12 +894,13 @@ final class LocalPlayer: NSObject {
         let tall = dir.appendingPathComponent(tallClipName(hash))
         ensureTallJpeg(image: image, hash: hash)
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
-        guard !generatingHashes.contains(hash), !prefetching.contains("clip-" + hash) else { return }
-        prefetching.insert("clip-" + hash)
+        let gkey = "\(hash)|\(artFullBleed ? "b" : "a")"
+        guard !generatingHashes.contains(gkey), !prefetching.contains("clip-" + gkey) else { return }
+        prefetching.insert("clip-" + gkey)
         let fb = artFullBleed
         artQueue.async { [weak self] in
             ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir, fullBleed: fb)
-            DispatchQueue.main.async { self?.prefetching.remove("clip-" + hash) }
+            DispatchQueue.main.async { self?.prefetching.remove("clip-" + gkey) }
         }
     }
 
@@ -918,7 +925,12 @@ final class LocalPlayer: NSObject {
                 let key = id as NSString
                 if let hit = Self.previewCache.object(forKey: key) { return hit }
                 let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
-                if let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fb),
+                if tall, let data = try? Data(contentsOf: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(fb ? "B6" : "A6").jpg")),
+                   let ui = UIImage(data: data) {
+                    Self.previewCache.setObject(ui, forKey: key)
+                    return ui
+                }
+                if !ArtworkComposer.isBackgrounded, let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fb),
                    let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square) {
                     Self.previewCache.setObject(f, forKey: key)
                     return f

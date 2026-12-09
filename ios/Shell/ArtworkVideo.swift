@@ -20,6 +20,18 @@ enum ArtworkComposer {
 
     struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage?; let fullBleed: Bool; let anchorX: CGFloat; let anchorY: CGFloat; let zoomFactor: CGFloat }
     private static let ci = CIContext()
+    /// Flag de ciclo de vida para no generar en segundo plano (GPU revocada mataria la app).
+    private static let bgLock = NSLock()
+    private static var _backgrounded = false
+    static var isBackgrounded: Bool { bgLock.lock(); defer { bgLock.unlock() }; return _backgrounded }
+    static func setBackgrounded(_ v: Bool) { bgLock.lock(); _backgrounded = v; bgLock.unlock() }
+    /// Decision de recorte memoizada por hash de la miniatura + modo: el mismo
+    /// bundle de Vision no se repite entre JPEG, clips y previews.
+    private static let cropCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 64
+        return c
+    }()
     private static let blurSigmas: [Double] = [3, 10, 24, 48]
     private static let blurBands: [(CGFloat, CGFloat)] = [(0.04, 0.28), (0.24, 0.52), (0.48, 0.78), (0.72, 1.0)]
 
@@ -105,7 +117,7 @@ enum ArtworkComposer {
     /// objectness 0.3, buferes 64/68px remuestreados a la rejilla), cajas
     /// salientes como suelo y caras como suelo alto con su union en X.
     /// nil si Vision falla: el llamador sigue con el mapa de gradiente.
-    private static func visionMaps(_ cg: CGImage, tw: Int, th: Int) -> (grid: [Float], faceUnionX: CGRect?)? {
+    private static func visionMaps(_ cg: CGImage, tw: Int, th: Int) -> (grid: [Float], boxesX: [CGRect])? {
         let src: CGImage
         let longest = max(CGFloat(max(1, cg.width)), CGFloat(max(1, cg.height)))
         if longest > 768 {
@@ -123,8 +135,15 @@ enum ArtworkComposer {
         obj.revision = VNGenerateObjectnessBasedSaliencyImageRequestRevision1
         let face = VNDetectFaceRectanglesRequest()
         if let rev = VNDetectFaceRectanglesRequest.supportedRevisions.max() { face.revision = rev }
+        let textReq = VNRecognizeTextRequest()
+        textReq.revision = VNRecognizeTextRequestRevision3
+        textReq.recognitionLevel = .accurate
+        textReq.usesLanguageCorrection = false
+        textReq.minimumTextHeight = 0.025
+        let human = VNDetectHumanRectanglesRequest()
+        human.revision = VNDetectHumanRectanglesRequestRevision2
         let handler = VNImageRequestHandler(cgImage: src, orientation: .up, options: [:])
-        do { try handler.perform([att, obj, face]) } catch { return nil }
+        do { try handler.perform([att, obj, face, textReq, human]) } catch { return nil }
         guard let ao = att.results?.first as? VNSaliencyImageObservation else { return nil }
         var grid = heatGrid(ao.pixelBuffer, tw: tw, th: th) ?? [Float](repeating: 0, count: tw * th)
         if let oo = obj.results?.first as? VNSaliencyImageObservation, let og = heatGrid(oo.pixelBuffer, tw: tw, th: th) {
@@ -140,15 +159,30 @@ enum ArtworkComposer {
         if let oo = obj.results?.first as? VNSaliencyImageObservation {
             for box in oo.salientObjects ?? [] { rasterize(box.boundingBox, 0.8 * Float(box.confidence)) }
         }
-        var union: CGRect? = nil
+        var boxes: [CGRect] = []
         for f in face.results ?? [] {
             let b = f.boundingBox
-            union = union?.union(b) ?? b
             let ex = max(0, b.minX - b.width * 0.25), ey = max(0, b.minY - b.height * 0.2)
             let e = CGRect(x: ex, y: ey, width: min(1 - ex, b.width * 1.5), height: min(1 - ey, b.height * 1.6))
             rasterize(e, 0.85)
+            boxes.append(e)
         }
-        return (grid, union)
+        for obs in textReq.results ?? [] {
+            guard let cand = try? obs.topCandidates(1).first, cand.confidence >= 0.3 else { continue }
+            let b = obs.boundingBox
+            let e = CGRect(x: max(0, b.minX - b.width * 0.06), y: max(0, b.minY - b.height * 0.06),
+                           width: min(1, b.width * 1.12), height: min(1, b.height * 1.12))
+            rasterize(e, min(0.95, 0.45 + 1.5 * sqrt(Float(b.width * b.height))))
+            boxes.append(e)
+        }
+        for h in human.results ?? [] {
+            let b = h.boundingBox
+            let e = CGRect(x: max(0, b.minX - b.width * 0.10), y: max(0, b.minY - b.height * 0.05),
+                           width: min(1, b.width * 1.2), height: min(1, b.height * 1.15))
+            rasterize(e, 0.80)
+            boxes.append(e)
+        }
+        return (grid, boxes)
     }
 
     private static func heatGrid(_ pb: CVPixelBuffer, tw: Int, th: Int) -> [Float]? {
@@ -196,6 +230,15 @@ enum ArtworkComposer {
             ys[y * TW + x] = v; mean += v
         } }
         mean /= Float(TW * TH)
+        var cropKeyStr = "\(TW)x\(TH)|\(Int(targetAspect * 1000))|"
+        for i in stride(from: 0, to: ys.count, by: 16) { cropKeyStr += String(min(15, Int(ys[i] * 16)), radix: 16) }
+        let cropKey = cropKeyStr as NSString
+        if let hit = cropCache.object(forKey: cropKey) {
+            let p = String(hit).split(separator: ",")
+            if p.count == 6, let oX = Double(p[0]), let oY = Double(p[1]), let axx = Double(p[2]), let ayy = Double(p[3]), let zz = Double(p[4]), let uf = Int(p[5]) {
+                return (offX: CGFloat(oX), offY: CGFloat(oY), ax: CGFloat(axx), ay: CGFloat(ayy), zoom: CGFloat(zz), useFull: uf == 1)
+            }
+        }
         var imp = [Float](repeating: 0, count: TW * TH)
         for y in 0..<TH { for x in 0..<TW {
             let i = y * TW + x
@@ -212,14 +255,14 @@ enum ArtworkComposer {
         var bl = [Float](repeating: 0, count: imp.count)
         for y in 0..<TH { for x in 0..<TW { var s: Float = 0; for d in -2...2 { s += tmp[min(TH - 1, max(0, y + d)) * TW + x] }; bl[y * TW + x] = s / 5 } }
         imp = bl
-        var faceUnionX: CGRect? = nil
+        var prioBoxesX: [CGRect] = []
         if let vm = visionMaps(cg, tw: TW, th: TH), let vMax = vm.grid.max(), vMax > 0, let gMax = imp.max(), gMax > 0 {
             for i in imp.indices { imp[i] = 0.65 * (vm.grid[i] / vMax) + 0.35 * (imp[i] / gMax) }
-            faceUnionX = vm.faceUnionX
+            prioBoxesX = vm.boxesX
         }
         let totalAll = imp.reduce(0, +)
         guard totalAll > 0.001 else { return centerDec }
-        func pickAxis(_ sums: [Float], _ n: Int, _ win: Int) -> (off: Int, lost: Float, lostCenter: Float, stripL: Float, stripR: Float) {
+        func pickAxis(_ sums: [Float], _ n: Int, _ win: Int, boxes: [(min: Float, max: Float)] = []) -> (off: Int, lost: Float, lostCenter: Float, stripL: Float, stripR: Float) {
             var pref = [Float](repeating: 0, count: n + 1)
             for i in 0..<n { pref[i + 1] = pref[i] + sums[i] }
             let tot = pref[n]
@@ -236,7 +279,11 @@ enum ArtworkComposer {
                     let eR = cand + win < n ? sums[cand + win] : 0
                     let boundary = avgCol > 0 ? ((eL + eR) / 2) / avgCol : 0
                     let cd = slack > 0 ? abs(Float(cand) - Float(center)) / (Float(slack) / 2) : 0
-                    let j = lostAt(cand) + 0.05 * boundary + 0.03 * cd * cd
+                    var viol = 0
+                    for bx in boxes where bx.max - bx.min <= Float(win) {
+                        if !(Float(cand) <= bx.min && Float(cand + win) >= bx.max) { viol += 1 }
+                    }
+                    let j = lostAt(cand) + 0.05 * boundary + 0.03 * cd * cd + Float(viol)
                     if j < bestJ { bestJ = j; best = cand }
                 }
             }
@@ -249,22 +296,16 @@ enum ArtworkComposer {
         let srcAspect = scw / sch
         let winW = targetAspect < srcAspect ? min(TW, max(8, Int((CGFloat(TH) * targetAspect).rounded()))) : TW
         let winH = targetAspect > srcAspect ? min(TH, max(8, Int((CGFloat(TW) / targetAspect).rounded()))) : TH
-        var axr = pickAxis(colSums, TW, winW)
-        let ayr = pickAxis(rowSums, TH, winH)
-        if let f = faceUnionX, winW < TW {
-            let winN = CGFloat(winW) / CGFloat(TW)
-            if f.width <= winN {
-                var offN = CGFloat(axr.off) / CGFloat(TW)
-                offN = min(max(offN, f.maxX - winN), f.minX)
-                offN = min(max(offN, 0), 1 - winN)
-                axr.off = Int((offN * CGFloat(TW)).rounded())
-            }
-        }
+        let axr = pickAxis(colSums, TW, winW, boxes: prioBoxesX.map { (min: Float(CGFloat($0.minX) * CGFloat(TW)), max: Float(CGFloat($0.maxX) * CGFloat(TW))) })
+        let ayr = pickAxis(rowSums, TH, winH, boxes: prioBoxesX.map { (min: Float(CGFloat($0.minY) * CGFloat(TH)), max: Float(CGFloat($0.maxY) * CGFloat(TH))) })
         let lostBest = max(axr.lost, ayr.lost)
         let lostCenter = max(axr.lostCenter, ayr.lostCenter)
         let bothRich = (axr.stripL > 0.08 && axr.stripR > 0.08) || (ayr.stripL > 0.08 && ayr.stripR > 0.08)
         let useFull = !(lostBest > 0.20 || (bothRich && lostBest > 0.12) || (lostCenter > 0.15 && lostBest > lostCenter - 0.02))
-        guard useFull else { return (centerDec.offX, centerDec.offY, 0.5, 0.5, 1, false) }
+        guard useFull else {
+            cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0", forKey: cropKey)
+            return (centerDec.offX, centerDec.offY, 0.5, 0.5, 1, false)
+        }
         var axv: CGFloat = 0.5
         if winW < TW {
             var s: Float = 0, t: Float = 0
@@ -299,7 +340,9 @@ enum ArtworkComposer {
         }
         if winW < TW { zoomF = min(zoomF, axisZoom(colSums, axr.off, winW)) }
         if winH < TH { zoomF = min(zoomF, axisZoom(rowSums, ayr.off, winH)) }
-        return (offX: CGFloat(axr.off) / CGFloat(TW) * scw, offY: CGFloat(ayr.off) / CGFloat(TH) * sch, ax: axv, ay: ayv, zoom: zoomF, useFull: true)
+        let result = (offX: CGFloat(axr.off) / CGFloat(TW) * scw, offY: CGFloat(ayr.off) / CGFloat(TH) * sch, ax: axv, ay: ayv, zoom: zoomF, useFull: true)
+        cropCache.setObject("\(result.offX),\(result.offY),\(result.ax),\(result.ay),\(result.zoom),1", forKey: cropKey)
+        return result
     }
 
     private static func blurred(_ img: CGImage, sigma: Double) -> CGImage? {
@@ -499,14 +542,17 @@ enum ArtworkComposer {
 
 enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, onTallDone: (() -> Void)? = nil) {
+        if ArtworkComposer.isBackgrounded { return }
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: fullBleed,
                out: dir.appendingPathComponent("art-\(hash)_3x4v6\(fullBleed ? "b" : "a").mp4"))
         onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
+        if ArtworkComposer.isBackgrounded { return }
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
                out: dir.appendingPathComponent("art-\(hash)_1x1v3.mp4"))
     }
 
     private static func render(image: UIImage, size: CGSize, mode: ArtworkMode, fullBleed: Bool = false, out: URL) {
+        if ArtworkComposer.isBackgrounded { return }
         let fm = FileManager.default
         if fm.fileExists(atPath: out.path) { return }
         guard let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall, fullBleed: fullBleed) else { return }

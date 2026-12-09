@@ -32,6 +32,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
     var clipTallURL: URL?
     var animatedArtworkID = ""
     var artFullBleed = false
+    var tallJpegURL: URL?
 
     /// Preview del arte animado ya compuesta: una vez por portada y variante
     /// (el sistema la pide varias veces y la composicion extendida es pesada).
@@ -42,9 +43,20 @@ final class NowPlayingModel: MediaSessionRepresentable {
         return c
     }()
 
-    nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String, fullBleed: Bool = false) -> Data {
+    nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String, fullBleed: Bool = false, tallJpegURL: URL? = nil) -> Data {
         let key = artID + (tall ? "|tall" : "|square")
         if let hit = previewCache.object(forKey: key as NSString) { return hit as Data }
+        if tall, let u = tallJpegURL, let data = try? Data(contentsOf: u), !data.isEmpty {
+            previewCache.setObject(data as NSData, forKey: key as NSString)
+            return data
+        }
+        if ArtworkComposer.isBackgrounded {
+            if let d = img.jpegData(compressionQuality: 0.85) {
+                previewCache.setObject(d as NSData, forKey: key as NSString)
+                return d
+            }
+            return transparentPNG
+        }
         let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
         guard img.size.width > 0, img.size.height > 0 else { return transparentPNG }
         // soft: false: en el primer fotograma la segunda variante no se ve.
@@ -70,6 +82,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
         let tall = clipTallURL
         let animID = animatedArtworkID.isEmpty ? "mus-anim-\(artID)" : animatedArtworkID
         let fb = artFullBleed
+        let tj = tallJpegURL
         return MusicContent(
             id: "mus-\(artID)-\(LocalPlayer.stableHash(title + "|" + artist))",
             songTitle: title,
@@ -85,12 +98,12 @@ final class NowPlayingModel: MediaSessionRepresentable {
                 // cachearia el placeholder bajo este artID para siempre).
                 throw NSError(domain: "mus", code: 2, userInfo: [NSLocalizedDescriptionKey: "arte aun no disponible"])
             },
-            animatedArtwork: AnimatedArtwork(
+            animatedArtwork: (sq == nil && tall == nil) ? nil : AnimatedArtwork(
                 id: animID,
                 supportedAspectRatios: [.tall, .square],
                 preview: { _, ratio in
                     if let img {
-                        return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall, artID: animID, fullBleed: fb))
+                        return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall, artID: animID, fullBleed: fb, tallJpegURL: tj))
                     }
                     return try ArtworkRepresentation(data: Self.transparentPNG)
                 },
