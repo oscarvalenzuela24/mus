@@ -986,9 +986,21 @@ async function loadLyrics(m, k, attempt){
   const pick1 = j => { if (!j) return null; if (!Array.isArray(j)) return j.syncedLyrics ? j : null; const c = j.filter(good);
     return c.sort((x, y) => Math.abs((x.duration||0)-d) - Math.abs((y.duration||0)-d))[0] || j.filter(r => r && r.syncedLyrics).sort((x, y) => Math.abs((x.duration||0)-d) - Math.abs((y.duration||0)-d))[0] || null; };
   const q0 = new URLSearchParams({ track_name:t, artist_name:a });
-  const jobs = [timed(B + 'get-cached?' + q, 4000), timed(B + 'get?' + q, 6000), timed(B + 'search?q=' + encodeURIComponent(t + ' ' + a), 8000)], res = [];
-  let net = 0, done = 0, saw429 = false;
-  const win = await new Promise(ok => jobs.forEach((p, i) => p.then(j => { res[i] = j; const r = pick1(j); if (r && !done) { done = 1; ok(r); } if (res.filter(x => x !== undefined).length + net === 3 && !done) ok(null); }, (e) => { net++; if (e && e.status === 429) { saw429 = true; window.__lrcBlockUntil = Date.now() + 30000; } if (res.filter(x => x !== undefined).length + net === 3 && !done) ok(null); })));
+  let net = 0, saw429 = false;
+  const res = [];
+  let win = null;
+  // En cascada, una peticion a la vez: las rafagas en paralelo provocaban 429 en LRCLIB
+  // y el cortacircuitos dejaba sin letra a las canciones siguientes. get-cached suele
+  // acertar en <0.5s y ahi se corta sin pedir mas.
+  const steps = [[B + 'get-cached?' + q, 4000], [B + 'get?' + q, 6000], [B + 'search?q=' + encodeURIComponent(t + ' ' + a), 8000]];
+  for (let si = 0; si < steps.length && !win; si++) {
+    let j = null;
+    try { j = await timed(steps[si][0], steps[si][1]); }
+    catch (e) { net++; if (e && e.status === 429) { saw429 = true; window.__lrcBlockUntil = Date.now() + 30000; } continue; }
+    if (j) res.push(j);
+    win = pick1(j);
+    if (k !== key) return;
+  }
   if (k !== key) return;
   if (win) { window.__lrcBlockUntil = 0; const v = { s: win.syncedLyrics }; mem[ck] = v;
     try { localStorage.setItem(ck, JSON.stringify(v));
