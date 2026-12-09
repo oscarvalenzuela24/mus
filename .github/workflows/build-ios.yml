@@ -47,7 +47,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Elegir Xcode (pin por runner: subir version = cambio revisado de este fichero)
+      - name: Elegir Xcode (pin por runner; subir version = cambio revisado de este fichero)
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: ${{ inputs.runner == 'macos-26' && '26.6.0' || '27.2.0' }}
