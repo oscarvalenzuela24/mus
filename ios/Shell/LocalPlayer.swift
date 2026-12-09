@@ -95,7 +95,7 @@ final class LocalPlayer: NSObject {
                     self.onLocalState?("\(self.isPlayingNow)|\(Int(self.elapsedNow() * 1000))|\(Int(d * 1000))|\(self.currentFile)")
                 }
             }
-            if self.readyNotified, !self.interruptionActive, let item = self.player.currentItem, item.status == .readyToPlay {
+            if self.readyNotified, !self.currentFile.isEmpty, !self.interruptionActive, let item = self.player.currentItem, item.status == .readyToPlay {
                 let actual = self.player.timeControlStatus == .playing
                 if actual != self.isPlayingNow { self.markPlaying(actual) }
             }
@@ -148,7 +148,7 @@ final class LocalPlayer: NSObject {
                 if opts.contains(.shouldResume), self.wasPlayingBeforeInterruption {
                     if self.currentFile.isEmpty {
                         // Lo que suena es Spotify dentro del WKWebView: reanudar es del JS.
-                        self.onMediaCommand?("play")
+                        self.onMediaCommand?("resume")
                     } else {
                         self.resume()
                     }
@@ -195,9 +195,15 @@ final class LocalPlayer: NSObject {
     private func claimAudioSession() {
         let now = Date()
         guard now.timeIntervalSince(lastClaimAt) > 10 else { return }
+        let s = AVAudioSession.sharedInstance()
+        // WebKit comparte la sesion: si ya esta como queremos, no la toques.
+        if s.category == .playback, s.mode == .default, s.categoryOptions.isEmpty {
+            lastClaimAt = now
+            return
+        }
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
-            try AVAudioSession.sharedInstance().setActive(true)
+            try s.setCategory(.playback, mode: .default, options: [])
+            try s.setActive(true)
             lastClaimAt = now
         } catch { return }
         session?.becomeActiveIfPossible(completion: nil)
@@ -229,6 +235,8 @@ final class LocalPlayer: NSObject {
             self.markPlaying(false)
             self.baseElapsed = 0
             self.currentFile = ""
+            self.readyNotified = false
+            self.player.replaceCurrentItem(with: nil)
             self.onEnded?()
         }
         localItemTokens.append(endedToken)

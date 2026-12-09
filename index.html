@@ -872,23 +872,6 @@ function norm(s){
 const artMem = {}, CV = [$('cvA'), $('cvB')];
 let cvOn = 0;
 let setCoverTok = 0;
-let ctxFilterCache = null;
-/* WebKit trae ctx.filter deshabilitado por defecto: la propiedad puede leerse
-   bien pero no renderizar. Se detecta dibujando y mirando pixeles (una vez). */
-function ctxFilterWorks(){
-  if (ctxFilterCache !== null) return ctxFilterCache;
-  try {
-    var c = document.createElement('canvas'); c.width = c.height = 24;
-    var x = c.getContext('2d');
-    x.filter = 'blur(4px)';
-    if (!x.filter || x.filter === 'none') { ctxFilterCache = false; return false; }
-    x.fillStyle = '#000'; x.fillRect(0, 0, 24, 24);
-    x.fillStyle = '#fff'; x.fillRect(11, 0, 2, 24);
-    var d = x.getImageData(9, 12, 1, 1).data;
-    ctxFilterCache = d[0] > 12; /* con blur real, lo blanco sangra al pixel vecino */
-  } catch (e) { ctxFilterCache = false; }
-  return ctxFilterCache;
-}
 function setCover(url){
   const myTok = ++setCoverTok;
   const im = CV[cvOn ^= 1], old = CV[cvOn ^ 1];
@@ -902,23 +885,36 @@ function setCover(url){
         var im2 = new Image(); im2.crossOrigin = 'anonymous';
         im2.onload = function(){
           try {
-            var c2 = document.createElement('canvas'); c2.width = 512; c2.height = 512;
-            var x2 = c2.getContext('2d');
-            var sc2 = Math.max(512 / im2.width, 512 / im2.height), w2 = im2.width * sc2, h2 = im2.height * sc2;
-            if (ctxFilterWorks()) {
-              x2.filter = 'blur(16px) saturate(1.7) brightness(.82)';
-              cb.style.filter = '';
-              x2.drawImage(im2, (512 - w2) / 2, (512 - h2) / 2, w2, h2);
-            } else {  // Sin ctx.filter real (WebKit): blur por reduccion a 28 y ampliacion suave
-              x2.drawImage(im2, (512 - w2) / 2, (512 - h2) / 2, w2, h2);
-              var t2 = document.createElement('canvas'); t2.width = t2.height = 28;
-              var tx = t2.getContext('2d'); tx.imageSmoothingEnabled = true; tx.imageSmoothingQuality = 'high';
-              tx.drawImage(c2, 0, 0, 28, 28);
-              x2.imageSmoothingEnabled = true; x2.imageSmoothingQuality = 'high';
-              x2.drawImage(t2, 0, 0, 512, 512);
-              cb.style.filter = 'saturate(1.7) brightness(.82)';
+            /* Paleta suave: 64x64 + tres pasadas de box blur. Un blur "normal" deja
+               legibles el logo y las letras del album (se ve sucio); esto deja solo
+               manchas de color continuas. Funciona igual en WebKit y Chromium. */
+            var S = 64, c2 = document.createElement('canvas'); c2.width = c2.height = S;
+            var x2 = c2.getContext('2d'); x2.imageSmoothingQuality = 'high';
+            var k2 = Math.max(S / im2.width, S / im2.height), w2 = im2.width * k2, h2 = im2.height * k2;
+            x2.drawImage(im2, (S - w2) / 2, (S - h2) / 2, w2, h2);
+            var id2 = x2.getImageData(0, 0, S, S), a2 = id2.data, tmp2 = new Uint8ClampedArray(a2.length), R = 7;
+            function boxPass(src, dst, horiz){
+              for (var yy = 0; yy < S; yy++) for (var xx = 0; xx < S; xx++) {
+                for (var ch = 0; ch < 3; ch++) {
+                  var sum = 0;
+                  for (var q = -R; q <= R; q++) {
+                    var px = horiz ? Math.min(S - 1, Math.max(0, xx + q)) : xx;
+                    var py = horiz ? yy : Math.min(S - 1, Math.max(0, yy + q));
+                    sum += src[(py * S + px) * 4 + ch];
+                  }
+                  dst[(yy * S + xx) * 4 + ch] = sum / (2 * R + 1);
+                }
+                dst[(yy * S + xx) * 4 + 3] = 255;
+              }
             }
-            doneCb(c2.toDataURL('image/jpeg', .85), false);
+            for (var it = 0; it < 3; it++) { boxPass(a2, tmp2, true); boxPass(tmp2, a2, false); }
+            for (var p2 = 0; p2 < a2.length; p2 += 4) {   // un poco mas de color
+              var lum = .299 * a2[p2] + .587 * a2[p2 + 1] + .114 * a2[p2 + 2];
+              for (var c3 = 0; c3 < 3; c3++) a2[p2 + c3] = Math.max(0, Math.min(255, (lum + (a2[p2 + c3] - lum) * 1.7) * .95));
+            }
+            x2.putImageData(id2, 0, 0);
+            cb.style.filter = 'none';
+            doneCb(c2.toDataURL('image/png'), false);
           } catch (e) { doneCb(String(url).replace(/"/g, ''), true); }
         };
         im2.onerror = function(){ doneCb(String(url).replace(/"/g, ''), true); };
@@ -1912,6 +1908,42 @@ function noDeviceToast(){
   if (localDeviceId) toast('Sin reproducción activa: pulsa «Reproducir en esta pantalla» o abre Spotify aquí', 4500, true);
   else toast('Sin dispositivo Spotify: abre Spotify en este equipo o en otro', 4500, true);
 }
+/* Al volver del segundo plano el WebView puede haber perdido su dispositivo Connect:
+   Spotify devuelve 404 y la musica no reanuda. Reconecta el SDK y, si sonaba, retoma
+   la cancion donde estaba. Solo actua si de verdad era la pantalla local. */
+function waitReady(ms){ return new Promise(function(res){ var t0 = Date.now();
+  (function wk(){ if (sdkReady && localDeviceId) return res(true); if (Date.now() - t0 > ms) return res(false); setTimeout(wk, 250); })(); }); }
+function recoverLocal(){
+  if (window.__recovering || !sdkPlayer || !isLogged()) return Promise.resolve(false);
+  window.__recovering = true;
+  var wasPlaying = !!(M && M.playing), pos = M ? Math.round(now()) : 0, id = M && M.id;
+  return sdkPlayer.getCurrentState().catch(function(){ return null; }).then(function(st){
+    return spotifyApi('/me/player/devices').then(function(r){
+      var alive = r.status === 200 && r.json && (r.json.devices || []).some(function(d){ return d.id === localDeviceId; });
+      if (alive && st) { if (st.paused && wasPlaying) { try { sdkPlayer.resume(); } catch (e) {} } return true; }
+      localDeviceId = ''; localActive = false; sdkReady = false; updateLocalBtn();
+      try { sdkPlayer.disconnect(); } catch (e) {}
+      return new Promise(function(res){ setTimeout(res, 500); }).then(function(){
+        try { sdkPlayer.connect(); } catch (e) {}
+        return waitReady(10000);
+      }).then(function(ok){
+        if (!ok || !wasPlaying) return ok;
+        activateSdk();
+        return spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId),
+          { method: 'PUT', json: id ? { uris: ['spotify:track:' + id], position_ms: pos } : undefined })
+          .then(function(r2){ localActive = r2.status < 300; return localActive; });
+      });
+    });
+  }).catch(function(){ return false; })
+    .then(function(v){ window.__recovering = false; pollSoon(); return v; });
+}
+function on404(){ recoverLocal().then(function(ok){ if (!ok) noDeviceToast(); }); }
+window.__musForeground = function(){
+  try { pollSoon(); } catch (e) {}
+  var wasLocal = false;
+  try { wasLocal = !!window.__musWasLocal; window.__musWasLocal = false; } catch (e) {}
+  if (wasLocal) { try { recoverLocal(); } catch (e) {} }
+};
 function spotifyControl(role, v){
   if (!isLogged()) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return false; }
   /* Capturar la intención AHORA, síncrono: el handler del botón voltea M.playing
@@ -1956,20 +1988,20 @@ function spotifyControl(role, v){
     spotifyToken(false).then(function(){
       if (role === 'seek') {
         return spotifyApi('/me/player/seek?position_ms=' + Math.max(0, Math.round(v * 1000)) + devQ('&'), { method: 'PUT' })
-          .then(function(r){ if (r.status === 404) noDeviceToast(); pollSoon(); });
+          .then(function(r){ if (r.status === 404) on404(); pollSoon(); });
       }
       if (role === 'prev' || role === 'next') {
         return spotifyApi('/me/player/' + (role === 'prev' ? 'previous' : 'next') + devQ('?'), { method: 'POST' })
-          .then(function(r){ if (r.status === 404) noDeviceToast(); else pollSoon(); });
+          .then(function(r){ if (r.status === 404) on404(); else pollSoon(); });
       }
       if (role === 'toggle') {
         if (hasTitle && wasPlaying) {
           return spotifyApi('/me/player/pause' + devQ('?'), { method: 'PUT' }).then(function(r){
-            if (r.status === 404) noDeviceToast(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); pollSoon(); });
+            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); pollSoon(); });
         }
         if (hasTitle) {
           return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }).then(function(r){
-            if (r.status === 404) noDeviceToast(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); pollSoon(); });
+            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); pollSoon(); });
         }
         /* Nada sonando en ningún lado: arrancar aquí (SDK local o app oficial de este equipo) */
         return startSomewhere().then(function(ok){ if (!ok) noDeviceToast(); pollSoon(); });
@@ -2556,7 +2588,7 @@ document.addEventListener('visibilitychange', function(){
   for (var k in pageCache) delete pageCache[k];
   try { measure(); } catch (e) {}
   try { pollSoon(); } catch (e) {}
-  if (window.__musWasLocal) { window.__musWasLocal = false; try { if (sdkReady && localDeviceId && !localActive) transferLocal(); } catch (e) {} }
+  try { window.__musForeground(); } catch (e) {}
 });
 async function fetchPaged(pathBase, maxPages){
   var cacheKey = pathBase + '|' + maxPages;
@@ -3275,6 +3307,7 @@ window.__mediaCommand = function(cmd){
   if (cmd === 'togglePlayPause') { $('play').click(); }
   else if (cmd === 'play') { if (M && !M.playing) $('play').click(); }
   else if (cmd === 'pause') { if (M && M.playing) $('play').click(); }
+  else if (cmd === 'resume') { recoverLocal(); }
   else if (cmd === 'next') $('next').click();
   else if (cmd === 'prev') $('prev').click();
   else if (cmd.indexOf('seek:') === 0) seekTo(parseInt(cmd.slice(5), 10) || 0);

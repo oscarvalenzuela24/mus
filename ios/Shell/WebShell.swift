@@ -189,6 +189,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             WKUserScript(source: bridgeShim, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController.add(self, name: "musBridge")
 
+        // Al volver a primer plano, avisar al JS: puede haber perdido el
+        // dispositivo Connect (404) y necesita reconectar/reanudar.
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
+        }
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
