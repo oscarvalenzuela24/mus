@@ -573,10 +573,6 @@ html.tv.keynav button.focused, html.tv.keynav #cover.focused { animation: none; 
 html.max #cover .cv.on { animation: coverZoom 36s ease-in-out infinite alternate; will-change: transform; }
 @keyframes coverZoom { from { transform: scale(1.02); } to { transform: scale(1.1); } }
 html.rich #fill, html.med #fill { box-shadow: 0 0 calc(12px * var(--u)) var(--edge-glow, rgba(255,255,255,.35)); background: linear-gradient(90deg, var(--edge, #fff), #fff); }
-html.rich .l.on, html.med .l.on { background-image: linear-gradient(90deg, #fff var(--lp, 100%), rgba(255,255,255,.45) var(--lp, 100%)); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; text-shadow: none; }
-html.rich .l.split.on, html.med .l.split.on { background-image: none; }
-html.rich .l.split .lr, html.med .l.split .lr { background-image: linear-gradient(90deg, #fff var(--lp, 100%), rgba(255,255,255,.45) var(--lp, 100%)); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
-.l .lr { display: block; }
 html.max #cover::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: linear-gradient(115deg, transparent 30%, rgba(255,255,255,.13) 48%, transparent 62%); animation: sheen 7s ease-in-out infinite alternate; pointer-events: none; }
 @keyframes sheen { from { transform: translateX(-60%); } to { transform: translateX(60%); } }
 </style>
@@ -998,27 +994,6 @@ async function loadLyrics(m, k, attempt){
 }
 const W = LITE ? 6 : 8;
 function indexAt(t){ let a = 0, b = L.length; while (a < b) { const m = (a+b)>>1; L[m].t <= t + TICK + 100 ? a = m+1 : b = m; } return a-1; }
-function splitRows(el){
-  if (el.dataset.rows != null) return;
-  var node = el.firstChild;
-  if (!node || node.nodeType !== 3 || !node.nodeValue) { el.dataset.rows = '1'; return; }
-  try {
-    var txt = node.nodeValue, range = document.createRange(), rows = [], cur = '', lastTop = null;
-    for (var i = 0; i < txt.length; i++) {
-      range.setStart(node, i); range.setEnd(node, i + 1);
-      var top = Math.round(range.getBoundingClientRect().top);
-      if (lastTop !== null && Math.abs(top - lastTop) > 2) { rows.push(cur); cur = ''; }
-      cur += txt.charAt(i); lastTop = top;
-    }
-    rows.push(cur);
-    el.dataset.rows = String(rows.length);
-    if (rows.length > 1) {
-      el.classList.add('split');
-      el.textContent = '';
-      rows.forEach(function(r){ var sp = document.createElement('span'); sp.className = 'lr'; sp.textContent = r.replace(/\s+$/, ''); el.appendChild(sp); });
-    }
-  } catch (e) { el.dataset.rows = '1'; }
-}
 function setActive(i){
   const lo = Math.max(0, Math.min(i, idx) - W), hi = Math.min(els.length - 1, Math.max(i, idx) + W); idx = i;
   const past = [.40, .26, .16], future = [.60, .40, .25];
@@ -1033,7 +1008,6 @@ function setActive(i){
     }
     e.style.filter = b > .1 ? 'blur(' + b.toFixed(2) + 'px)' : '';
   }
-  if (i >= 0 && els[i] && !plain) splitRows(els[i]);
   place();
 }
 
@@ -1439,22 +1413,7 @@ function tickLoop() {
       if (L.length && !plain) {
         const li = indexAt(t);
         if (li !== idx) setActive(li);
-        if (idx >= 0 && els[idx]) {
-          const lt = L[idx].t, nt = (idx + 1 < L.length) ? L[idx + 1].t : (M.dur || lt + 1000);
-          const pct = nt > lt ? Math.max(0, Math.min(100, (t - lt) / (nt - lt) * 100)) : 100;
-          const elx = els[idx];
-          if (elx.dataset.rows && +elx.dataset.rows > 1) {
-            // Linea con dos renglones: el relleno va uno y luego el otro, no los dos juntos
-            const R = +elx.dataset.rows, kids = elx.children, units = pct / 100 * R;
-            for (let r2 = 0; r2 < kids.length; r2++) {
-              const lp2 = Math.round(Math.max(0, Math.min(1, units - r2)) * 100);
-              if (kids[r2].dataset.lp !== String(lp2)) { kids[r2].dataset.lp = String(lp2); kids[r2].style.setProperty('--lp', lp2 + '%'); }
-            }
-          } else {
-            const pctR = Math.round(pct);
-            if (elx.dataset.lp !== String(pctR)) { elx.dataset.lp = String(pctR); elx.style.setProperty('--lp', pctR + '%'); }
-          }
-        }
+        /* Sin relleno karaoke por linea (lag): la activa se marca por brillo/escala en setActive */
       }
     }
   }
