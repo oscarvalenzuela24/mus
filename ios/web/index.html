@@ -1511,7 +1511,7 @@ function renderDbg(){
     '\nusando: prev=' + (found.prev||SC.prev) + ' toggle=' + (found.toggle||SC.toggle) + ' next=' + (found.next||SC.next) + ' seek=' + (found.seek||SC.seek) +
     '\nletras: ' + (plain ? 'planas' : L.length ? 'sincronizadas' : 'sin letras') + ' · idx ' + idx + ' · push ' + (pushedLyr ? (kEq(pushedLyr.key, key) ? 'sí' : 'otra') : 'no') +
     '\nlatencia: botón→título ' + (T.sw != null ? T.sw + ' ms' : '–') + ' · letras ' + (T.ly != null ? T.ly + ' ms' : '–') + ' · carátula ' + (T.art != null ? T.art + ' ms' : '–') +
-    '\nmedia: ' + JSON.stringify(s.media, (k,v) => typeof v === 'string' && v.length > 80 ? v.slice(0,50) + '…(' + v.length + ')' : v, 1) + '\npc: ' + JSON.stringify(s.pc, (k, v) => typeof v === 'string' && v.length > 60 ? v.slice(0, 40) + '…' : v).slice(0, 700) + '\ncarátula:\n' + artLog.join('\n');
+    '\nmedia: ' + JSON.stringify(s.media, (k,v) => typeof v === 'string' && v.length > 80 ? v.slice(0,50) + '…(' + v.length + ')' : v, 1) + '\npc: ' + JSON.stringify(s.pc, (k, v) => typeof v === 'string' && v.length > 60 ? v.slice(0, 40) + '…' : v).slice(0, 700) + '\n429: ' + ((window.__last429) || 'ninguno') + '\nAPI (últimos errores): ' + ((window.__apiLog || []).slice(-6).join(' · ') || 'ninguno') + '\ncarátula:\n' + artLog.join('\n');
 }
 /* ===== Spotify: PKCE + Web API + Web Playback SDK (audio en ESTE equipo) =====
    CONFIG: pega tu Client ID de developer.spotify.com/dashboard (con PKCE no se usa Client Secret).
@@ -1765,6 +1765,10 @@ window.__spotifyCode = function(code, stateBack){
   spotifyExchange(code, stateBack || null);
 };
 function spotifyApi(path, opts){ return spotifyApiReq(path, opts || {}, 0); }
+window.__apiLog = [];
+function logApi(status, path){
+  try { var lg = window.__apiLog; lg.push(status + ' ' + path); if (lg.length > 12) lg.shift(); } catch (e) {}
+}
 function spotifyApiReq(path, opts, tries){
   if (tries === 0 && SP.backoffUntil > Date.now() && (opts.method || 'GET') === 'GET') return Promise.resolve({ status: 429, json: null });
   return spotifyToken(false).then(function(token){
@@ -1785,18 +1789,21 @@ function spotifyApiReq(path, opts, tries){
       if (r.status === 429) {
         var ra = parseInt(r.headers.get('Retry-After') || '5', 10) || 5;
         SP.backoffUntil = Date.now() + ra * 1000;
+        try { window.__last429 = path + ' · ' + ra + 's · ' + new Date().toLocaleTimeString(); } catch (e) {}
+        logApi('429', path);
         /* Un 429 en un play/next no debe perder la acción: se reintenta UNA vez
            tras el Retry-After (los GET se frenan con el backoff global). */
-        if (tries < 1) {
+        if (tries < 1 && ra <= 8) {
           toast('Spotify pide esperar ' + ra + ' s', 2500, true);
           return new Promise(function(res){ setTimeout(res, Math.min(ra, 8) * 1000); })
             .then(function(){ return spotifyApiReq(path, opts, tries + 1); });
         }
         toast('Spotify pide esperar ' + ra + ' s', 3500, true);
       }
+      if (r.status >= 300) logApi(r.status, path);
       if (r.status === 204) return { status: 204, json: null };
       return r.json().catch(function(){ return null; }).then(function(j){ return { status: r.status, json: j }; });
-    });
+    }).catch(function(e){ logApi('red', path); throw e; });
   });
 }
 /* --- Paleta real desde la carátula de Spotify (i.scdn.co permite CORS) --- */
@@ -1941,7 +1948,12 @@ function recoverLocal(force){
   return sdkPlayer.getCurrentState().catch(function(){ return null; }).then(function(st){
     return spotifyApi('/me/player/devices').then(function(r){
       var alive = r.status === 200 && r.json && (r.json.devices || []).some(function(d){ return d.id === localDeviceId; });
-      if (alive && st) { if (st.paused && wasPlaying) { try { sdkPlayer.resume(); } catch (e) {} } return true; }
+      if (alive) {
+        // Existe: no reconectar (sin estado de reproducción st suele ser null y
+        // reconectar dejaba el dispositivo "no reconocido" hasta 10 s).
+        if (st && st.paused && wasPlaying) { try { sdkPlayer.resume(); } catch (e) {} }
+        return true;
+      }
       localDeviceId = ''; localActive = false; sdkReady = false; updateLocalBtn();
       try { sdkPlayer.disconnect(); } catch (e) {}
       return new Promise(function(res){ setTimeout(res, 500); }).then(function(){
