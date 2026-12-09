@@ -1663,6 +1663,7 @@ function forceRelogin(bypassDefer){
   tokenFails = 0;
   if (!bypassDefer && M && M.playing) { window.__pendingRelogin = true; return; }
   window.__pendingRelogin = false;
+  try { Object.keys(favs).forEach(function(x){ delete favs[x]; }); } catch (e) {}
   try { if (panelOpen) setPanelOpen(false); } catch (e) {}
   try { if (homeOpen) setHomeOpen(false); } catch (e) {}
   try { if (sdkPlayer && sdkPlayer.disconnect) sdkPlayer.disconnect(); } catch (e) {}
@@ -1978,7 +1979,7 @@ function recoverLocal(force){
   }).catch(function(){ return false; })
     .then(function(v){ window.__recovering = false; pollSoon(); return v; });
 }
-function on404(){ recoverLocal().then(function(ok){ if (!ok) noDeviceToast(); }); }
+function on404(){ if (SP.backoffUntil > Date.now()) return; recoverLocal().then(function(ok){ if (!ok) noDeviceToast(); }); }
 window.__musForeground = function(){
   try { pollSoon(); } catch (e) {}
   var wasLocal = false;
@@ -3458,6 +3459,7 @@ async function renderDevices(){
   focusFirstRow();
 }
 function logoutSpotify(){
+  try { Object.keys(favs).forEach(function(x){ delete favs[x]; }); } catch (e) {}
   try { if (sdkPlayer && sdkPlayer.disconnect) sdkPlayer.disconnect(); } catch (e) {}
   sdkPlayer = null; sdkReady = false; localDeviceId = ''; localActive = false; extDevice = null;
   clearTimeout(pollTimer);
