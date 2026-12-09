@@ -2158,6 +2158,23 @@ function ensureSilentLoop(){
     if (a.paused) { var pr = a.play(); if (pr && pr.catch) pr.catch(function(){}); }
   } catch (e) {}
 }
+/* Mismo djb2 que Swift stableHash (URLs ASCII): localiza el JPEG vertical
+   art-<hash>_tall.jpg que genera el shell para ofrecerlo como artwork alto
+   (720x960, fade extendido) en la metadata de WebKit. */
+function musDjb2(s){ var h = 5381n; var m = (1n << 64n) - 1n; for (var i = 0; i < s.length; i++) { h = (((h << 5n) + h) + BigInt(s.charCodeAt(i))) & m; } return h.toString(16); }
+function probeTallArt(cover){
+  if (!window.__musIOS || !cover) return;
+  window.__tallArtOk = window.__tallArtOk || {}; window.__tallProbing = window.__tallProbing || {};
+  if (window.__tallArtOk[cover] || window.__tallProbing[cover]) return;
+  window.__tallProbing[cover] = 1;
+  var tries = 0;
+  (function probe(){
+    var im = new Image();
+    im.onload = function(){ window.__tallArtOk[cover] = 1; mediaEpoch++; };
+    im.onerror = function(){ if (++tries < 10) setTimeout(probe, 1200); };
+    im.src = ORIGIN + '/local/art-' + musDjb2(cover) + '_tall.jpg?t=' + tries;
+  })();
+}
 function transferLocal(){
   if (!localDeviceId) { toast('Este equipo aún no puede reproducir localmente (' + sdkState + ')', 4500, true); return Promise.resolve(false); }
   try { ensureSilentLoop(); } catch (e) {}
@@ -3541,11 +3558,17 @@ function pushMedia(){
         navigator.mediaSession.playbackState = M.playing ? 'playing' : 'paused';
         navigator.mediaSession.metadata = new MediaMetadata({
           title: M.title, artist: M.artist || '', album: '',
-          artwork: M.coverUrl ? [512].map(function(sz){ return { src: M.coverUrl, sizes: sz + 'x' + sz, type: 'image/jpeg' }; }) : []
+          artwork: (function(){
+            var arts = [];
+            if (M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl]) arts.push({ src: ORIGIN + '/local/art-' + musDjb2(M.coverUrl) + '_tall.jpg', sizes: '720x960', type: 'image/jpeg' });
+            if (M.coverUrl) arts.push({ src: M.coverUrl, sizes: '512x512', type: 'image/jpeg' });
+            return arts;
+          })()
         });
         try { if (navigator.mediaSession.setPositionState) navigator.mediaSession.setPositionState({ duration: (M.dur || 0) / 1000, playbackRate: M.playing ? 1 : 0, position: Math.max(0, now() / 1000) }); } catch (e) {}
       }
     } catch (e) {}
+    try { probeTallArt(M.coverUrl); } catch (e) {}
     var edge = '';
     try { edge = getComputedStyle(document.documentElement).getPropertyValue('--edge').trim(); } catch (e) {}
     if (hasNative) { try { NativeBridge.setMediaInfo(M.title, M.artist || '', M.coverUrl || '', Math.round(M.dur || 0), M.playing ? 1 : 0, Math.round(now()), edge); } catch (e) {} }

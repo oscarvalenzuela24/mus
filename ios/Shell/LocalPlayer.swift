@@ -38,6 +38,7 @@ final class LocalPlayer: NSObject {
     private var durationSec: TimeInterval = 0
     private var artworkImage: UIImage?
     private var generatingHashes = Set<String>()
+    private var tallJpegHashes = Set<String>()
     private var animCache: [String: AnyObject] = [:]
     private var prefetching = Set<String>()
     private let artQueue = DispatchQueue(label: "mus.artclips", qos: .utility)
@@ -737,11 +738,32 @@ final class LocalPlayer: NSObject {
         }
     }
 
+    /// JPEG vertical 720x960 (primer fotograma del clip 3:4: fade extendido
+    /// detallado) en musDir como art-<hash>_tall.jpg: el JS lo ofrece como
+    /// artwork alto de la metadata WebKit (la sesion que hoy manda en el Lock).
+    private func ensureTallJpeg() {
+        guard let img = artworkImage, !coverRef.isEmpty else { return }
+        let hash = Self.stableHash(coverRef)
+        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall.jpg")
+        if FileManager.default.fileExists(atPath: dest.path) { return }
+        guard !tallJpegHashes.contains(hash) else { return }
+        tallJpegHashes.insert(hash)
+        Task.detached(priority: .utility) { [weak self] in
+            if let L = ArtworkComposer.layers(for: img, size: CGSize(width: 720, height: 960), soft: false),
+               let frame = ArtworkComposer.firstFrame(L, size: CGSize(width: 720, height: 960), mode: .tall),
+               let data = frame.jpegData(compressionQuality: 0.85) {
+                try? data.write(to: dest, options: .atomic)
+            }
+            await MainActor.run { [weak self] in self?.tallJpegHashes.remove(hash) }
+        }
+    }
+
     /// Genera (una vez por portada, en segundo plano) los clips 1:1 y 3:4 del
     /// arte animado de iOS 26+ y republica el Now Playing si sigue esta pista.
     private func ensureAnimatedClips() {
         guard #available(iOS 26.0, *), let img = artworkImage, !coverRef.isEmpty else { return }
         let hash = Self.stableHash(coverRef)
+        ensureTallJpeg()
         let dir = MusSchemeHandler.musDir
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
         let tall = dir.appendingPathComponent("art-\(hash)_3x4v3.mp4")

@@ -120,6 +120,15 @@ para que los controles del Lock sigan mandando. Mismo WebContent: no debe
 interrumpir al SDK como hacía un `AVPlayer`. Pendiente en el iPhone: que
 pinte, que el audio siga en bloqueo y que los controles respondan.
 
+**Resultado:** la sesión de la página ya pinta título/artista/carátula/
+duración y los controles funcionan en bloqueo, pero la carátula no se
+expande (es la imagen cuadrada de la metadata). Experimento siguiente:
+ofrecer además el JPEG vertical 720×960 con fade extendido
+(`art-<hash>_tall.jpg`, primer fotograma del clip 3:4 generado por Swift y
+servido por el servidor local; el JS replica el djb2 de `stableHash` y
+sondea el fichero antes de añadirlo al artwork). IPA anterior respaldado
+como `mus-unsigned-planB-funciona.ipa` por si hubiera regresión.
+
 Si aun así se pausa: revisar `keep=` en el debug (`Now Playing iOS`):
 `keep=2` = looper sonando, `keep=0` = pausado, `keep=1` = esperando; y si la
 pausa es al instante de bloquear o tras unos segundos (separa suspensión del
