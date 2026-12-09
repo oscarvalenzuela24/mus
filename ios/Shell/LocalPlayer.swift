@@ -677,7 +677,7 @@ final class LocalPlayer: NSObject {
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
             if !currentFile.isEmpty {
                 syncModel27(m)
-            } else if !title.isEmpty, m.title != title {
+            } else if !title.isEmpty {
                 let t = title
                 Task { @MainActor in
                     if m.title != t { m.title = ""; m.artist = ""; m.isPlaying = false; m.artworkImage = nil; m.clipSquareURL = nil; m.clipTallURL = nil; m.animatedArtworkID = ""; m.durationSec = 0; m.elapsedSec = 0; m.artworkID = "mus-art"; m.artFullBleed = false; m.tallJpegURL = nil }
