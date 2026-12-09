@@ -2974,7 +2974,10 @@ async function saveCoverForTrack(t, base){
     var b64 = String(dataUrl).split(',')[1] || '';
     if (!b64) return '';
     var fname = base + '.jpg';
-    return NativeBridge.saveFile(fname, b64) ? fname : '';
+    if (!NativeBridge.saveFile(fname, b64)) return '';
+    // Modo offline: deja tambien el clip animado del Lock listo desde la descarga.
+    try { if (NativeBridge.prepareArtwork) NativeBridge.prepareArtwork(ORIGIN + '/local/' + encodeURIComponent(fname)); } catch (e) {}
+    return fname;
   } catch (e) { return ''; }
 }
 async function downloadAudioFor(tracks){

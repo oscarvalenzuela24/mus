@@ -575,6 +575,22 @@ final class LocalPlayer: NSObject {
         }
     }
 
+    /// Preview del Lock ya compuesta (pesada): una por portada y variante.
+    private static let previewCache = NSCache<NSString, UIImage>()
+
+    /// Genera los clips del Lock para una portada descargada (modo offline):
+    /// se llama al terminar la descarga y al reproducirla ya estan listos.
+    func prepareArtwork(cover: String) {
+        guard #available(iOS 26.0, *), !cover.isEmpty else { return }
+        var name = cover
+        if let u = URL(string: cover), u.path.hasPrefix("/local/") {
+            name = String(u.path.dropFirst("/local/".count))
+        }
+        guard let safe = MusSchemeHandler.safeName(name),
+              let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(safe).path) else { return }
+        generateClipsDetached(image: img, hash: Self.stableHash(cover))
+    }
+
     private func generateClipsDetached(image: UIImage, hash: String) {
         let dir = MusSchemeHandler.musDir
         let sq = dir.appendingPathComponent("art-\(hash)_1x1.mp4")
@@ -602,9 +618,16 @@ final class LocalPlayer: NSObject {
         let img = artworkImage, tall = variant == "3x4"
         let a = MPMediaItemAnimatedArtwork(artworkID: id,
             previewImageRequestHandler: { @Sendable _ in
+                // La composicion extendida es pesada: se calcula UNA vez por portada
+                // y variante (el sistema pide la preview varias veces).
+                let key = id as NSString
+                if let hit = Self.previewCache.object(forKey: key) { return hit }
                 let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
-                if let L = ArtworkComposer.layers(for: img, size: size),
-                   let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square) { return f }
+                if let L = ArtworkComposer.layers(for: img, size: size, soft: false),
+                   let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square) {
+                    Self.previewCache.setObject(f, forKey: key)
+                    return f
+                }
                 return img },
             videoAssetFileURLRequestHandler: { @Sendable _ in videoURL })
         if animCache.count > 6 { animCache.removeAll() }

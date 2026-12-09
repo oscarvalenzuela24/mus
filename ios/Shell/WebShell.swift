@@ -59,6 +59,7 @@ if (!window.NativeBridge) {
     setMediaInfo: function(t, a, c, d, p, n, e){ call('setMediaInfo', [t, a, c, d, p, n, e]); },
     clearMedia: function(){ call('clearMedia'); },
     prefetchCover: function(u){ call('prefetchCover', [u]); },
+    prepareArtwork: function(u){ call('prepareArtwork', [u]); },
     haptic: function(){ call('haptic'); },
     lowPower: function(){ return __cache.lowPower === '1'; }
   };
@@ -379,6 +380,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                                 durationMs: n(3), posMs: n(5), playing: n(4) > 0, coverBase: nil)
         case "clearMedia": player.clearMedia()
         case "prefetchCover": player.prefetchCover(urlString: s(0))
+        case "prepareArtwork": player.prepareArtwork(cover: s(0))
         case "haptic": UIImpactFeedbackGenerator(style: .light).impactOccurred()
         default: break
         }

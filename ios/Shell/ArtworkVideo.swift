@@ -17,7 +17,7 @@ enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage }
+    struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage? }
     private static let ci = CIContext()
     private static let blurSigmas: [Double] = [3, 10, 24, 48]
     private static let blurBands: [(CGFloat, CGFloat)] = [(0.04, 0.28), (0.24, 0.52), (0.48, 0.78), (0.72, 1.0)]
@@ -27,15 +27,16 @@ enum ArtworkComposer {
         return UIGraphicsImageRenderer(size: image.size, format: f).image { _ in image.draw(at: .zero) }.cgImage
     }
 
-    static func layers(for image: UIImage, size: CGSize) -> Layers? {
+    static func layers(for image: UIImage, size: CGSize, soft: Bool = true) -> Layers? {
         // Cuadrado: portada a pantalla completa con zoom suave.
         // Vertical (Lock): composicion extendida horneada una sola vez (dos
         // variantes de suavidad para el respiro lento); el album no se mueve.
+        // `soft: false` omite la segunda variante: la preview solo usa la primera.
         guard let cg = normalized(image) else { return nil }
-        if size.height > size.width, let pair = extendedTall(cg, size: size) {
+        if size.height > size.width, let pair = extendedTall(cg, size: size, soft: soft) {
             return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft)
         }
-        return Layers(cover: cg, ext: cg, extSoft: cg)
+        return Layers(cover: cg, ext: cg, extSoft: nil)
     }
 
     /// Máscara vertical lineal: negro abajo (`from`) → blanco arriba (`to`).
@@ -60,7 +61,7 @@ enum ArtworkComposer {
     /// 1:1 las filas superiores y se va estirando hacia arriba, con desenfoque
     /// progresivo, mezcla de paleta y oscurecido para el reloj. Sin espejo ni
     /// franja estirada (evitan duplicados y rayas de colores).
-    private static func extendedTall(_ cg: CGImage, size: CGSize) -> (ext: CGImage, soft: CGImage)? {
+    private static func extendedTall(_ cg: CGImage, size: CGSize, soft: Bool) -> (ext: CGImage, soft: CGImage?)? {
         let W = Int(size.width), H = Int(size.height)
         let coverH = Int((CGFloat(cg.height) * size.width / CGFloat(max(1, cg.width))).rounded())
         if coverH >= H {
@@ -110,10 +111,11 @@ enum ArtworkComposer {
         // 3) dos composiciones: normal y una mas suave (el "respiro" del Lock
         //    cruza entre ambas; la portada es identica en las dos, no se mueve).
         guard let normal = tallComposition(cg, stretched: stretched, sigmas: blurSigmas,
-                                           W: W, H: H, coverH: coverH, bot: bot, bandH: bandH),
-              let soft = tallComposition(cg, stretched: stretched, sigmas: blurSigmas.map { $0 * 1.6 },
-                                         W: W, H: H, coverH: coverH, bot: bot, bandH: bandH) else { return nil }
-        return (normal, soft)
+                                           W: W, H: H, coverH: coverH, bot: bot, bandH: bandH) else { return nil }
+        if !soft { return (normal, nil) }
+        let softImg = tallComposition(cg, stretched: stretched, sigmas: blurSigmas.map { $0 * 1.6 },
+                                      W: W, H: H, coverH: coverH, bot: bot, bandH: bandH)
+        return (normal, softImg)
     }
 
     /// Compone la portada pegada abajo + extension con los niveles de desenfoque
@@ -183,9 +185,9 @@ enum ArtworkComposer {
             // suavidad (cruce lento) y el encuadre queda fijo.
             ctx.draw(L.ext, in: CGRect(origin: .zero, size: size))
             let a = CGFloat(0.45 * e)
-            if a > 0.002 {
+            if a > 0.002, let softImg = L.extSoft {
                 ctx.setAlpha(a)
-                ctx.draw(L.extSoft, in: CGRect(origin: .zero, size: size))
+                ctx.draw(softImg, in: CGRect(origin: .zero, size: size))
                 ctx.setAlpha(1)
             }
         } else {
@@ -213,7 +215,7 @@ enum ArtworkVideoMaker {
     private static func render(image: UIImage, size: CGSize, mode: ArtworkMode, out: URL) {
         let fm = FileManager.default
         if fm.fileExists(atPath: out.path) { return }
-        guard let L = ArtworkComposer.layers(for: image, size: size) else { return }
+        guard let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall) else { return }
         let tmpOut = out.deletingLastPathComponent().appendingPathComponent(out.lastPathComponent + ".tmp.mp4")
         try? fm.removeItem(at: tmpOut)
         guard let writer = try? AVAssetWriter(outputURL: tmpOut, fileType: .mp4) else { return }
