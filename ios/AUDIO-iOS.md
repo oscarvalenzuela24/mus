@@ -88,6 +88,16 @@ arranques: quedaría la suspensión del WebContent del iframe del SDK, y la
 salida sería un elemento de audio propio en la página principal manteniendo
 vivo el proceso (o aceptar la sesión de WebKit tal cual viene).
 
+**Resultado:** audio en bloqueo y controles del Lock funcionando. La Lock
+Screen muestra la sesión de WebKit (“Spotify Embedded Player”, sin carátula)
+para el online. Experimento siguiente: publicar los metadatos por el centro
+clásico (`MPNowPlayingInfoCenter.default()`: título, artista, carátula y
+arte animado extendido de `classicNowPlayingInfo()`) **sin** sesión ni
+primacía nuestras, para vestir esa Lock Screen sin desplazar a WebKit.
+Detalle de guarda: la primacía se bloquea por *fuente* (`currentFile`
+vacío = web), no por “está sonando ahora” — si no, pausar un tema web y
+bloquear reclamaría la primaria con el WebView en pausa.
+
 Si aun así se pausa: revisar `keep=` en el debug (`Now Playing iOS`):
 `keep=2` = looper sonando, `keep=0` = pausado, `keep=1` = esperando; y si la
 pausa es al instante de bloquear o tras unos segundos (separa suspensión del

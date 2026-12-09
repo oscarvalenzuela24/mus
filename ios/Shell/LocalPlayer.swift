@@ -553,7 +553,7 @@ final class LocalPlayer: NSObject {
     /// Throttle interno (10 s) salvo force; el error se registra en onDebug.
     private func requestPrimary27(force: Bool = false) {
         #if canImport(NowPlaying)
-        if #available(iOS 27.0, *), !title.isEmpty, !webPlaying, let sess = npSession as? MediaSession<NowPlayingModel> {
+        if #available(iOS 27.0, *), !title.isEmpty, !currentFile.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
             if primaryInFlight { return }
             let now = Date()
             if !force && now.timeIntervalSince(lastPrimaryReqAt) < 10 { return }
@@ -565,7 +565,7 @@ final class LocalPlayer: NSObject {
                 defer { self.primaryInFlight = false }
                 var appOk = false, sysOk = false
                 do { try await sess.requestToBecomeApplicationPrimary(); appOk = true } catch { self.onDebug?("primaria27 app fallo: \((error as NSError).localizedDescription)") }
-                if UIApplication.shared.applicationState == .active && !self.webPlaying {
+                if UIApplication.shared.applicationState == .active && !self.currentFile.isEmpty {
                     do { try await sess.requestToBecomeSystemPrimary(); sysOk = true } catch { self.onDebug?("primaria27 system fallo: \((error as NSError).localizedDescription)") }
                 }
                 if appOk && sysOk {
@@ -638,6 +638,14 @@ final class LocalPlayer: NSObject {
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
             syncModel27(m)
             claimAudioSession()
+            if currentFile.isEmpty && !title.isEmpty {
+                // Fuente web (SDK en el WKWebView): la sesion primaria del sistema
+                // es la de WebKit (sin reclamar la nuestra el audio sigue en
+                // segundo plano). Solo publicamos metadatos por el centro
+                // clasico — titulo/artista/carata y arte animado extendido —
+                // sin sesion ni primacia que pueda desplazar a WebKit.
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = classicNowPlayingInfo()
+            }
             onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1)")
             return
         }
