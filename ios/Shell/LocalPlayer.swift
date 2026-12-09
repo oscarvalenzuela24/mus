@@ -144,6 +144,7 @@ final class LocalPlayer: NSObject {
                 if self.keepAlivePlayer?.timeControlStatus != .playing { self.setKeepAlive(true) }
             }
             if self.artworkImage != nil, !ArtworkComposer.isBackgrounded { self.ensureAnimatedClips() }
+            LocalServer.shared.ensureRunning()
             if !self.title.isEmpty { self.publish() }
         }
         RunLoop.main.add(publishT, forMode: .common)
@@ -438,6 +439,7 @@ final class LocalPlayer: NSObject {
         if !playing && isPlayingNow { baseElapsed = elapsedNow(); startedAt = nil }
         isPlayingNow = playing
         pushLocalState()
+        if !title.isEmpty { publish() }
     }
 
     private func elapsedNow() -> TimeInterval {
@@ -673,7 +675,14 @@ final class LocalPlayer: NSObject {
     private func publish() {
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
-            syncModel27(m)
+            if !currentFile.isEmpty {
+                syncModel27(m)
+            } else if !title.isEmpty, m.title != title {
+                let t = title
+                Task { @MainActor in
+                    if m.title != t { m.title = ""; m.artist = ""; m.isPlaying = false; m.artworkImage = nil; m.clipSquareURL = nil; m.clipTallURL = nil; m.animatedArtworkID = ""; m.durationSec = 0; m.elapsedSec = 0; m.artworkID = "mus-art"; m.artFullBleed = false; m.tallJpegURL = nil }
+                }
+            }
             claimAudioSession()
             if currentFile.isEmpty && !title.isEmpty {
                 // Fuente web (SDK en el WKWebView): la sesion primaria del sistema

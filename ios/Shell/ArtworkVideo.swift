@@ -33,7 +33,7 @@ enum ArtworkComposer {
         return c
     }()
     private static let blurSigmas: [Double] = [10, 24, 48, 72]
-    private static let blurBands: [(CGFloat, CGFloat)] = [(0.0, 0.28), (0.24, 0.52), (0.48, 0.78), (0.72, 1.0)]
+    private static let blurBands: [(CGFloat, CGFloat)] = [(0.0, 0.36), (0.20, 0.56), (0.44, 0.82), (0.68, 1.0)]
 
     private static func normalized(_ image: UIImage) -> CGImage? {
         let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
@@ -86,8 +86,8 @@ enum ArtworkComposer {
               let m = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
                                 space: gray, bitmapInfo: CGImageAlphaInfo.none.rawValue),
               let g = CGGradient(colorsSpace: gray,
-                                 colors: [CGColor(gray: 0, alpha: 1), CGColor(gray: 1, alpha: 1)] as CFArray,
-                                 locations: [0, 1]) else { return nil }
+                                 colors: [CGColor(gray: 0, alpha: 1), CGColor(gray: 0.156, alpha: 1), CGColor(gray: 0.5, alpha: 1), CGColor(gray: 0.844, alpha: 1), CGColor(gray: 1, alpha: 1)] as CFArray,
+                                 locations: [0, 0.25, 0.5, 0.75, 1]) else { return nil }
         let h = CGFloat(height)
         m.drawLinearGradient(g, start: CGPoint(x: 0, y: h * from), end: CGPoint(x: 0, y: h * to),
                              options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
@@ -117,7 +117,7 @@ enum ArtworkComposer {
     /// objectness 0.3, buferes 64/68px remuestreados a la rejilla), cajas
     /// salientes como suelo y caras como suelo alto con su union en X.
     /// nil si Vision falla: el llamador sigue con el mapa de gradiente.
-    private static func visionMaps(_ cg: CGImage, tw: Int, th: Int) -> (grid: [Float], boxesX: [CGRect])? {
+    private static func visionMaps(_ cg: CGImage, tw: Int, th: Int) -> (grid: [Float], boxesX: [CGRect], heatMax: Float)? {
         let src: CGImage
         let longest = max(CGFloat(max(1, cg.width)), CGFloat(max(1, cg.height)))
         if longest > 768 {
@@ -143,12 +143,14 @@ enum ArtworkComposer {
         let human = VNDetectHumanRectanglesRequest()
         human.revision = VNDetectHumanRectanglesRequestRevision2
         let handler = VNImageRequestHandler(cgImage: src, orientation: .up, options: [:])
-        do { try handler.perform([att, obj, face, textReq, human]) } catch { return nil }
+        do { try handler.perform([att, obj, face]) } catch { return nil }
+        do { try handler.perform([textReq, human]) } catch { }
         guard let ao = att.results?.first as? VNSaliencyImageObservation else { return nil }
         var grid = heatGrid(ao.pixelBuffer, tw: tw, th: th) ?? [Float](repeating: 0, count: tw * th)
         if let oo = obj.results?.first as? VNSaliencyImageObservation, let og = heatGrid(oo.pixelBuffer, tw: tw, th: th) {
             for i in grid.indices { grid[i] = 0.7 * grid[i] + 0.3 * og[i] }
         }
+        let heatMax = grid.max() ?? 0
         func rasterize(_ rect: CGRect, _ value: Float) {
             let x0 = max(0, Int(rect.minX * CGFloat(tw))), x1 = min(tw, Int((rect.maxX * CGFloat(tw)).rounded()))
             let y0 = max(0, Int(rect.minY * CGFloat(th))), y1 = min(th, Int((rect.maxY * CGFloat(th)).rounded()))
@@ -165,7 +167,7 @@ enum ArtworkComposer {
             let ex = max(0, b.minX - b.width * 0.25), ey = max(0, b.minY - b.height * 0.2)
             let e = CGRect(x: ex, y: ey, width: min(1 - ex, b.width * 1.5), height: min(1 - ey, b.height * 1.6))
             rasterize(e, 0.85)
-            boxes.append(e)
+            boxes.append(b)
         }
         for obs in textReq.results ?? [] {
             guard let cand = try? obs.topCandidates(1).first, cand.confidence >= 0.3 else { continue }
@@ -173,16 +175,16 @@ enum ArtworkComposer {
             let e = CGRect(x: max(0, b.minX - b.width * 0.06), y: max(0, b.minY - b.height * 0.06),
                            width: min(1, b.width * 1.12), height: min(1, b.height * 1.12))
             rasterize(e, min(0.95, 0.45 + 1.5 * sqrt(Float(b.width * b.height))))
-            boxes.append(e)
+            boxes.append(b)
         }
-        for h in human.results ?? [] {
+        for h in human.results ?? [] where h.confidence >= 0.3 {
             let b = h.boundingBox
             let e = CGRect(x: max(0, b.minX - b.width * 0.10), y: max(0, b.minY - b.height * 0.05),
                            width: min(1, b.width * 1.2), height: min(1, b.height * 1.15))
             rasterize(e, 0.80)
-            boxes.append(e)
+            boxes.append(b)
         }
-        return (grid, boxes)
+        return (grid, boxes, heatMax)
     }
 
     private static func heatGrid(_ pb: CVPixelBuffer, tw: Int, th: Int) -> [Float]? {
@@ -257,7 +259,8 @@ enum ArtworkComposer {
         imp = bl
         var prioBoxesX: [CGRect] = []
         if let vm = visionMaps(cg, tw: TW, th: TH), let vMax = vm.grid.max(), vMax > 0, let gMax = imp.max(), gMax > 0 {
-            for i in imp.indices { imp[i] = 0.65 * (vm.grid[i] / vMax) + 0.35 * (imp[i] / gMax) }
+            let vw: Float = vm.heatMax < 0.08 ? 0 : 0.65 * min(1, vm.heatMax / 0.3)
+            for i in imp.indices { imp[i] = vw * (vm.grid[i] / vMax) + (1 - vw) * (imp[i] / gMax) }
             prioBoxesX = vm.boxesX
         }
         let totalAll = imp.reduce(0, +)
@@ -279,11 +282,12 @@ enum ArtworkComposer {
                     let eR = cand + win < n ? sums[cand + win] : 0
                     let boundary = avgCol > 0 ? ((eL + eR) / 2) / avgCol : 0
                     let cd = slack > 0 ? abs(Float(cand) - Float(center)) / (Float(slack) / 2) : 0
-                    var viol = 0
-                    for bx in boxes where bx.max - bx.min <= Float(win) {
-                        if !(Float(cand) <= bx.min && Float(cand + win) >= bx.max) { viol += 1 }
+                    var pen: Float = 0
+                    for bx in boxes {
+                        let vis = max(0, min(Float(cand + win), bx.max) - max(Float(cand), bx.min))
+                        pen += 1 - vis / max(1, bx.max - bx.min)
                     }
-                    let j = lostAt(cand) + 0.05 * boundary + 0.03 * cd * cd + Float(viol)
+                    let j = lostAt(cand) + 0.05 * boundary + 0.03 * cd * cd + pen
                     if j < bestJ { bestJ = j; best = cand }
                 }
             }
@@ -301,7 +305,18 @@ enum ArtworkComposer {
         let lostBest = max(axr.lost, ayr.lost)
         let lostCenter = max(axr.lostCenter, ayr.lostCenter)
         let bothRich = (axr.stripL > 0.08 && axr.stripR > 0.08) || (ayr.stripL > 0.08 && ayr.stripR > 0.08)
-        let useFull = !(lostBest > 0.20 || (bothRich && lostBest > 0.12) || (lostCenter > 0.15 && lostBest > lostCenter - 0.02))
+        var retainedX: CGFloat = 1
+        if !prioBoxesX.isEmpty, winW > 0 {
+            var totW: CGFloat = 0, visW: CGFloat = 0
+            let loN = CGFloat(axr.off) / CGFloat(TW), hiN = CGFloat(axr.off + winW) / CGFloat(TW)
+            for b in prioBoxesX {
+                let bw = max(0.001, b.maxX - b.minX)
+                let vis = max(0, min(hiN, b.maxX) - max(loN, b.minX))
+                totW += bw; visW += vis
+            }
+            if totW > 0 { retainedX = visW / totW }
+        }
+        let useFull = !(lostBest > 0.20 || (bothRich && lostBest > 0.12) || (lostCenter > 0.15 && lostBest > lostCenter - 0.02)) && retainedX >= 0.85
         guard useFull else {
             cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0" as NSString, forKey: cropKey)
             return (centerDec.offX, centerDec.offY, 0.5, 0.5, 1, false)
@@ -404,6 +419,32 @@ enum ArtworkComposer {
                 for i in 0..<stride where i % 4 != 3 { far[i] = far[i] * (1 - alpha) + meanRGB[i % 4] * alpha }
             }
         }
+        // Tendencia vertical (gradientes suaves sin texto): continuar la
+        // pendiente desde la costura con decaimiento en vez de replicar filas.
+        var topEdgeEnergy2 = 0.0
+        var topEdgeCnt2 = 0
+        for y in 0..<topRows {
+            for x in 0..<(W - 1) {
+                let i0 = y * stride + x * 4, i1 = i0 + 4
+                let l0 = 0.299 * Double(cp[i0 + 2]) + 0.587 * Double(cp[i0 + 1]) + 0.114 * Double(cp[i0])
+                let l1 = 0.299 * Double(cp[i1 + 2]) + 0.587 * Double(cp[i1 + 1]) + 0.114 * Double(cp[i1])
+                topEdgeEnergy2 += abs(l1 - l0); topEdgeCnt2 += 1
+            }
+        }
+        let smoothTop = topEdgeCnt2 > 0 && topEdgeEnergy2 / Double(topEdgeCnt2) <= 16
+        var topV = [Double](repeating: 0, count: stride)
+        var slopeV = [Double](repeating: 0, count: stride)
+        if smoothTop {
+            let y8 = min(coverH - 1, 8)
+            for i in 0..<stride {
+                topV[i] = Double(cp[i])
+                slopeV[i] = max(-4, min(4, (Double(cp[y8 * stride + i]) - Double(cp[i])) / Double(max(1, y8))))
+            }
+            for i in 0..<stride where i % 4 != 3 {
+                let asym = topV[i] - slopeV[i] * 55.0 * (1.0 - exp(-Double(bandH) / 55.0))
+                far[i] = max(0, min(255, asym))
+            }
+        }
         guard let sctx = CGContext(data: nil, width: W, height: bandH, bitsPerComponent: 8, bytesPerRow: stride,
                                    space: srgb, bitmapInfo: bitmapInfo), let sdata = sctx.data else { return nil }
         let sp = sdata.bindMemory(to: UInt8.self, capacity: stride * bandH)
@@ -421,9 +462,16 @@ enum ArtworkComposer {
             }
             let scale = Float(1.0 / Double(wdt))
             let x = min(max((k - 0.8 * L) / (2.2 * L), 0), 1), wf = x * x * (3 - 2 * x)
+            let tk = Double(k)
+            let trendW: Double = smoothTop ? { let u = min(max((tk - 40) / 80, 0), 1); let s = u * u * (3 - 2 * u); return 1 - s }() : 0
             for i in 0..<stride {
                 let avg = Double(sums[i] * scale)
-                sp[y * stride + i] = UInt8(max(0, min(255, avg * (1 - wf) + far[i] * wf)))
+                var v = avg * (1 - wf) + far[i] * wf
+                if smoothTop, trendW > 0 {
+                    let trendV = topV[i] - slopeV[i] * 55.0 * (1.0 - exp(-tk / 55.0))
+                    v = trendV * trendW + v * (1 - trendW)
+                }
+                sp[y * stride + i] = UInt8(max(0, min(255, v)))
             }
         }
         guard let stretchedRaw = sctx.makeImage() else { return nil }
@@ -529,7 +577,8 @@ enum ArtworkComposer {
         if featherH > 2, !levels.isEmpty, let m = rampMask(width: W, height: featherH, from: 0, to: 1) {
             let strip = CGRect(x: 0, y: CGFloat(bot + coverH - featherH), width: CGFloat(W), height: CGFloat(featherH))
             ctx.saveGState(); ctx.clip(to: strip, mask: m)
-            if let stripImg = levels[0].cropping(to: CGRect(x: 0, y: CGFloat(bandH - featherH), width: CGFloat(W), height: CGFloat(featherH))) {
+            let esc = CGFloat(levels[0].width) / CGFloat(max(1, W))
+            if let stripImg = levels[0].cropping(to: CGRect(x: 0, y: CGFloat(bandH - featherH) * esc, width: CGFloat(levels[0].width), height: CGFloat(featherH) * esc)) {
                 ctx.draw(stripImg, in: strip)
             }
             ctx.restoreGState()

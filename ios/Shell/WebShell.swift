@@ -361,6 +361,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             // iOS cierra los sockets de escucha al suspender la app: revivir el servidor local.
             LocalServer.shared.ensureRunning()
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
+            self?.flushPendingMediaCmds()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 guard let self else { return }
                 if self.pendingLocalEnded { self.pendingLocalEnded = false; self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()", completionHandler: nil) }
@@ -381,7 +382,16 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.webView.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()") { [weak self] _, error in
-                    if error != nil { self?.pendingLocalEnded = true }
+                    guard let self, error != nil else { return }
+                    self.pendingLocalEnded = true
+                    for d in [2.0, 6.0, 15.0] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
+                            guard let self, self.pendingLocalEnded else { return }
+                            self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()") { [weak self] _, e2 in
+                                if e2 == nil { self?.pendingLocalEnded = false }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -513,6 +513,27 @@ el reporte**.
 - **Sigue sin extenderse** el arte en online (el experimento
   `ApplicationPrimary` no lo desbloqueó en estas fotos).
 
+### Tercera tanda (tras las correcciones de §10, build `8e6695f`)
+
+- **Con internet no se ven los álbumes** en el Lock (el resto de bugs de
+  §10 quedó resuelto). A auditar: selección de artwork en la metadata
+  WebKit (tall primero), fetch del servidor local y poda de caché.
+- **El usuario quiere los botones de saltar de canción (prev/next), no
+  los de ±segundos**, en el Lock online. En iOS son excluyentes: con
+  handlers `seekbackward/seekforward` registrados, el sistema desplaza
+  a prev/next. Fix directo: no registrar seek ± (el scrubber `seekto`
+  puede quedarse; no desplaza).
+- **Info lenta o que no llega al Lock** (online y offline): título,
+  carátula y posición tardan o quedan viejos a veces; los comandos
+  tardan en responder.
+- **Álbum concreto con fallo de extensión («Type Shit», offline)**: el
+  extendido se ve en general muy bien y la detección acierta, pero en
+  esta portada la franja superior queda **clara/gris con una línea de
+  corte dura** sobre el cielo oscuro de la portada (costura visible a
+  lo ancho), y el texto del artista se corta por la derecha. La costura
+  coincide con el borde superior claro de la portada contra su cielo
+  oscuro justo debajo.
+
 ### Correcciones aplicadas tras las 6 auditorías (sin implementar aún al anotar)
 
 - **Flip a «Embedded»**: arbitraje de sesiones WebKit — la sesión del
@@ -588,3 +609,51 @@ auditorías + búsqueda, y mejorar todo el sistema de comunicaciones.
   contrastar `meta.dur` (Spotify) vs `item.duration` al implementar.
 - Controles offline correctos en las tres (prev/play/next de la sesión
   del framework, sin ±15 s).
+
+## 11. Resolución de las 6 auditorías (esta build)
+
+- **Flip a «Embedded»**: el arbitraje WebKit elegía la sesión del iframe
+  tras pausa/seek/cambio (su elemento oculto se re-admite en cada cambio
+  del SDK; el nuestro, `display:none`, perdía el primer criterio de tamaño
+  y conservaba un timestamp de interacción viejo). Fix: elemento de
+  silencio grande-invisible (gana el criterio de tamaño), ciclo
+  pausa+play **solo tras eventos del SDK** y al ocultar/volver
+  (`reassertTopSession(true)`), y metadata sin churn (clave separada
+  `metaKey`: los cambios de playing/posición ya no cancelan el fetch de
+  la carátula). La carátula tall en la lista no se elige nunca (puntuación
+  WebKit: cuadrada 512 = 1.0 > tall 720×960 = 0.4); el hueco venía del
+  churn cancelando fetches y de la poda que podía borrar el tall
+  anunciado. Ahora: cuadrada primero en la lista, tall excluido de la
+  poda, caché inmutable+ETag en `/local/art-*`, listener revalidado
+  también desde el timer de publish, y fuentes de cover canonicalizadas
+  a 640 px.
+- **Botones del Lock online**: por decreto del usuario vuelven
+  **prev/next** (se anulan `seekbackward/seekforward` con `null`; en iOS
+  esos handlers desplazan a los de salto de pista). El scrubber `seekto`
+  se queda. Offline ya era correcto (el modelo no tiene comandos ±).
+- **Info lenta**: poll buscando también con el Lock pausado (antes bucle
+  sin fetch), watchdog 25 s→11 s, token refrescado al bloquear si caduca
+  pronto, `__sdkStateAt` solo tras pasar la puerta de dedupe (sin
+  supresión deslizante), re-anclaje con `mediaEpoch++` (la posición
+  nativa se re-sincroniza con la del JS), publicación inmediata en
+  `markPlaying` (el icono del Lock ya no espera al timer de 2 s), flush
+  inmediato + reintentos del fin de tema local (2/6/15 s), y sin
+  sincronizar el modelo del framework para la fuente web.
+- **Costura en «Type Shit»**: la pluma estaba **muerta** — recortaba la
+  imagen difuminada a media resolución con coordenadas de resolución
+  completa (fuera de la imagen → nil siempre). Corregida la escala. Y
+  para gradientes suaves sin texto, la extensión ahora **continúa la
+  pendiente** vertical con decaimiento (y el color lejano es esa
+  asíntota, no el promedio plano), con rampas de máscara smoothstep y
+  solapes de banda más anchos: sin meseta pálida ni escalón Mach.
+- **Detección en álbumes concretos**: la penalización de cajas pasa a
+  **proporcional sobre las cajas crudas** (caras/texto/cuerpos sin
+  expandir; el mandato de contener la unión era vacuo cuando la unión
+  superaba la ventana) con **gate de retención ≥85 %** de esas cajas;
+  la saliency plana (retratos oscuros) ya no se amplifica a rango
+  completo (peso escalado por el máximo previo a los suelos). La
+  colocación vertical por sujeto en modo A queda diferida (riesgo alto,
+  ganancia parcial) — la costura era el problema, no la posición.
+- **Experimento `ApplicationPrimary` revertido**: no muestra en Lock por
+  diseño (solo `SystemPrimary` muestra, y esa pausa el audio al bloquear
+  al expulsar a WebKit). Online seguirá estático; animado solo en locals.

@@ -97,7 +97,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
             },
             animatedArtwork: (sq == nil && tall == nil) ? nil : AnimatedArtwork(
                 id: animID,
-                supportedAspectRatios: [.tall, .square],
+                supportedAspectRatios: ((tall != nil) ? [.tall] as [AnimatedArtwork.AspectRatio] : []) + ((sq != nil) ? [.square] : []),
                 preview: { _, ratio in
                     if let img {
                         return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall, artID: animID, fullBleed: fb, tallJpegURL: tj))

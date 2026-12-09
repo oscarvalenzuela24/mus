@@ -1484,10 +1484,10 @@ function onState(s){
   if (window.__musDJ && m.title && m.playing) window.__djFailCount = 0;
   var seekPend = !!(window.__seekPending && Date.now() < window.__seekPending.until);
   if (seekPend && Math.abs(m.pos - window.__seekPending.target) <= 2500) { window.__seekPending = null; seekPend = false; }
-  if (confirmed && !m.playing) { base = m.pos; at = performance.now(); } // confirma pausa en la posicion del servidor
+  if (confirmed && !m.playing) { base = m.pos; at = performance.now(); mediaEpoch++; } // confirma pausa en la posicion del servidor
   else if (!pending && !seekPend && (!same || prevM.playing !== m.playing || drift > 1200)) {
     var backwards = same && m.playing && prevM.playing && m.pos < extrap - 1200;
-    if (!backwards) { base = m.pos; at = performance.now(); }
+    if (!backwards) { base = m.pos; at = performance.now(); mediaEpoch++; }
   }
   setTxt(E.title, m.title); setTxt(E.artist, [m.artist, m.album].filter(Boolean).join(' — ')); setPlay();
   if (!same) {
@@ -1960,8 +1960,8 @@ function pollPlayer(){
     return;
   }
   if (!isLogged()) return; /* sin sesion no hay poll zombi cada 8 s */
-  if (document.hidden && M && !M.playing) { if (window.__pendingRelogin) { forceRelogin(true); return; } schedulePoll(30000); return; }
-  if (pollInFlight) { if (Date.now() - (window.__pollStartAt || 0) > 25000) { pollInFlight = false; window.__pollGen = (window.__pollGen || 0) + 1; } else { schedulePoll(3000); return; } } /* watchdog + generacion: un fetch suspendido no deja el poll muerto ni pisa respuestas frescas */
+  if (document.hidden && M && !M.playing && window.__pendingRelogin) { forceRelogin(true); return; }
+  if (pollInFlight) { if (Date.now() - (window.__pollStartAt || 0) > 11000) { pollInFlight = false; window.__pollGen = (window.__pollGen || 0) + 1; } else { schedulePoll(3000); return; } } /* watchdog + generacion: un fetch suspendido no deja el poll muerto ni pisa respuestas frescas */
   var pbLeft = spBackoffLeft('/me/player', 'GET'); if (pbLeft > 0) { schedulePoll(Math.min(15000, Math.max(1500, pbLeft + 300))); return; }
   pollInFlight = true; window.__pollStartAt = Date.now();
   var __pollAge0 = Date.now();
@@ -2131,28 +2131,28 @@ function spotifyControl(role, v){
     spotifyToken(false).then(function(){
       if (role === 'seek') {
         return spotifyApi('/me/player/seek?position_ms=' + Math.max(0, Math.round(v * 1000)) + devQ('&'), { method: 'PUT' })
-          .then(function(r){ if (r.status === 404) on404(); try { reassertTopSession(); } catch (e) {} pollSoon(); });
+          .then(function(r){ if (r.status === 404) on404(); try { reassertTopSession(true); } catch (e) {} pollSoon(); });
       }
       if (role === 'prev' || role === 'next') {
         var ep = '/me/player/' + (role === 'prev' ? 'previous' : 'next');
         return spotifyApi(ep + devQ('?'), { method: 'POST' })
           .then(function(r){
             if (r.status === 404) return on404Retry(function(){ return spotifyApi(ep, { method: 'POST' }); });
-            try { reassertTopSession(); } catch (e) {}
+            try { reassertTopSession(true); } catch (e) {}
             pollSoon();
           });
       }
       if (role === 'toggle') {
         if (hasTitle && wasPlaying) {
           return spotifyApi('/me/player/pause' + devQ('?'), { method: 'PUT' }).then(function(r){
-            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); try { reassertTopSession(); } catch (e) {} pollSoon(); });
+            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); try { reassertTopSession(true); } catch (e) {} pollSoon(); });
         }
         if (hasTitle) {
           if (localActive && sdkReady && sdkPlayer && sdkPlayer.resume) {
             /* En este equipo: activar el elemento y reanudar EN el SDK (el play por
                API solo no desbloquea el elemento tras una interrupcion/pausa). */
             return activateSdk().then(function(){ try { var rp5 = sdkPlayer.resume(); if (rp5 && rp5.catch) rp5.catch(function(){}); } catch (e) {} return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }); }).then(function(r){
-              if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); try { reassertTopSession(); } catch (e) {} pollSoon(); });
+              if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); try { reassertTopSession(true); } catch (e) {} pollSoon(); });
           }
           return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }).then(function(r){
             if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); pollSoon(); });
@@ -2186,8 +2186,8 @@ function registerMediaSessionHandlers(){
     navigator.mediaSession.setActionHandler('previoustrack', act('prev'));
     navigator.mediaSession.setActionHandler('nexttrack', act('next'));
     try { navigator.mediaSession.setActionHandler('seekto', function(d){ try { if (d && typeof d.seekTime === 'number' && window.__mediaCommand) window.__mediaCommand('seek:' + Math.round(d.seekTime * 1000)); } catch (e) {} }); } catch (e) {}
-    try { navigator.mediaSession.setActionHandler('seekbackward', function(d){ try { var off = ((d && d.seekOffset) || 15) * 1000; if (window.__mediaCommand) window.__mediaCommand('seek:' + Math.max(0, Math.round(now() - off))); } catch (e) {} }); } catch (e) {}
-    try { navigator.mediaSession.setActionHandler('seekforward', function(d){ try { var off = ((d && d.seekOffset) || 15) * 1000; if (window.__mediaCommand) window.__mediaCommand('seek:' + Math.round(now() + off)); } catch (e) {} }); } catch (e) {}
+    try { navigator.mediaSession.setActionHandler('seekbackward', null); } catch (e) {}
+    try { navigator.mediaSession.setActionHandler('seekforward', null); } catch (e) {}
   } catch (e) {}
 }
 function ensureSilentLoop(){
@@ -2212,18 +2212,16 @@ function ensureSilentLoop(){
 /* Re-afirma la sesion de la pagina como activa tras cada cambio del SDK
    (pausa/seek/cambio de pista): ciclo pausa+play del elemento de silencio
    (re-admision) y republicacion forzada de metadata. */
-function reassertTopSession(){
+function reassertTopSession(cycle){
   try {
-    var a = window.__silentLoopEl;
-    if (a) { a.pause(); var pr = a.play(); if (pr && pr.catch) pr.catch(function(){}); }
-    lastMediaKey = '';
+    if (cycle) { var a = window.__silentLoopEl; if (a) { a.pause(); var pr = a.play(); if (pr && pr.catch) pr.catch(function(){}); } }
+    else ensureSilentLoop();
     pushMedia();
   } catch (e) {}
 }
 /* Precarga la portada de la siguiente pista del SDK (tall + clips al sonar). */
 function prefetchNextArt(st){
   try { var nx = st && st.track_window && st.track_window.next_tracks && st.track_window.next_tracks[0]; if (nx && nx.album && nx.album.images && nx.album.images[0]) { var nu = nx.album.images[0].url; var pim = new Image(); pim.decoding = 'async'; pim.src = nu; if (window.NativeBridge && NativeBridge.prefetchCover) { try { NativeBridge.prefetchCover(nu); } catch (e2) {} } } } catch (e) {}
-  try { reassertTopSession(); } catch (e) {}
 }
 /* Mismo djb2 que Swift stableHash (URLs ASCII): localiza el JPEG vertical
    art-<hash>_tall.jpg que genera el shell para ofrecerlo como artwork alto
@@ -2427,17 +2425,18 @@ function initSdk(){
             if (localMode) return; /* suena un local: el SDK pausado no pisa titulo/letras */
             sdkPlayer.getCurrentState().then(function(st){
               if (!st || !st.track_window || !st.track_window.current_track) return;
-              window.__sdkStateAt = Date.now();
               window.__sdkWatchFails = 0;
               if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) {
                 var ct0 = st.track_window.current_track;
                 if (!(ct0 && M.id && ct0.id && ct0.id !== M.id) && !(ct0 && M.title && ct0.name && ct0.name !== M.title)) return;
               }
+              window.__sdkStateAt = Date.now();
               var t = st.track_window.current_track;
               localActive = true;
               if (expectTrack && !window.__musDJ && expectTrack.gen === (window.__transportGen || 0) && t.uri && t.uri !== expectTrack.uri && t.uri !== expectTrack.prevUri && Date.now() - expectTrack.at > 6000 && (st.position || 0) <= 1500) { var wet = expectTrack.track; expectTrack = null; try { toast('Esa canción no suena ahí; probando YouTube\u2026', 3500); } catch (e) {} playYouTubeInstead(wet); return; }
-              onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '', sdkSrc: 1 } });
+              onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: pickImg(t.album && t.album.images, 640) || (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '', sdkSrc: 1 } });
       try { prefetchNextArt(st); } catch (e) {}
+      try { reassertTopSession(true); } catch (e) {}
             }).catch(function(){
               window.__sdkWatchFails = (window.__sdkWatchFails || 0) + 1;
               if (window.__sdkWatchFails >= 3) { window.__sdkWatchFails = 0; try { pollSoon(); } catch (e) {} }
@@ -2460,8 +2459,9 @@ function initSdk(){
       var t = st.track_window && st.track_window.current_track;
       if (!t) return;
       localActive = true;
-      try { onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: t.duration_ms || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '', sdkSrc: 1 } }); } catch (e) {}
+      try { onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: t.duration_ms || 0, playing: !st.paused, id: t.id || '', coverUrl: pickImg(t.album && t.album.images, 640) || (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '', sdkSrc: 1 } }); } catch (e) {}
       try { prefetchNextArt(st); } catch (e) {}
+      try { reassertTopSession(true); } catch (e) {}
     });
     sdkPlayer.addListener('initialization_error', function(e){
       sdkState = 'error: ' + ((e && e.message) || 'inicialización'); console.log('sdk init', e);
@@ -2869,6 +2869,7 @@ window.addEventListener('offline', function(){ try { toast('Sin conexión: la re
 document.addEventListener('visibilitychange', function(){
   if (document.hidden) {
     try { window.__musWasLocal = !!(localActive && M && M.playing); } catch (e) {}
+    try { if (isLogged()) { var expH = +localStorage.getItem('sp_expires') || 0; if (expH && expH - Date.now() < 300000) spotifyToken(true).catch(function(){}); } } catch (e) {}
     try { reassertTopSession(); } catch (e) {}
     try { if (localMode && localFile && M) localStorage.setItem('sp_local_resume', JSON.stringify({ file: localFile, pos: Math.round(now()), playing: !!M.playing, at: Date.now() })); } catch (e) {}
     return;
@@ -2943,7 +2944,7 @@ function playBody(body){
   else chain = tryPlay(null, true).then(function(r){ return okR(r) ? r : (localDeviceId ? tryPlay(localDeviceId).then(function(r2){ return okR(r2) ? r2 : tryExternal(r2); }) : tryExternal(r)); });
   return chain.then(function(r){
     if (okR(r)) { stopLocalAudio(); toast('Reproduciendo'); setPanelOpen(false); restorePanelFocus();
-      try { if (sdkPlayer && localDeviceId && window.__lastPlayDest === localDeviceId && sdkPlayer.getCurrentState) sdkPlayer.getCurrentState().then(function(st){ if (st && st.track_window && st.track_window.current_track) { var t = st.track_window.current_track; localActive = true; onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '', sdkSrc: 1 } }); try { prefetchNextArt(st); } catch (e) {} } }).catch(function(){}); } catch (e) {}
+      try { if (sdkPlayer && localDeviceId && window.__lastPlayDest === localDeviceId && sdkPlayer.getCurrentState) sdkPlayer.getCurrentState().then(function(st){ if (st && st.track_window && st.track_window.current_track) { var t = st.track_window.current_track; localActive = true; onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: pickImg(t.album && t.album.images, 640) || (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '', sdkSrc: 1 } }); try { prefetchNextArt(st); } catch (e) {} try { reassertTopSession(true); } catch (e) {} } }).catch(function(){}); } catch (e) {}
       pollSoon(); setTimeout(function(){ try { pollPlayer(); } catch (e) {} }, 2200); setTimeout(function(){ try { pollPlayer(); } catch (e) {} }, 4500); return true; }
     toast('No se pudo reproducir' + (r ? ' (' + r.status + ')' : ''), 4000, true);
     return false;
@@ -3763,7 +3764,9 @@ function pushMedia(){
     /* A2: el elemento de silencio es el guardian del WebContent; si algo lo pauso, re-armarlo antes del dedupe. */
     if (has) { try { clearTimeout(window.__silentOffT); if (M.playing && window.__silentLoopEl && window.__silentLoopEl.paused) ensureSilentLoop(); probeTallArt(M.coverUrl); } catch (e) {} }
     var key = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + (M.playing ? '1' : '0') + '|' + mediaEpoch + '|' + Math.round((M.dur || 0) / 1000)) : '';
-    if (key === lastMediaKey) return;
+    var metaKey = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + tallSuffix() + '|' + (M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl] ? 'T' : 'S')) : '';
+    var metaChanged = metaKey !== (window.__lastMetaKey || '');
+    if (key === lastMediaKey && !metaChanged) return;
     lastMediaKey = key;
     if (!has) {
       if (hasNative && !localMode) {
@@ -3775,18 +3778,20 @@ function pushMedia(){
       /* Pausa diferida: un estado vacio transitorio (204, poll lento en segundo plano) no debe matar al guardian. */
       try { clearTimeout(window.__silentOffT); window.__silentOffT = setTimeout(function(){ try { if (!(M && M.title) && window.__silentLoopEl && !window.__silentLoopEl.paused) window.__silentLoopEl.pause(); } catch (e) {} }, 20000); } catch (e) {}
       try { if (navigator.mediaSession) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; } document.title = 'mus'; } catch (e) {}
+      window.__lastMetaKey = '';
       if (hasNative && !localMode) { try { NativeBridge.clearMedia(); } catch (e) {} } return;
     }
     try { document.title = M.title + (M.artist ? ' — ' + M.artist : ''); } catch (e) {}
+    window.__lastMetaKey = metaKey;
     try {
       if (navigator.mediaSession && window.MediaMetadata) {
         navigator.mediaSession.playbackState = M.playing ? 'playing' : 'paused';
-        navigator.mediaSession.metadata = new MediaMetadata({
+        if (metaChanged) navigator.mediaSession.metadata = new MediaMetadata({
           title: M.title, artist: M.artist || '', album: '',
           artwork: (function(){
             var arts = [];
-            if (M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl]) arts.push({ src: ORIGIN + '/local/art-' + musDjb2(M.coverUrl) + '_tall' + tallSuffix() + '.jpg', sizes: '720x960', type: 'image/jpeg' });
             if (M.coverUrl) arts.push({ src: M.coverUrl, sizes: '512x512', type: 'image/jpeg' });
+            if (M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl]) arts.push({ src: ORIGIN + '/local/art-' + musDjb2(M.coverUrl) + '_tall' + tallSuffix() + '.jpg', sizes: '720x960', type: 'image/jpeg' });
             return arts;
           })()
         });

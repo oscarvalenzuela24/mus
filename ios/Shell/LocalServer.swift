@@ -146,6 +146,13 @@ final class LocalServer {
             let contentLength: UInt64 = total > 0 ? end - start + 1 : 0
             var h = extra
             h["Content-Type"] = MusSchemeHandler.mime(for: name)
+            if name.hasPrefix("art-") {
+                h["Cache-Control"] = "public, max-age=31536000, immutable"
+                if let attrs = try? FileManager.default.attributesOfItem(atPath: MusSchemeHandler.musDir.appendingPathComponent(name).path),
+                   let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 {
+                    h["ETag"] = "\"\(total)-\(Int(mt))\""
+                }
+            }
             h["Accept-Ranges"] = "bytes"
             h["Content-Length"] = "\(contentLength)"
             h["Connection"] = "close"
