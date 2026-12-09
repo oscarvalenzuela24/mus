@@ -16,7 +16,7 @@ enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    struct Layers { let bg: CGImage; let cover: CGImage; let fade: CGImage }
+    struct Layers { let cover: CGImage; let shade: CGImage }
 
     private static func normalized(_ image: UIImage) -> CGImage? {
         let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
@@ -26,8 +26,21 @@ enum ArtworkComposer {
     static func layers(for image: UIImage, size: CGSize) -> Layers? {
         // Diseno clasico (el que mejor se veia): portada a pantalla completa con
         // zoom suave. Sin pipeline de desenfoque: preview y clips salen rapido.
-        guard let cg = normalized(image) else { return nil }
-        return Layers(bg: cg, cover: cg, fade: cg)
+        guard let cg = normalized(image), let shade = shadeImage(size: size) else { return nil }
+        return Layers(cover: cg, shade: shade)
+    }
+
+    /// Fundido vertical: oscurece suave hacia abajo (donde va el reproductor) y un
+    /// poco arriba (donde va el reloj): la caratula se derrite en los bordes como en
+    /// las referencias, sin bandas ni cortes bruscos.
+    private static func shadeImage(size: CGSize) -> CGImage? {
+        guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
+                                  bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo),
+              let g = CGGradient(colorSpace: srgb,
+                                 colorComponents: [0, 0, 0, 0.55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.22],
+                                 locations: [0, 0.35, 0.88, 1], count: 4) else { return nil }
+        ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: size.height), options: [])
+        return ctx.makeImage()
     }
 
     private static func fill(_ img: CGImage, _ size: CGSize, zoom: Double) -> CGRect {
@@ -48,6 +61,7 @@ enum ArtworkComposer {
         // en cuadrado encaja exacta. Zoom lento ida y vuelta en ambos.
         let baseZoom = (mode == .tall) ? 1.12 : 1.0
         ctx.draw(L.cover, in: fill(L.cover, size, zoom: baseZoom + 0.07 * e))
+        if mode == .tall { ctx.draw(L.shade, in: CGRect(origin: .zero, size: size)) }
     }
 
     /// Primer fotograma (idéntico al clip): sirve de vista previa estática.
