@@ -3,8 +3,8 @@ import UIKit
 
 // Genera el clip de vídeo local que pide MPMediaItemAnimatedArtwork (iOS 26+)
 // desde la portada estática. En vertical la portada va pegada abajo y arriba se
-// extiende continuando sus propias filas superiores: 1:1 en la costura y luego
-// estirándose, con desenfoque progresivo (más difuso cuanto más lejos), colores
+// extiende con un fade detallado de sus propias filas superiores: exacto en la
+// costura y disolviéndose con desenfoque progresivo (más difuso cuanto más lejos), colores
 // que siguen la paleta de la portada y oscurecido hacia arriba para que el reloj
 // se lea limpio (el sistema muestra el clip a pantalla completa en el Lock). El
 // bucle (e = 0→1→0) cierra sin salto. Se genera una vez por portada y se cachea:
@@ -43,7 +43,13 @@ enum ArtworkComposer {
     /// Como d=0 es la costura (abajo) y d=1 el extremo lejano (arriba), el
     /// gradiente va de y=h*from a y=h*to: los niveles de desenfoque entran con
     /// la distancia, y la mezcla de paleta solo actúa lejos del álbum.
+    private static var maskCache: [String: CGImage] = [:]
+    private static let maskLock = NSLock()
+
     private static func rampMask(width: Int, height: Int, from: CGFloat, to: CGFloat) -> CGImage? {
+        let maskKey = "\(width)x\(height)x\(from)x\(to)"
+        maskLock.lock(); let maskHit = maskCache[maskKey]; maskLock.unlock()
+        if let maskHit { return maskHit }
         let gray = CGColorSpaceCreateDeviceGray()
         guard from < to,
               let m = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
@@ -54,13 +60,15 @@ enum ArtworkComposer {
         let h = CGFloat(height)
         m.drawLinearGradient(g, start: CGPoint(x: 0, y: h * from), end: CGPoint(x: 0, y: h * to),
                              options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-        return m.makeImage()
+        guard let made = m.makeImage() else { return nil }
+        maskLock.lock(); maskCache[maskKey] = made; maskLock.unlock()
+        return made
     }
 
-    /// Portada pegada abajo; arriba, extensión continua: en la costura muestrea
-    /// 1:1 las filas superiores y se va estirando hacia arriba, con desenfoque
-    /// progresivo, mezcla de paleta y oscurecido para el reloj. Sin espejo ni
-    /// franja estirada (evitan duplicados y rayas de colores).
+    /// Portada pegada abajo; arriba, los colores siguen en un fade detallado:
+    /// promedio por columna de las filas superiores con ventana creciente
+    /// (exacto en la costura, disolviéndose lejos), desenfoque progresivo,
+    /// mezcla de paleta y oscurecido para el reloj. Sin espejo ni filas estiradas.
     private static func extendedTall(_ cg: CGImage, size: CGSize, soft: Bool) -> (ext: CGImage, soft: CGImage?)? {
         let W = Int(size.width), H = Int(size.height)
         let coverH = Int((CGFloat(cg.height) * size.width / CGFloat(max(1, cg.width))).rounded())
@@ -86,8 +94,10 @@ enum ArtworkComposer {
         cctx.draw(cg, in: CGRect(x: 0, y: 0, width: W, height: coverH))
         let cp = cdata.bindMemory(to: UInt8.self, capacity: stride * coverH)
 
-        // 2) fuente de la extensión: 1:1 en la costura y estirándose hacia arriba;
-        //    lejos manda el promedio de las filas superiores (color continuo).
+        // 2) extension como fade detallado: cada fila destino es el promedio por
+        //    columna de las primeras w(k) filas (w crece ~k^2 desde la costura):
+        //    el color sigue hacia arriba y el detalle se disuelve sin estirar
+        //    filas concretas ni espejar formas. Ventana deslizante: O(W) por fila.
         let L = max(8.0, 0.07 * Double(coverH))
         let topRows = max(2, Int(Double(coverH) * 0.08))
         var far = [Double](repeating: 0, count: stride)
@@ -96,14 +106,22 @@ enum ArtworkComposer {
         guard let sctx = CGContext(data: nil, width: W, height: bandH, bitsPerComponent: 8, bytesPerRow: stride,
                                    space: srgb, bitmapInfo: bitmapInfo), let sdata = sctx.data else { return nil }
         let sp = sdata.bindMemory(to: UInt8.self, capacity: stride * bandH)
+        let maxW = max(2, Int(Double(coverH) * 0.45))
+        var sums = [Float](repeating: 0, count: stride)
+        var curW = 0
         for y in 0..<bandH {
             let k = Double(bandH - 1 - y)                           // distancia a la costura
-            let g = L * (1 - exp(-k / L))                           // pendiente 1 en la costura → 0 lejos
-            let y0 = min(coverH - 1, Int(g)), y1 = min(coverH - 1, y0 + 1), t = g - Double(y0)
-            let x = min(max((k - 0.4 * L) / (1.4 * L), 0), 1), wf = x * x * (3 - 2 * x)
+            let wdt = min(maxW, 1 + Int(k * k / (2 * L)))
+            while curW < wdt {
+                let rowOff = curW * stride
+                for i in 0..<stride { sums[i] += Float(cp[rowOff + i]) }
+                curW += 1
+            }
+            let scale = Float(1.0 / Double(wdt))
+            let x = min(max((k - 0.8 * L) / (2.2 * L), 0), 1), wf = x * x * (3 - 2 * x)
             for i in 0..<stride {
-                let near = Double(cp[y0 * stride + i]) * (1 - t) + Double(cp[y1 * stride + i]) * t
-                sp[y * stride + i] = UInt8(max(0, min(255, near * (1 - wf) + far[i] * wf)))
+                let avg = Double(sums[i] * scale)
+                sp[y * stride + i] = UInt8(max(0, min(255, avg * (1 - wf) + far[i] * wf)))
             }
         }
         guard let stretched = sctx.makeImage() else { return nil }
@@ -130,9 +148,19 @@ enum ArtworkComposer {
         let base = CIImage(cgImage: stretched)
         var levels: [CGImage] = []
         for sig in sigmas {
-            let b = base.clampedToExtent().applyingGaussianBlur(sigma: sig).cropped(to: rect)
-            guard let o = ci.createCGImage(b, from: rect, format: .BGRA8, colorSpace: srgb) else { return nil }
-            levels.append(o)
+            if sig >= 8 {
+                // Los desenfoques fuertes a media resolucion: al ampliarlos con
+                // interpolacion alta el resultado es el mismo y va mucho mas rapido.
+                let hw = max(1, W / 2), hh = max(1, bandH / 2)
+                let smallRect = CGRect(x: 0, y: 0, width: hw, height: hh)
+                let b = base.transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5)).clampedToExtent().applyingGaussianBlur(sigma: sig * 0.5).cropped(to: smallRect)
+                guard let o = ci.createCGImage(b, from: smallRect, format: .BGRA8, colorSpace: srgb) else { return nil }
+                levels.append(o)
+            } else {
+                let b = base.clampedToExtent().applyingGaussianBlur(sigma: sig).cropped(to: rect)
+                guard let o = ci.createCGImage(b, from: rect, format: .BGRA8, colorSpace: srgb) else { return nil }
+                levels.append(o)
+            }
         }
         ctx.draw(stretched, in: bandRect)
         for (i, lv) in levels.enumerated() {
@@ -141,11 +169,13 @@ enum ArtworkComposer {
                 ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.draw(lv, in: bandRect); ctx.restoreGState()
             }
         }
-        // paleta global de la portada al 18 % (colores armónicos hacia arriba)
-        var amb = CIImage(cgImage: cg).transformed(by: CGAffineTransform(scaleX: CGFloat(W) / CGFloat(cg.width),
-                                                                         y: CGFloat(bandH) / CGFloat(cg.height)))
-        amb = amb.clampedToExtent().applyingGaussianBlur(sigma: 60).cropped(to: rect)
-        if let ambCG = ci.createCGImage(amb, from: rect, format: .BGRA8, colorSpace: srgb),
+        // paleta global de la portada al 18 % (colores armónicos hacia arriba),
+        // calculada en miniatura: con sigma 60 el detalle fino no existe.
+        let pw = max(8, W / 8), ph = max(8, bandH / 8)
+        var amb = CIImage(cgImage: cg).transformed(by: CGAffineTransform(scaleX: CGFloat(pw) / CGFloat(cg.width),
+                                                                         y: CGFloat(ph) / CGFloat(cg.height)))
+        amb = amb.clampedToExtent().applyingGaussianBlur(sigma: 7.5).cropped(to: CGRect(x: 0, y: 0, width: pw, height: ph))
+        if let ambCG = ci.createCGImage(amb, from: CGRect(x: 0, y: 0, width: pw, height: ph), format: .BGRA8, colorSpace: srgb),
            let m = rampMask(width: W, height: bandH, from: 0, to: 1) {
             ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.setAlpha(0.18)
             ctx.draw(ambCG, in: bandRect); ctx.restoreGState()
@@ -206,10 +236,10 @@ enum ArtworkComposer {
 
 enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL) {
-        render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
-               out: dir.appendingPathComponent("art-\(hash)_1x1.mp4"))
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall,
                out: dir.appendingPathComponent("art-\(hash)_3x4.mp4"))
+        render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
+               out: dir.appendingPathComponent("art-\(hash)_1x1.mp4"))
     }
 
     private static func render(image: UIImage, size: CGSize, mode: ArtworkMode, out: URL) {
@@ -241,7 +271,7 @@ enum ArtworkVideoMaker {
         writer.startSession(atSourceTime: .zero)
         guard let pool = adaptor.pixelBufferPool else { writer.cancelWriting(); return }
 
-        let fps = 24, frames = fps * 5
+        let fps = 12, frames = fps * 5 // el respiro es lento: 12 fps sobran y el clip se genera en la mitad de tiempo
         var written = 0, abort = false
         for f in 0..<frames {
             var ticks = 0
