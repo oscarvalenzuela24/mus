@@ -35,6 +35,9 @@ final class LocalPlayer: NSObject {
     private var durationSec: TimeInterval = 0
     private var artworkImage: UIImage?
     private var generatingHash: String?
+    private var animCache: [String: AnyObject] = [:]
+    private var prefetching = Set<String>()
+    private let artQueue = DispatchQueue(label: "mus.artclips", qos: .utility)
     private var keepAlivePlayer: AVPlayer?
     private var keepAliveToken: NSObjectProtocol?
     private var keepAliveActive = false
@@ -513,7 +516,7 @@ final class LocalPlayer: NSObject {
         let sq = dir.appendingPathComponent("art-\(hash)_1x1.mp4")
         let tall = dir.appendingPathComponent("art-\(hash)_3x4.mp4")
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
-        guard generatingHash != hash else { return }
+        guard generatingHash != hash, !prefetching.contains("clip-" + hash) else { return }
         generatingHash = hash
         Task.detached(priority: .utility) {
             ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir)
@@ -525,35 +528,65 @@ final class LocalPlayer: NSObject {
         }
     }
 
-    /// iOS 26+: portada animada = clip de vídeo LOCAL + preview estática.
-    /// El clip lo genera ArtworkVideoMaker al cargar la portada (Ken Burns
-    /// sobre la imagen 1:1; recorte vertical para 3:4). artworkID estable
-    /// por portada+variante para que el sistema no re-descargue el vídeo.
-    /// Si el fichero aún no existe, devuelve nil y el sistema usa la estática.
-    @available(iOS 26.0, *)
-    private func croppedPreview(_ img: UIImage, tall: Bool) -> UIImage {
-        let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
-        guard img.size.width > 0, img.size.height > 0 else { return img }
-        return UIGraphicsImageRenderer(size: size).image { _ in
-            let scale = max(size.width / img.size.width, size.height / img.size.height)
-            let dw = img.size.width * scale, dh = img.size.height * scale
-            img.draw(in: CGRect(x: (size.width - dw) / 2, y: (size.height - dh) / 2, width: dw, height: dh))
+    /// Precarga la siguiente portada (puente prefetchCover desde el JS):
+    /// descarga la imagen, la guarda como art-<hash>.jpg y genera sus clips
+    /// en segundo plano para que al llegar la pista la animada ya esté lista.
+    func prefetchCover(urlString: String) {
+        guard #available(iOS 26.0, *), let url = URL(string: urlString), urlString.hasPrefix("http") else { return }
+        let hash = Self.stableHash(urlString)
+        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash).jpg")
+        if FileManager.default.fileExists(atPath: dest.path) {
+            if let img = UIImage(contentsOfFile: dest.path) { generateClipsDetached(image: img, hash: hash) }
+            return
+        }
+        guard !prefetching.contains(hash) else { return }
+        prefetching.insert(hash)
+        Task {
+            if let (data, response) = try? await URLSession.shared.data(from: url),
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               let img = UIImage(data: data) {
+                try? data.write(to: dest, options: .atomic)
+                generateClipsDetached(image: img, hash: hash)
+            }
+            await MainActor.run { [weak self] in self?.prefetching.remove(hash) }
         }
     }
 
+    private func generateClipsDetached(image: UIImage, hash: String) {
+        let dir = MusSchemeHandler.musDir
+        let sq = dir.appendingPathComponent("art-\(hash)_1x1.mp4")
+        let tall = dir.appendingPathComponent("art-\(hash)_3x4.mp4")
+        if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
+        guard generatingHash != hash, !prefetching.contains("clip-" + hash) else { return }
+        prefetching.insert("clip-" + hash)
+        artQueue.async { [weak self] in
+            ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir)
+            DispatchQueue.main.async { self?.prefetching.remove("clip-" + hash) }
+        }
+    }
+
+    /// iOS 26+: portada animada = clip de vídeo LOCAL + preview calculada solo
+    /// cuando el sistema la pide (primer fotograma del clip). El objeto se
+    /// crea una sola vez por id (caché): republicar no recrea ni repinta la
+    /// preview. Si el fichero aún no existe, nil y el sistema usa la estática.
     @available(iOS 26.0, *)
     private func animatedArtwork(variant: String, hash: String) -> MPMediaItemAnimatedArtwork? {
         guard let artworkImage else { return nil }
-        let preview = croppedPreview(artworkImage, tall: variant == "3x4")
         let videoURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_\(variant).mp4")
-        guard FileManager.default.fileExists(atPath: videoURL.path) else { return nil }
-        let attrs = try? FileManager.default.attributesOfItem(atPath: videoURL.path)
-        let fsize = (attrs?[.size] as? NSNumber)?.intValue ?? 0
-        let fmtime = Int((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
-        return MPMediaItemAnimatedArtwork(
-            artworkID: "mus-\(hash)-\(variant)-\(fsize)-\(fmtime)",
-            previewImageRequestHandler: { @Sendable _ in preview },
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: videoURL.path) else { return nil }
+        let id = "mus-\(hash)-\(variant)-\((attrs[.size] as? NSNumber)?.intValue ?? 0)-\(Int((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))"
+        if let hit = animCache[id] as? MPMediaItemAnimatedArtwork { return hit }
+        let img = artworkImage, tall = variant == "3x4"
+        let a = MPMediaItemAnimatedArtwork(artworkID: id,
+            previewImageRequestHandler: { @Sendable _ in
+                let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
+                if let L = ArtworkComposer.layers(for: img, size: size),
+                   let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square) { return f }
+                return img },
             videoAssetFileURLRequestHandler: { @Sendable _ in videoURL })
+        if animCache.count > 6 { animCache.removeAll() }
+        animCache[id] = a
+        return a
     }
 
     // MARK: Comandos del sistema (Lock Screen / Control Center / auriculares)

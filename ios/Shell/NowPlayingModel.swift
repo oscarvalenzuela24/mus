@@ -35,12 +35,11 @@ final class NowPlayingModel: MediaSessionRepresentable {
     private static func previewData(_ img: UIImage, tall: Bool) -> Data {
         let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
         guard img.size.width > 0, img.size.height > 0 else { return transparentPNG }
-        let rendered = UIGraphicsImageRenderer(size: size).image { _ in
-            let scale = max(size.width / img.size.width, size.height / img.size.height)
-            let dw = img.size.width * scale, dh = img.size.height * scale
-            img.draw(in: CGRect(x: (size.width - dw) / 2, y: (size.height - dh) / 2, width: dw, height: dh))
+        if let L = ArtworkComposer.layers(for: img, size: size),
+           let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square) {
+            return f.jpegData(compressionQuality: 0.85) ?? transparentPNG
         }
-        return rendered.jpegData(compressionQuality: 0.85) ?? transparentPNG
+        return transparentPNG
     }
 
     var content: (any MediaContentRepresentable)? {

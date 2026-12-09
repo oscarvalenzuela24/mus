@@ -57,7 +57,10 @@ if (!window.NativeBridge) {
     localState: function(){ return __cache.localState || 'none'; },
     debugNowPlaying: function(){ return __cache.nowPlayingDebug || ''; },
     setMediaInfo: function(t, a, c, d, p, n, e){ call('setMediaInfo', [t, a, c, d, p, n, e]); },
-    clearMedia: function(){ call('clearMedia'); }
+    clearMedia: function(){ call('clearMedia'); },
+    prefetchCover: function(u){ call('prefetchCover', [u]); },
+    haptic: function(){ call('haptic'); },
+    lowPower: function(){ return __cache.lowPower === '1'; }
   };
 }
 """
@@ -192,6 +195,9 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         view.addSubview(webView)
 
         player.onMediaCommand = { [weak self] cmd in self?.execMediaCommand(cmd) }
+        NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoPowerStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() }
+        NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoThermalStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() }
+        pushLowPower()
         player.onEnded = { [weak self] in
             guard let self else { return }
             DispatchQueue.main.async {
@@ -266,8 +272,15 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private func execMediaCommand(_ cmd: String) {
         let js = "window.__mediaCommand && window.__mediaCommand(\(jsQuote(cmd)))"
         DispatchQueue.main.async { [weak self] in
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             self?.webView.evaluateJavaScript(js, completionHandler: nil)
         }
+    }
+
+    private func pushLowPower() {
+        let pi = ProcessInfo.processInfo
+        let low = pi.isLowPowerModeEnabled || pi.thermalState == .serious || pi.thermalState == .critical
+        push(cacheKey: "lowPower", value: low ? "1" : "0")
     }
 
     private func refreshDownloadsCache() {
@@ -360,6 +373,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             player.setMediaInfo(title: s(0), artist: s(1), cover: s(2),
                                 durationMs: n(3), posMs: n(5), playing: n(4) > 0, coverBase: nil)
         case "clearMedia": player.clearMedia()
+        case "prefetchCover": player.prefetchCover(urlString: s(0))
+        case "haptic": UIImpactFeedbackGenerator(style: .light).impactOccurred()
         default: break
         }
         _ = id // las respuestas largas vuelven por __bridgePush; reply() se usa si hace falta
@@ -371,6 +386,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // Los push hechos antes de que cargara la página se pierden en el shim:
         // se repiten aquí (deviceModel, downloads, oauthCode, localState…).
         push(cacheKey: "deviceModel", value: UIDevice.current.model)
+        pushLowPower()
         refreshDownloadsCache()
         replayPending()
     }

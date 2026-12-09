@@ -540,6 +540,7 @@ html.portrait #homeClose { margin-left: auto; }
 html.ios #spFs, html.ios #homeFs { display: none !important; }
 /* iPhone: sin bloque de hora/fecha en modo música (la hora ya va en la status bar) */
 html.ios #clock { display: none !important; }
+html.ios #app { padding-top: max(3.5vmin, env(safe-area-inset-top)); padding-bottom: max(3.5vmin, env(safe-area-inset-bottom)); padding-left: max(3.5vmin, env(safe-area-inset-left)); padding-right: max(3.5vmin, env(safe-area-inset-right)); }
 html.rotating *, html.rotating *::before, html.rotating *::after { transition: none !important; animation: none !important; }
 html.ios.portrait #app.solo { padding-top:20px; padding-top:max(20px, calc(env(safe-area-inset-top) + 10px)); }
 @media (max-height: 520px) and (min-aspect-ratio: 3/2) {
@@ -1419,7 +1420,10 @@ function tickLoop() {
     if (M && (M.playing || posDirty)) {
       posDirty = false;
       const t = now(), sec = t/1000|0;
-      if (sec !== lastSec) { lastSec = sec; setTxt(E.cur, fmt(t)); setTxt(E.dur, M.dur ? '-' + fmt(M.dur - t) : '–:––'); }
+      if (sec !== lastSec) {
+        lastSec = sec; setTxt(E.cur, fmt(t)); setTxt(E.dur, M.dur ? '-' + fmt(M.dur - t) : '–:––');
+        if (sec % 3 === 0 && M.id) { try { localStorage.setItem('sp_resume', JSON.stringify({ id: M.id, uri: 'spotify:track:' + M.id, pos: Math.round(t), playing: !!M.playing, at: Date.now() })); } catch (e) {} }
+      }
       const f = M.dur ? Math.round(t/M.dur*400)/400 : 0;
       if (f !== lastFill) { lastFill = f; E.fill.style.transform = 'scaleX(' + f + ')'; E.bar.setAttribute('aria-valuenow', Math.round(f*100)); }
       if (L.length && !plain) {
@@ -1850,6 +1854,7 @@ function spotifyControl(role, v){
   /* Capturar la intención AHORA, síncrono: el handler del botón voltea M.playing
      optimísticamente justo después de llamar a run(), y leerlo en el .then()
      asíncrono enviaba la orden contraria (la pausa no servía). */
+  try { if (window.NativeBridge && NativeBridge.haptic) NativeBridge.haptic(); } catch (e) {}
   var wasPlaying = !!(M && M.title && M.playing), hasTitle = !!(M && M.title);
   var devIdSnap = (localDeviceId && (localActive || window.__preferLocal)) ? localDeviceId : '';
   if (role === 'toggle' && hasTitle && !localMode) stopLocalAudio();
@@ -2069,6 +2074,14 @@ function initSdk(){
       sdkReady = true; sdkState = 'listo'; localDeviceId = d.device_id; window.__localBlockAt = 0; lastSdkError = ''; try { localStorage.removeItem('sp_sdk_error'); } catch (e) {} updateLocalBtn();
       if (window.__sdkWasLocalPlaying) { window.__sdkWasLocalPlaying = false; try { transferLocal(); } catch (e) {} }
       toast('Este equipo ya puede reproducir audio');
+      try {
+        var rs = JSON.parse(localStorage.getItem('sp_resume') || 'null');
+        if (rs && rs.uri && rs.id && Date.now() - rs.at < 180000 && (!M || !M.title || !M.playing)) {
+          spotifyApi('/me/player/play?device_id=' + encodeURIComponent(d.device_id), { method: 'PUT', json: { uris: [rs.uri], position_ms: rs.pos || 0 } }).then(function(r){
+            if (r.status >= 200 && r.status < 300 && !rs.playing) setTimeout(function(){ try { sdkPlayer.pause(); } catch (e) {} }, 700);
+          }, function(){});
+        }
+      } catch (e) {}
       pollSoon();
       if (!window.__sdkWatch) {
         window.__sdkWatch = setInterval(function(){
@@ -2079,7 +2092,7 @@ function initSdk(){
               if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) return;
               var t = st.track_window.current_track;
               onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: (t.album && t.album.images && t.album.images[0] || {}).url || '' } });
-      try { var nx = st.track_window.next_tracks && st.track_window.next_tracks[0]; if (nx && nx.album && nx.album.images && nx.album.images[0]) { var pim = new Image(); pim.decoding = 'async'; pim.src = nx.album.images[0].url; } } catch (e) {}
+      try { var nx = st.track_window.next_tracks && st.track_window.next_tracks[0]; if (nx && nx.album && nx.album.images && nx.album.images[0]) { var nu = nx.album.images[0].url; var pim = new Image(); pim.decoding = 'async'; pim.src = nu; if (window.NativeBridge && NativeBridge.prefetchCover) { try { NativeBridge.prefetchCover(nu); } catch (e2) {} } } } catch (e) {}
             }).catch(function(){});
           } catch (e) {}
         }, 3000);
@@ -2373,9 +2386,21 @@ function qualityLabel(full){
   if (qualityPref === 'auto') return full ? (LITE ? 'Automático (ligero)' : 'Automático (rico)') : 'Auto';
   return { low: 'Bajo', medium: 'Medio', high: 'Alto', max: 'Máximo' }[qualityPref] || 'Auto';
 }
+/* iOS: modo bajo consumo o termico empuja el nativo (puente lowPower) -> forzar lite sin tocar la preferencia */
+function musLowPower(){
+  try { if (window.__musLowPower) return true; if (window.NativeBridge && NativeBridge.lowPower) return !!NativeBridge.lowPower(); } catch (e) {}
+  return false;
+}
+if (window.__musIOS && window.NativeBridge && NativeBridge.lowPower) {
+  setInterval(function(){
+    var lp = musLowPower();
+    if (lp !== !!window.__musLowPower) { window.__musLowPower = lp; try { applyQuality(qualityPref); } catch (e) {} }
+  }, 5000);
+}
 function effectiveQuality(q){
   try {
     if (window.__musTizen) return 'low';
+    if (musLowPower()) return 'low';
     if (TV_NATIVE) {
       var browsing = false;
       try { browsing = !!(panelOpen || homeOpen || hub); } catch (e) {}
