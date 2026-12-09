@@ -1,6 +1,9 @@
 import AVFoundation
 import MediaPlayer
 import UIKit
+#if canImport(NowPlaying)
+import NowPlaying
+#endif
 
 // Player local (canciones descargadas) + Now Playing del sistema.
 // Es el equivalente iOS de MediaPlayer+MediaNotifier en Android:
@@ -63,12 +66,13 @@ final class LocalPlayer: NSObject {
         if #available(iOS 27.0, *) {
             // iOS 27+: framework NowPlaying (sesión local que puede ser primaria
             // del sistema). No mezclar con MediaPlayer para la misma reproducción.
-            let m = NowPlayingModel()
-            m.onCommand = { [weak self] cmd in self?.handleRemoteCommand(cmd) }
-            npModel = m
-            let sess = MediaSession(m)
-            npSession = sess
-            Task {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let m = NowPlayingModel()
+                m.onCommand = { [weak self] cmd in self?.handleRemoteCommand(cmd) }
+                self.npModel = m
+                let sess = MediaSession(m)
+                self.npSession = sess
                 try? await sess.requestToBecomeApplicationPrimary()
                 try? await sess.requestToBecomeSystemPrimary()
             }
@@ -423,8 +427,10 @@ final class LocalPlayer: NSObject {
         setKeepAlive(false)
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
-            m.title = ""; m.artist = ""; m.isPlaying = false; m.artworkImage = nil
-            m.artworkID = "mus-art"; m.clipSquareURL = nil; m.clipTallURL = nil; m.animatedArtworkID = ""; m.durationSec = 0; m.elapsedSec = 0
+            Task { @MainActor in
+                m.title = ""; m.artist = ""; m.isPlaying = false; m.artworkImage = nil
+                m.artworkID = "mus-art"; m.clipSquareURL = nil; m.clipTallURL = nil; m.animatedArtworkID = ""; m.durationSec = 0; m.elapsedSec = 0
+            }
         }
         #endif
         lastPrimaryTitle = ""
@@ -455,22 +461,23 @@ final class LocalPlayer: NSObject {
     #if canImport(NowPlaying)
     @available(iOS 27.0, *)
     private func syncModel27(_ m: NowPlayingModel) {
-        m.title = title
-        m.artist = artist
-        m.durationSec = durationSec
-        m.elapsedSec = elapsedNow()
-        m.timestamp = Date()
-        m.isPlaying = isPlayingNow
-        m.artworkImage = artworkImage
-        m.artworkID = "mus-art-" + Self.stableHash(coverRef) + (artworkImage != nil ? "-ok" : "-wait")
+        // El modelo es @MainActor: se lee el estado aqui y se muta en el hop.
+        let t = title, a = artist, dur = durationSec, el = elapsedNow(), playing = isPlayingNow
+        let img = artworkImage
+        let artID = "mus-art-" + Self.stableHash(coverRef) + (artworkImage != nil ? "-ok" : "-wait")
         let hashNow = Self.stableHash(coverRef)
         let sqURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_1x1v2.mp4")
         let tallURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_3x4v2.mp4")
-        m.clipSquareURL = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
-        m.clipTallURL = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
+        let sq = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
+        let tall = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
-        m.animatedArtworkID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))"
-        if !title.isEmpty && title != lastPrimaryTitle { requestPrimary27() }
+        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))"
+        Task { @MainActor in
+            m.title = t; m.artist = a; m.durationSec = dur; m.elapsedSec = el; m.timestamp = Date()
+            m.isPlaying = playing; m.artworkImage = img; m.artworkID = artID
+            m.clipSquareURL = sq; m.clipTallURL = tall; m.animatedArtworkID = animID
+        }
+        if !t.isEmpty && t != lastPrimaryTitle { requestPrimary27() }
     }
 
     #endif
