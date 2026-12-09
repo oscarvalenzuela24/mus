@@ -230,6 +230,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // dispositivo Connect (404) y necesita reconectar/reanudar.
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
+            if let cmd = self?.pendingMediaCmd { self?.pendingMediaCmd = nil; self?.execMediaCommand(cmd) }
         }
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -290,6 +291,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private var pendingCache: [String: String] = [:]
+    private var pendingMediaCmd: String?
     private var lastRecoverAt: Date = .distantPast
 
     private func push(cacheKey: String, value: String) {
@@ -312,10 +314,19 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private func execMediaCommand(_ cmd: String) {
+        // Online el comando se ejecuta en JS: si la app no esta activa, el
+        // WebContent puede estar suspendido y el evaluate se perderia.
+        // Se guarda y se reenvia al volver a primer plano (didBecomeActive).
+        if UIApplication.shared.applicationState != .active {
+            pendingMediaCmd = cmd
+            return
+        }
         let js = "window.__mediaCommand && window.__mediaCommand(\(jsQuote(cmd)))"
         DispatchQueue.main.async { [weak self] in
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+            self?.webView.evaluateJavaScript(js) { [weak self] _, error in
+                if error != nil { self?.pendingMediaCmd = cmd }
+            }
         }
     }
 

@@ -113,21 +113,26 @@ final class LocalPlayer: NSObject {
         // reclamar de nuevo justo en ese momento para que mande la nuestra.
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.title.isEmpty else { return }
-            self.lastClaimAt = .distantPast
-            self.claimAudioSession()
+            // Al bloquear: primacia + keepAlive ya en marcha. Nada de tocar la
+            // categoria/sesion compartida con WebKit en este momento (la pausa).
             self.publish()
-            // Al ir a segundo plano, asegurar el silencio que mantiene vivo el
-            // WebView (el estado del JS puede venir retrasado y apagar el keepAlive).
-            if self.isPlayingNow { self.setKeepAlive(true) }
+            self.requestPrimary27()
+            if self.isPlayingNow { self.setKeepAlive(true); self.keepAlivePlayer?.play() }
         }
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
-            self.lastClaimAt = .distantPast
-            self.claimAudioSession()
             if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
                 self.player.play()
             }
             if self.keepAliveActive { self.keepAlivePlayer?.play() }
+            self.requestPrimary27()
+            self.publish()
+        })
+        // didBecomeActive: WebKit ya reasento su sesion; repetir el reclamo (idempotente).
+        centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self, !self.title.isEmpty else { return }
+            self.requestPrimary27()
+            if self.isPlayingNow { self.setKeepAlive(true) }
             self.publish()
         })
         // Interrupciones (llamada, Siri, otra app): pausar y reanudar si toca.
@@ -153,6 +158,10 @@ final class LocalPlayer: NSObject {
                         self.resume()
                     }
                 }
+                if self.wasPlayingBeforeInterruption {
+                    self.requestPrimary27()
+                    if self.currentFile.isEmpty { self.setKeepAlive(true); self.keepAlivePlayer?.play() }
+                }
                 self.wasPlayingBeforeInterruption = false
                 self.interruptionActive = false
             }
@@ -164,7 +173,10 @@ final class LocalPlayer: NSObject {
                   let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
                   reason == .oldDeviceUnavailable else { return }
-            if self.isPlayingNow { self.pause() }
+            if self.isPlayingNow {
+                if self.currentFile.isEmpty { self.onMediaCommand?("pause"); self.markPlaying(false) }
+                else { self.pause() }
+            }
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereLostNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.currentFile.isEmpty else { return }
@@ -200,17 +212,22 @@ final class LocalPlayer: NSObject {
         let now = Date()
         guard now.timeIntervalSince(lastClaimAt) > 10 else { return }
         let s = AVAudioSession.sharedInstance()
-        // WebKit comparte la sesion: si ya esta como queremos, no la toques.
-        if s.category == .playback, s.mode == .default, s.categoryOptions.isEmpty {
+        if s.category == .playback {
+            // Cualquier .playback sirve (WebKit puede usar modo/opciones propios):
+            // NO reconfigurar la sesion compartida, solo re-activarla en silencio.
             lastClaimAt = now
-            session?.becomeActiveIfPossible(completion: nil) // categoria correcta pero la sesion/framework puede estar inactivo (WebKit la comparte)
+            try? s.setActive(true)
+            session?.becomeActiveIfPossible(completion: nil)
             return
         }
         do {
             try s.setCategory(.playback, mode: .default, options: [])
             try s.setActive(true)
             lastClaimAt = now
-        } catch { return }
+        } catch {
+            lastClaimAt = now // no reintentar en cada publish si falla
+            return
+        }
         session?.becomeActiveIfPossible(completion: nil)
     }
 
@@ -347,7 +364,19 @@ final class LocalPlayer: NSObject {
         startedAt = playing ? Date() : nil
         if changed { loadArtwork(cover: cover) }
         publish()
+        if playing { requestPrimary27() }
+        if !title.isEmpty { ensureKeepAlivePlayer() }
         setKeepAlive(playing && currentFile.isEmpty)
+    }
+
+    /// Crea el looper silencioso una vez (en primer plano, al primer titulo):
+    /// crearlo justo al bloquear puede llegar tarde a .readyToPlay.
+    private func ensureKeepAlivePlayer() {
+        guard keepAlivePlayer == nil else { return }
+        let queue = AVQueuePlayer()
+        queue.volume = 0.01 // las muestras ya son cero digital: sigue inaudible, pero el player "esta reproduciendo"
+        keepAliveLooper = AVPlayerLooper(player: queue, templateItem: AVPlayerItem(url: silentWavURL()))
+        keepAlivePlayer = queue
     }
 
     /// Mantiene vivo el proceso en segundo plano mientras el SDK suena dentro
@@ -361,12 +390,7 @@ final class LocalPlayer: NSObject {
         keepAliveActive = on
         if on {
             keepAliveOff?.cancel(); keepAliveOff = nil
-            if keepAlivePlayer == nil {
-                let queue = AVQueuePlayer()
-                queue.volume = 0
-                keepAliveLooper = AVPlayerLooper(player: queue, templateItem: AVPlayerItem(url: silentWavURL()))
-                keepAlivePlayer = queue
-            }
+            ensureKeepAlivePlayer()
             keepAlivePlayer?.play()
         } else if was {
             // Solo al pasar de sonar a pausa; estados repetidos no reprograman.
@@ -399,14 +423,33 @@ final class LocalPlayer: NSObject {
         setKeepAlive(false)
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
-            m.title = ""; m.isPlaying = false; m.artworkImage = nil
+            m.title = ""; m.artist = ""; m.isPlaying = false; m.artworkImage = nil
+            m.artworkID = "mus-art"; m.clipSquareURL = nil; m.clipTallURL = nil; m.animatedArtworkID = ""; m.durationSec = 0; m.elapsedSec = 0
         }
         #endif
+        lastPrimaryTitle = ""
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         title = ""; artist = ""; coverRef = ""; artworkImage = nil
         currentFile = ""; durationSec = 0; baseElapsed = 0; startedAt = nil
         isPlayingNow = false
+    }
+
+    /// Pide la primacia de la sesion iOS 27 para el sistema (Lock Screen).
+    /// Marca el titulo solo si la peticion tiene exito; si falla, el siguiente
+    /// publish() lo reintenta. En <27 no hace nada (manda la ruta clasica).
+    private func requestPrimary27() {
+        #if canImport(NowPlaying)
+        if #available(iOS 27.0, *), !title.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
+            let t = title
+            Task {
+                do {
+                    try await sess.requestToBecomeSystemPrimary()
+                    await MainActor.run { [weak self] in self?.lastPrimaryTitle = t }
+                } catch {}
+            }
+        }
+        #endif
     }
 
     #if canImport(NowPlaying)
@@ -419,7 +462,7 @@ final class LocalPlayer: NSObject {
         m.timestamp = Date()
         m.isPlaying = isPlayingNow
         m.artworkImage = artworkImage
-        m.artworkID = "mus-art-" + Self.stableHash(coverRef)
+        m.artworkID = "mus-art-" + Self.stableHash(coverRef) + (artworkImage != nil ? "-ok" : "-wait")
         let hashNow = Self.stableHash(coverRef)
         let sqURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_1x1v2.mp4")
         let tallURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_3x4v2.mp4")
@@ -427,12 +470,7 @@ final class LocalPlayer: NSObject {
         m.clipTallURL = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
         m.animatedArtworkID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))"
-        if title != lastPrimaryTitle, !title.isEmpty {
-            lastPrimaryTitle = title
-            if let sess = npSession as? MediaSession<NowPlayingModel> {
-                Task { try? await sess.requestToBecomeSystemPrimary() }
-            }
-        }
+        if !title.isEmpty && title != lastPrimaryTitle { requestPrimary27() }
     }
 
     #endif

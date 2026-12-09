@@ -59,7 +59,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
         let tall = clipTallURL
         let animID = animatedArtworkID.isEmpty ? "mus-anim-\(artID)" : animatedArtworkID
         return MusicContent(
-            id: "mus-\(artID)",
+            id: "mus-\(artID)-\(LocalPlayer.stableHash(title + "|" + artist))",
             songTitle: title,
             artistName: artist,
             albumName: "",
@@ -69,7 +69,9 @@ final class NowPlayingModel: MediaSessionRepresentable {
                 if let img, let d = img.jpegData(compressionQuality: 0.85) {
                     return try ArtworkRepresentation(data: d)
                 }
-                return try ArtworkRepresentation(data: Self.transparentPNG)
+                // Sin imagen todavia: error en vez de PNG transparente (el sistema
+                // cachearia el placeholder bajo este artID para siempre).
+                throw NSError(domain: "mus", code: 2, userInfo: [NSLocalizedDescriptionKey: "arte aun no disponible"])
             },
             animatedArtwork: AnimatedArtwork(
                 id: animID,
