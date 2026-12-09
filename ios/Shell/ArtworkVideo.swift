@@ -8,8 +8,8 @@ import UIKit
 // que siguen la paleta de la portada y oscurecido hacia arriba para que el reloj
 // se lea limpio (el sistema muestra el clip a pantalla completa en el Lock). El
 // bucle (e = 0→1→0) cierra sin salto. Se genera una vez por portada y se cachea:
-//   art-<hash>_1x1v2.mp4  (720x720)
-//   art-<hash>_3x4v2.mp4  (720x960)
+//   art-<hash>_1x1v3.mp4  (720x720)
+//   art-<hash>_3x4v3.mp4  (720x960)
 
 enum ArtworkMode { case square, tall }
 
@@ -109,7 +109,8 @@ enum ArtworkComposer {
         let maxW = max(2, Int(Double(coverH) * 0.45))
         var sums = [Float](repeating: 0, count: stride)
         var curW = 0
-        for y in 0..<bandH {
+        // De la costura hacia arriba: la ventana solo crece (k aumenta con el bucle).
+        for y in stride(from: bandH - 1, through: 0, by: -1) {
             let k = Double(bandH - 1 - y)                           // distancia a la costura
             let wdt = min(maxW, 1 + Int(k * k / (2 * L)))
             while curW < wdt {
@@ -237,9 +238,9 @@ enum ArtworkComposer {
 enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL) {
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall,
-               out: dir.appendingPathComponent("art-\(hash)_3x4v2.mp4"))
+               out: dir.appendingPathComponent("art-\(hash)_3x4v3.mp4"))
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
-               out: dir.appendingPathComponent("art-\(hash)_1x1v2.mp4"))
+               out: dir.appendingPathComponent("art-\(hash)_1x1v3.mp4"))
     }
 
     private static func render(image: UIImage, size: CGSize, mode: ArtworkMode, out: URL) {

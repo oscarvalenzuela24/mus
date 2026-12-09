@@ -118,7 +118,10 @@ final class LocalPlayer: NSObject {
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.title.isEmpty else { return }
             // Al bloquear: primacia + keepAlive ya en marcha. Nada de tocar la
-            // categoria/sesion compartida con WebKit en este momento (la pausa).
+            // categoria/sesion compartida con WebKit en este momento (la pausa);
+            // el claim ya es seguro aqui (en .playback solo re-activa, throttle 0).
+            self.lastClaimAt = .distantPast
+            self.claimAudioSession()
             self.publish()
             self.requestPrimary27()
             if self.isPlayingNow { self.setKeepAlive(true); self.keepAlivePlayer?.play() }
@@ -137,6 +140,8 @@ final class LocalPlayer: NSObject {
             guard let self, !self.title.isEmpty else { return }
             self.requestPrimary27()
             if self.isPlayingNow { self.setKeepAlive(true) }
+            self.lastClaimAt = .distantPast
+            self.claimAudioSession()
             self.publish()
         })
         // Interrupciones (llamada, Siri, otra app): pausar y reanudar si toca.
@@ -466,8 +471,8 @@ final class LocalPlayer: NSObject {
         let img = artworkImage
         let artID = "mus-art-" + Self.stableHash(coverRef) + (artworkImage != nil ? "-ok" : "-wait")
         let hashNow = Self.stableHash(coverRef)
-        let sqURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_1x1v2.mp4")
-        let tallURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_3x4v2.mp4")
+        let sqURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_1x1v3.mp4")
+        let tallURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_3x4v3.mp4")
         let sq = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
         let tall = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
@@ -598,8 +603,8 @@ final class LocalPlayer: NSObject {
         guard #available(iOS 26.0, *), let img = artworkImage, !coverRef.isEmpty else { return }
         let hash = Self.stableHash(coverRef)
         let dir = MusSchemeHandler.musDir
-        let sq = dir.appendingPathComponent("art-\(hash)_1x1v2.mp4")
-        let tall = dir.appendingPathComponent("art-\(hash)_3x4v2.mp4")
+        let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
+        let tall = dir.appendingPathComponent("art-\(hash)_3x4v3.mp4")
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
         guard generatingHash != hash, !prefetching.contains("clip-" + hash) else { return }
         generatingHash = hash
@@ -655,8 +660,8 @@ final class LocalPlayer: NSObject {
 
     private func generateClipsDetached(image: UIImage, hash: String) {
         let dir = MusSchemeHandler.musDir
-        let sq = dir.appendingPathComponent("art-\(hash)_1x1v2.mp4")
-        let tall = dir.appendingPathComponent("art-\(hash)_3x4v2.mp4")
+        let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
+        let tall = dir.appendingPathComponent("art-\(hash)_3x4v3.mp4")
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
         guard generatingHash != hash, !prefetching.contains("clip-" + hash) else { return }
         prefetching.insert("clip-" + hash)
@@ -673,7 +678,7 @@ final class LocalPlayer: NSObject {
     @available(iOS 26.0, *)
     private func animatedArtwork(variant: String, hash: String) -> MPMediaItemAnimatedArtwork? {
         guard let artworkImage else { return nil }
-        let videoURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_\(variant)v2.mp4")
+        let videoURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_\(variant)v3.mp4")
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: videoURL.path) else { return nil }
         let id = "mus-\(hash)-\(variant)-\((attrs[.size] as? NSNumber)?.intValue ?? 0)-\(Int((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))"
         if let hit = animCache[id] as? MPMediaItemAnimatedArtwork { return hit }

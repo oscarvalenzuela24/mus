@@ -25,6 +25,14 @@ struct MusApp: App {
             }
             UserDefaults.standard.set(true, forKey: "artClipsV13")
         }
+        // Una sola vez: borrar los clips v2 (bug de ventana en el fade: franja blanca).
+        if !UserDefaults.standard.bool(forKey: "artClipsV14") {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
+            for name in names where name.hasPrefix("art-") && (name.hasSuffix("_1x1v2.mp4") || name.hasSuffix("_3x4v2.mp4")) {
+                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
+            }
+            UserDefaults.standard.set(true, forKey: "artClipsV14")
+        }
     }
     var body: some Scene {
         WindowGroup {
