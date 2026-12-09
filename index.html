@@ -1857,7 +1857,7 @@ function pollPlayer(){
       }
       syncKeepAwake(localActive && !!r.json.is_playing);
       updateLocalBtn();
-      onState(spotifyToState(r.json));
+      if (!(localActive && sdkReady)) onState(spotifyToState(r.json)); /* en local manda el SDK: el poll llega atrasado en transiciones del DJ y pisaba la cancion/letra */
       try { setTxt($('devLine'), localActive ? 'Sonando en esta pantalla' : (currentDeviceName ? 'Sonando en: ' + currentDeviceName : '')); } catch (e) {}
       if (window.__pendingRelogin && !r.json.is_playing) forceRelogin();
       schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 5000 : 12000) : 3000) : 12000);
