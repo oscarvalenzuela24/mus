@@ -98,6 +98,17 @@ Detalle de guarda: la primacía se bloquea por *fuente* (`currentFile`
 vacío = web), no por “está sonando ahora” — si no, pausar un tema web y
 bloquear reclamaría la primaria con el WebView en pausa.
 
+**Resultado intermedio:** escribir solo el centro clásico por defecto no
+pinta nada — iOS 27 muestra el centro de la sesión primaria (la de WebKit).
+Experimento siguiente: sesión **clásica** propia ligada al player del looper
+(que sí está sonando, a diferencia de la sesión del framework) publicando ahí
+título/artista/carátula/arte animado, con sus comandos remotos registrados.
+Riesgo conocido: si esa sesión desplaza a WebKit y vuelve la pausa en
+bloqueo, revertirla y usar en su lugar un elemento de audio propio en la
+página principal (alimenta la metadata de la propia sesión de WebKit:
+`navigator.mediaSession` ya se publica en `pushMedia`). El debug incluye
+`cs=` (sesión clásica activa) para discriminar.
+
 Si aun así se pausa: revisar `keep=` en el debug (`Now Playing iOS`):
 `keep=2` = looper sonando, `keep=0` = pausado, `keep=1` = esperando; y si la
 pausa es al instante de bloquear o tras unos segundos (separa suspensión del

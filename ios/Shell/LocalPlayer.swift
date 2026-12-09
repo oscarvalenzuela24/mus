@@ -99,6 +99,15 @@ final class LocalPlayer: NSObject {
         ensureKeepAlivePlayer()
         keepAlivePlayer?.play()
         keepAliveActive = true
+        if session == nil, let ka = keepAlivePlayer {
+            // Sesion CLASICA ligada al looper (un player real sonando, a
+            // diferencia de la sesion del framework sin player): en iOS 27
+            // publica ahi la metadata del Lock para la fuente web. Si esta
+            // sesion desplaza a WebKit y vuelve la pausa en bloqueo, revertir
+            // (ver ios/AUDIO-iOS.md §2).
+            session = MPNowPlayingSession(players: [ka])
+            session?.automaticallyPublishesNowPlayingInfo = false
+        }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
             guard let self else { return }
             if let item = self.player.currentItem {
@@ -286,7 +295,7 @@ final class LocalPlayer: NSObject {
             // Cualquier .playback sirve (WebKit puede usar modo/opciones propios):
             // NO reconfigurar la sesion compartida, solo re-activarla en silencio.
             do { try s.setActive(true); lastClaimAt = now } catch {}
-            session?.becomeActiveIfPossible(completion: nil)
+            if !currentFile.isEmpty { session?.becomeActiveIfPossible(completion: nil) }
             return
         }
         do {
@@ -644,9 +653,11 @@ final class LocalPlayer: NSObject {
                 // segundo plano). Solo publicamos metadatos por el centro
                 // clasico — titulo/artista/carata y arte animado extendido —
                 // sin sesion ni primacia que pueda desplazar a WebKit.
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = classicNowPlayingInfo()
+                let info = classicNowPlayingInfo()
+                if let session { session.nowPlayingInfoCenter.nowPlayingInfo = info }
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
             }
-            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1)")
+            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1) cs=\(session?.isActive ?? false)")
             return
         }
         #endif
@@ -844,7 +855,10 @@ final class LocalPlayer: NSObject {
     // MARK: Comandos del sistema (Lock Screen / Control Center / auriculares)
 
     private func configureRemoteCommands() {
-        if #available(iOS 27.0, *), npModel != nil { return }
+        if #available(iOS 27.0, *), npModel != nil {
+            if let session { registerCommands(session.remoteCommandCenter) }
+            return
+        }
         if let session { registerCommands(session.remoteCommandCenter) } else { registerCommands(MPRemoteCommandCenter.shared()) }
     }
 
