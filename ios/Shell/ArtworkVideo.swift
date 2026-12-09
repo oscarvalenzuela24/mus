@@ -31,7 +31,7 @@ enum ArtworkComposer {
             let sc = 2048 / longest
             size = CGSize(width: (size.width * sc).rounded(), height: (size.height * sc).rounded())
         }
-        return UIGraphicsImageRenderer(size: size, format: f).image { ctx in ctx.interpolationQuality = .high; image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
+        return UIGraphicsImageRenderer(size: size, format: f).image { ctx in ctx.cgContext.interpolationQuality = .high; image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
     }
 
     static func layers(for image: UIImage, size: CGSize, soft: Bool = true, fullBleed: Bool = false) -> Layers? {
@@ -105,7 +105,7 @@ enum ArtworkComposer {
     /// objectness 0.3, buferes 64/68px remuestreados a la rejilla), cajas
     /// salientes como suelo y caras como suelo alto con su union en X.
     /// nil si Vision falla: el llamador sigue con el mapa de gradiente.
-    private static func visionMaps(_ cg: CGImage, tw: Int, th: Int) -> (grid: [Float], faceUnionX: CGRect)? {
+    private static func visionMaps(_ cg: CGImage, tw: Int, th: Int) -> (grid: [Float], faceUnionX: CGRect?)? {
         let src: CGImage
         let longest = max(CGFloat(max(1, cg.width)), CGFloat(max(1, cg.height)))
         if longest > 768 {
@@ -122,7 +122,7 @@ enum ArtworkComposer {
         let obj = VNGenerateObjectnessBasedSaliencyImageRequest()
         obj.revision = VNGenerateObjectnessBasedSaliencyImageRequestRevision1
         let face = VNDetectFaceRectanglesRequest()
-        if let rev = face.supportedRevisions.max(by: { $0.intValue < $1.intValue }) { face.revision = rev }
+        if let rev = VNDetectFaceRectanglesRequest.supportedRevisions.max() { face.revision = NSNumber(value: rev) }
         let handler = VNImageRequestHandler(cgImage: src, orientation: .up, options: [:])
         do { try handler.perform([att, obj, face]) } catch { return nil }
         guard let ao = att.results?.first as? VNSaliencyImageObservation else { return nil }
