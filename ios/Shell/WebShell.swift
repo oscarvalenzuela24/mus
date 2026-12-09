@@ -421,7 +421,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         if !items.isEmpty { url = url.appending(queryItems: items) }
         if serverOrigin != nil, migrationScript == nil,
            let mig = UserDefaults.standard.string(forKey: "musMigratedStorage"), !mig.isEmpty {
-            let sc = WKUserScript(source: "window.__migratedStorage = \(mig);", injectionTime: .atDocumentStart, forMainFrameOnly: true)
+            let sc = WKUserScript(source: "try { if (!localStorage.getItem('sp_migrated_v1')) { window.__migratedStorage = \(mig); } } catch (e) {}", injectionTime: .atDocumentStart, forMainFrameOnly: true)
             webView.configuration.userContentController.addUserScript(sc)
             migrationScript = sc
             migrationPending = true
@@ -640,7 +640,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         if migrationPending {
             migrationPending = false
             UserDefaults.standard.removeObject(forKey: "musMigratedStorage")
-            if let sc = migrationScript { webView.configuration.userContentController.removeUserScript(sc); migrationScript = nil }
+            migrationScript = nil // no removible de WKUserContentController: queda inerte por el marcador sp_migrated_v1
         }
         if let code = pendingCache["oauthCode"], !code.isEmpty {
             let state = pendingCache["oauthState"] ?? ""
