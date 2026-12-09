@@ -303,7 +303,7 @@ enum ArtworkComposer {
         let bothRich = (axr.stripL > 0.08 && axr.stripR > 0.08) || (ayr.stripL > 0.08 && ayr.stripR > 0.08)
         let useFull = !(lostBest > 0.20 || (bothRich && lostBest > 0.12) || (lostCenter > 0.15 && lostBest > lostCenter - 0.02))
         guard useFull else {
-            cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0", forKey: cropKey)
+            cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0" as NSString, forKey: cropKey)
             return (centerDec.offX, centerDec.offY, 0.5, 0.5, 1, false)
         }
         var axv: CGFloat = 0.5
@@ -341,7 +341,7 @@ enum ArtworkComposer {
         if winW < TW { zoomF = min(zoomF, axisZoom(colSums, axr.off, winW)) }
         if winH < TH { zoomF = min(zoomF, axisZoom(rowSums, ayr.off, winH)) }
         let result = (offX: CGFloat(axr.off) / CGFloat(TW) * scw, offY: CGFloat(ayr.off) / CGFloat(TH) * sch, ax: axv, ay: ayv, zoom: zoomF, useFull: true)
-        cropCache.setObject("\(result.offX),\(result.offY),\(result.ax),\(result.ay),\(result.zoom),1", forKey: cropKey)
+        cropCache.setObject("\(result.offX),\(result.offY),\(result.ax),\(result.ay),\(result.zoom),1" as NSString, forKey: cropKey)
         return result
     }
 
