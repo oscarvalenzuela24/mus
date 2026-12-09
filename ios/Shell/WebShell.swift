@@ -38,6 +38,7 @@ if (!window.NativeBridge) {
     migrateStorage: function(j){ call('migrateStorage', [j]); },
     consumeCode: function(){ var v = __cache.oauthCode || ''; __cache.oauthCode = ''; call('consumeCode', []); return v; },
     setKeepAwake: function(on){ call('setKeepAwake', [on ? 1 : 0]); },
+    setArtMode: function(m){ call('setArtMode', [m]); },
     setFullscreen: function(f){ call('setFullscreen', [f ? 1 : 0]); },
     setPanelOpen: function(o){ call('setPanelOpen', [o ? 1 : 0]); },
     showKeyboard: function(){ call('showKeyboard'); return false; },
@@ -599,6 +600,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 UserDefaults.standard.set(true, forKey: "musOriginMigrated")
                 loadApp(code: nil)
             }
+        case "setArtMode": player.setArtMode(s(0))
         case "consumeCode": pendingCache.removeValue(forKey: "oauthCode"); pendingCache.removeValue(forKey: "oauthState")
         case "clearCookies":
             WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in

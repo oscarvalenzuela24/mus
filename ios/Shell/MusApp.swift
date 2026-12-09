@@ -33,6 +33,15 @@ struct MusApp: App {
             }
             UserDefaults.standard.set(true, forKey: "artClipsV14")
         }
+        // v4: el tall pasa a _3x4v4a/_3x4v4b segun el modo de portada elegido (A entera / B completa)
+        // y el JPEG vertical a _tallA/_tallB; barrer el v3 tall y el tall suelto anterior.
+        if !UserDefaults.standard.bool(forKey: "artClipsV16") {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
+            for name in names where name.hasSuffix("_3x4v3.mp4") || name.hasSuffix("_tall.jpg") {
+                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
+            }
+            UserDefaults.standard.set(true, forKey: "artClipsV16")
+        }
         // Barrer descargas interrumpidas (.part) de sesiones anteriores.
         if let names = try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path) {
             for name in names where name.contains(".part-") {

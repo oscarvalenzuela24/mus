@@ -31,6 +31,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
     var clipSquareURL: URL?
     var clipTallURL: URL?
     var animatedArtworkID = ""
+    var artFullBleed = false
 
     /// Preview del arte animado ya compuesta: una vez por portada y variante
     /// (el sistema la pide varias veces y la composicion extendida es pesada).
@@ -41,13 +42,13 @@ final class NowPlayingModel: MediaSessionRepresentable {
         return c
     }()
 
-    nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String) -> Data {
+    nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String, fullBleed: Bool = false) -> Data {
         let key = artID + (tall ? "|tall" : "|square")
         if let hit = previewCache.object(forKey: key as NSString) { return hit as Data }
         let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
         guard img.size.width > 0, img.size.height > 0 else { return transparentPNG }
         // soft: false: en el primer fotograma la segunda variante no se ve.
-        if let L = ArtworkComposer.layers(for: img, size: size, soft: false),
+        if let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fullBleed),
            let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square),
            let d = f.jpegData(compressionQuality: 0.85) {
             previewCache.setObject(d as NSData, forKey: key as NSString)
@@ -68,6 +69,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
         let sq = clipSquareURL
         let tall = clipTallURL
         let animID = animatedArtworkID.isEmpty ? "mus-anim-\(artID)" : animatedArtworkID
+        let fb = artFullBleed
         return MusicContent(
             id: "mus-\(artID)-\(LocalPlayer.stableHash(title + "|" + artist))",
             songTitle: title,
@@ -88,7 +90,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
                 supportedAspectRatios: [.tall, .square],
                 preview: { _, ratio in
                     if let img {
-                        return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall, artID: animID))
+                        return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall, artID: animID, fullBleed: fb))
                     }
                     return try ArtworkRepresentation(data: Self.transparentPNG)
                 },

@@ -17,7 +17,7 @@ enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage? }
+    struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage?; let fullBleed: Bool = false }
     private static let ci = CIContext()
     private static let blurSigmas: [Double] = [3, 10, 24, 48]
     private static let blurBands: [(CGFloat, CGFloat)] = [(0.04, 0.28), (0.24, 0.52), (0.48, 0.78), (0.72, 1.0)]
@@ -33,13 +33,19 @@ enum ArtworkComposer {
         return UIGraphicsImageRenderer(size: size, format: f).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
     }
 
-    static func layers(for image: UIImage, size: CGSize, soft: Bool = true) -> Layers? {
+    static func layers(for image: UIImage, size: CGSize, soft: Bool = true, fullBleed: Bool = false) -> Layers? {
         // Cuadrado: portada a pantalla completa con zoom suave.
         // Vertical (Lock): composicion extendida horneada una sola vez (dos
         // variantes de suavidad para el respiro lento); el album no se mueve.
         // `soft: false` omite la segunda variante: la preview solo usa la primera.
         guard let cg = normalized(image) else { return nil }
         if size.height > size.width {
+            if fullBleed {
+                // Modo B (pantalla completa): la portada rellena el 3:4 con aspect-fill (recorta lados).
+                guard let fb = aspectFill(cg, size: size) else { return nil }
+                let softFb = soft ? blurred(fb, sigma: 18) : nil
+                return Layers(cover: fb, ext: fb, extSoft: softFb, fullBleed: true)
+            }
             // Sin composicion vertical valida: nil (antes se devolvia la portada cuadrada y se estiraba a 3:4).
             guard let pair = extendedTall(cg, size: size, soft: soft) else { return nil }
             return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft)
@@ -71,6 +77,23 @@ enum ArtworkComposer {
         guard let made = m.makeImage() else { return nil }
         maskLock.lock(); maskCache[maskKey] = made; maskLock.unlock()
         return made
+    }
+
+    /// Aspect-fill centrado al tamaño dado (modo B: pantalla completa, recorta lados).
+    private static func aspectFill(_ cg: CGImage, size: CGSize) -> CGImage? {
+        guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
+                                  bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
+        ctx.interpolationQuality = .high
+        let sc = max(size.width / CGFloat(max(1, cg.width)), size.height / CGFloat(max(1, cg.height)))
+        let w = CGFloat(cg.width) * sc, h = CGFloat(cg.height) * sc
+        ctx.draw(cg, in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
+        return ctx.makeImage()
+    }
+
+    private static func blurred(_ img: CGImage, sigma: Double) -> CGImage? {
+        let rect = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+        let b = CIImage(cgImage: img).clampedToExtent().applyingGaussianBlur(sigma: sigma).cropped(to: rect)
+        return ci.createCGImage(b, from: rect, format: .BGRA8, colorSpace: srgb)
     }
 
     /// Portada pegada abajo; arriba, los colores siguen en un fade detallado:
@@ -204,6 +227,15 @@ enum ArtworkComposer {
             ctx.draw(last, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(bot)))
         }
         ctx.draw(cg, in: CGRect(x: 0, y: CGFloat(bot), width: CGFloat(W), height: CGFloat(coverH)))
+        // Pluma (modo A): la extension difuminada se solapa sobre el borde
+        // superior de la portada con rampa alfa suave para disolver la costura.
+        let featherH = min(bandH, Int(CGFloat(coverH) * 0.12))
+        if featherH > 2, !levels.isEmpty, let m = rampMask(width: W, height: featherH, from: 0, to: 1) {
+            let strip = CGRect(x: 0, y: CGFloat(bot + coverH - featherH), width: CGFloat(W), height: CGFloat(featherH))
+            ctx.saveGState(); ctx.clip(to: strip, mask: m)
+            ctx.draw(levels[0], in: strip, from: CGRect(x: 0, y: CGFloat(bandH - featherH), width: CGFloat(W), height: CGFloat(featherH)))
+            ctx.restoreGState()
+        }
         return ctx.makeImage()
     }
 
@@ -221,14 +253,26 @@ enum ArtworkComposer {
         ctx.setFillColor(UIColor.black.cgColor)
         ctx.fill(CGRect(origin: .zero, size: size))
         if mode == .tall {
-            // Sin movimiento del album: la extension respira entre dos niveles de
-            // suavidad (cruce lento) y el encuadre queda fijo.
-            ctx.draw(L.ext, in: CGRect(origin: .zero, size: size))
-            let a = CGFloat(0.45 * e)
-            if a > 0.002, let softImg = L.extSoft {
-                ctx.setAlpha(a)
-                ctx.draw(softImg, in: CGRect(origin: .zero, size: size))
-                ctx.setAlpha(1)
+            if L.fullBleed {
+                // Modo B: pantalla completa con zoom lento (respiro) y cruce a suave.
+                let r = fill(L.ext, size, zoom: 1.0 + 0.05 * e)
+                ctx.draw(L.ext, in: r)
+                let a = CGFloat(0.45 * e)
+                if a > 0.002, let softImg = L.extSoft {
+                    ctx.setAlpha(a)
+                    ctx.draw(softImg, in: r)
+                    ctx.setAlpha(1)
+                }
+            } else {
+                // Sin movimiento del album: la extension respira entre dos niveles de
+                // suavidad (cruce lento) y el encuadre queda fijo.
+                ctx.draw(L.ext, in: CGRect(origin: .zero, size: size))
+                let a = CGFloat(0.45 * e)
+                if a > 0.002, let softImg = L.extSoft {
+                    ctx.setAlpha(a)
+                    ctx.draw(softImg, in: CGRect(origin: .zero, size: size))
+                    ctx.setAlpha(1)
+                }
             }
         } else {
             ctx.draw(L.cover, in: fill(L.cover, size, zoom: 1.0 + 0.07 * e))
@@ -245,18 +289,18 @@ enum ArtworkComposer {
 }
 
 enum ArtworkVideoMaker {
-    static func makeClips(image: UIImage, hash: String, dir: URL, onTallDone: (() -> Void)? = nil) {
-        render(image: image, size: CGSize(width: 720, height: 960), mode: .tall,
-               out: dir.appendingPathComponent("art-\(hash)_3x4v3.mp4"))
+    static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, onTallDone: (() -> Void)? = nil) {
+        render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: fullBleed,
+               out: dir.appendingPathComponent("art-\(hash)_3x4v4\(fullBleed ? "b" : "a").mp4"))
         onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
                out: dir.appendingPathComponent("art-\(hash)_1x1v3.mp4"))
     }
 
-    private static func render(image: UIImage, size: CGSize, mode: ArtworkMode, out: URL) {
+    private static func render(image: UIImage, size: CGSize, mode: ArtworkMode, fullBleed: Bool = false, out: URL) {
         let fm = FileManager.default
         if fm.fileExists(atPath: out.path) { return }
-        guard let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall) else { return }
+        guard let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall, fullBleed: fullBleed) else { return }
         let tmpOut = out.deletingLastPathComponent().appendingPathComponent(out.lastPathComponent + ".tmp-" + UUID().uuidString + ".mp4")
         try? fm.removeItem(at: tmpOut)
         guard let writer = try? AVAssetWriter(outputURL: tmpOut, fileType: .mp4) else { return }

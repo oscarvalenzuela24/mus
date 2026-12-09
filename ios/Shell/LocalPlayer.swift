@@ -40,6 +40,8 @@ final class LocalPlayer: NSObject {
     private var artworkImage: UIImage?
     private var generatingHashes = Set<String>()
     private var tallJpegHashes = Set<String>()
+    /// Modo de portada elegido en la app: false = A entera (fade), true = B pantalla completa.
+    private var artFullBleed = UserDefaults.standard.bool(forKey: "musArtFullBleed")
     private var animCache: [String: AnyObject] = [:]
     private var prefetching = Set<String>()
     private let artQueue = DispatchQueue(label: "mus.artclips", qos: .utility)
@@ -606,15 +608,16 @@ final class LocalPlayer: NSObject {
         let artID = "mus-art-" + Self.stableHash(coverRef) + (artworkImage != nil ? "-ok" : "-wait")
         let hashNow = Self.stableHash(coverRef)
         let sqURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_1x1v3.mp4")
-        let tallURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_3x4v3.mp4")
+        let tallURL = MusSchemeHandler.musDir.appendingPathComponent(tallClipName(hashNow))
         let sq = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
         let tall = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
-        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(img != nil ? "ok" : "wait")-v3"
+        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v4b" : "v4a")"
+        let fb = artFullBleed
         if !t.isEmpty && t != lastPrimaryTitle { primaryConfirmed = false }
         Task { @MainActor in
             m.title = t; m.artist = a; m.durationSec = dur; m.elapsedSec = el; m.timestamp = Date()
-            m.isPlaying = playing; m.artworkImage = img; m.artworkID = artID
+            m.isPlaying = playing; m.artworkImage = img; m.artworkID = artID; m.artFullBleed = fb
             m.clipSquareURL = sq; m.clipTallURL = tall; m.animatedArtworkID = animID
         }
         if !t.isEmpty { requestPrimary27() }
@@ -747,19 +750,29 @@ final class LocalPlayer: NSObject {
         }
     }
 
+    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v4\(artFullBleed ? "b" : "a").mp4" }
+
+    /// Modo de portada elegido en la app (A entera / B pantalla completa):
+    /// regenera tall/clips del tema actual en el nuevo modo.
+    func setArtMode(_ mode: String) {
+        artFullBleed = (mode == "full")
+        UserDefaults.standard.set(artFullBleed, forKey: "musArtFullBleed")
+        if artworkImage != nil { ensureTallJpeg(); ensureAnimatedClips(); publish() }
+    }
+
     /// JPEG vertical 720x960 (primer fotograma del clip 3:4: fade extendido
     /// detallado) en musDir como art-<hash>_tall.jpg: el JS lo ofrece como
     /// artwork alto de la metadata WebKit (la sesion que hoy manda en el Lock).
     private func ensureTallJpeg() {
         guard let img = artworkImage, !coverRef.isEmpty else { return }
         let hash = Self.stableHash(coverRef)
-        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall.jpg")
+        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B" : "A").jpg")
         if FileManager.default.fileExists(atPath: dest.path) { return }
         guard !tallJpegHashes.contains(hash) else { return }
         tallJpegHashes.insert(hash)
         Task.detached(priority: .utility) { [weak self] in
             var wrote = false
-            if let L = ArtworkComposer.layers(for: img, size: CGSize(width: 720, height: 960), soft: false),
+            if let L = ArtworkComposer.layers(for: img, size: CGSize(width: 720, height: 960), soft: false, fullBleed: artFullBleed),
                let frame = ArtworkComposer.firstFrame(L, size: CGSize(width: 720, height: 960), mode: .tall),
                let data = frame.jpegData(compressionQuality: 0.85) {
                 wrote = (try? data.write(to: dest, options: .atomic)) != nil
@@ -781,12 +794,12 @@ final class LocalPlayer: NSObject {
         ensureTallJpeg()
         let dir = MusSchemeHandler.musDir
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
-        let tall = dir.appendingPathComponent("art-\(hash)_3x4v3.mp4")
+        let tall = dir.appendingPathComponent(tallClipName(hash))
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
         guard !generatingHashes.contains(hash), !prefetching.contains("clip-" + hash) else { return }
         generatingHashes.insert(hash)
         Task.detached(priority: .medium) { [weak self] in
-            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir) { [weak self] in
+            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir, fullBleed: artFullBleed) { [weak self] in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, Self.stableHash(self.coverRef) == hash else { return }
                     self.publish()
@@ -848,12 +861,13 @@ final class LocalPlayer: NSObject {
     private func generateClipsDetached(image: UIImage, hash: String) {
         let dir = MusSchemeHandler.musDir
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
-        let tall = dir.appendingPathComponent("art-\(hash)_3x4v3.mp4")
+        let tall = dir.appendingPathComponent(tallClipName(hash))
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
         guard !generatingHashes.contains(hash), !prefetching.contains("clip-" + hash) else { return }
         prefetching.insert("clip-" + hash)
+        let fb = artFullBleed
         artQueue.async { [weak self] in
-            ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir)
+            ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir, fullBleed: fb)
             DispatchQueue.main.async { self?.prefetching.remove("clip-" + hash) }
         }
     }
@@ -865,11 +879,13 @@ final class LocalPlayer: NSObject {
     @available(iOS 26.0, *)
     private func animatedArtwork(variant: String, hash: String) -> MPMediaItemAnimatedArtwork? {
         guard let artworkImage else { return nil }
-        let videoURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_\(variant)v3.mp4")
+        let clipName = variant == "3x4" ? tallClipName(hash) : "art-\(hash)_1x1v3.mp4"
+        let videoURL = MusSchemeHandler.musDir.appendingPathComponent(clipName)
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: videoURL.path) else { return nil }
         let id = "mus-\(hash)-\(variant)-\((attrs[.size] as? NSNumber)?.intValue ?? 0)-\(Int((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))"
         if let hit = animCache[id] as? MPMediaItemAnimatedArtwork { return hit }
         let img = artworkImage, tall = variant == "3x4"
+        let fb = artFullBleed
         let a = MPMediaItemAnimatedArtwork(artworkID: id,
             previewImageRequestHandler: { @Sendable _ in
                 // La composicion extendida es pesada: se calcula UNA vez por portada
@@ -877,7 +893,7 @@ final class LocalPlayer: NSObject {
                 let key = id as NSString
                 if let hit = Self.previewCache.object(forKey: key) { return hit }
                 let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
-                if let L = ArtworkComposer.layers(for: img, size: size, soft: false),
+                if let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fb),
                    let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square) {
                     Self.previewCache.setObject(f, forKey: key)
                     return f

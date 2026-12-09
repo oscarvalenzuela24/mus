@@ -353,3 +353,25 @@ cancelación que no recorre clientes, temporales de chunks, rama muerta
 OAuth (redundante con el chequeo existente, riesgo en logins legítimos).
 **Siguen pendientes (pasos 3–4 del orden):** A5/A6 (identidad/edad de
 comandos y reintento tras 404), B1/B2/B4–B7/B9.
+
+## 6. Modo de portada A/B y playlists completas
+
+- **Modo de portada elegible en la app** (botón «Portada» en Inicio;
+  `sp_artmode` = `entera`|`full`, puente `setArtMode`, persistido en
+  `musArtFullBleed`): **A entera** = composición actual con pluma hacia
+  dentro en la costura (fade detallado + solape difuminado ~12 % sobre el
+  borde superior); **B completa** = aspect-fill a todo el 3:4 con zoom
+  lento de respiro (recorta ~12 % por lado). Solo afecta a clips locales
+  animados y al JPEG tall de la metadata web (no lo expande en online:
+  ver §5). Nombres nuevos: clips `_3x4v4a/_3x4v4b`, JPEG `_tallA/_tallB`;
+  el cuadrado sigue `_1x1v3`. Al cambiar de modo se regenera el tema
+  actual y el JS re-sondea con el sufijo nuevo.
+- **Playlists estilo Spotify**: cabecera completa (portada grande, título,
+  dueño, nº de canciones y duración total, descripción), acciones
+  Reproducir/Aleatorio/Descargar playlist como filas enfocables, y filas
+  con artista · álbum, duración y ✓ si ya está descargada.
+- **Descarga por playlist agrupada**: «Descargar playlist» baja el audio
+  que falta y guarda el grupo en `dlmeta.pl`; la vista de descargas se
+  agrupa por ese nombre (con conteo y peso) y lo suelto va a «Descargado
+  suelto». Los ficheros siguen planos en disco; la agrupación es de
+  la lista (el siguiente/anterior local sigue la lista global).
