@@ -480,27 +480,28 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private func flushPendingMediaCmds() {
-        guard UIApplication.shared.applicationState == .active, !pendingMediaCmds.isEmpty else { return }
+        guard !pendingMediaCmds.isEmpty else { return }
         let cmds = pendingMediaCmds
         pendingMediaCmds = []
         for cmd in cmds { execMediaCommand(cmd) }
     }
 
     private func execMediaCommand(_ cmd: String) {
-        // Online el comando se ejecuta en JS: si la app no esta activa, el
-        // WebContent puede estar suspendido y el evaluate se perderia.
-        // Se encola (FIFO, coalesciendo seeks) y se reenvia al volver.
-        if UIApplication.shared.applicationState != .active {
-            enqueueMediaCmd(cmd)
-            return
-        }
+        // Online el comando se ejecuta en JS. Se intenta TAMBIEN en segundo
+        // plano (Lock Screen): si el WebContent esta vivo, se ejecuta al
+        // momento; si esta suspendido, evaluate responde error y el comando
+        // se encola (FIFO, coalesciendo seeks) para el regreso a primer plano.
+        // (Antes se encolaba sin intentar en bg: los controles del Lock no
+        // servian nunca, solo se aplicaban al desbloquear la app.)
         let js = "window.__mediaCommand ? window.__mediaCommand(\(jsQuote(cmd))) : (() => { throw new Error('no-handler') })()"
         DispatchQueue.main.async { [weak self] in
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             self?.webView.evaluateJavaScript(js) { [weak self] _, error in
                 guard let self, error != nil else { return }
                 self.enqueueMediaCmd(cmd)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
+                if UIApplication.shared.applicationState == .active {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
+                }
             }
         }
     }

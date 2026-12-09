@@ -51,17 +51,35 @@ al bloquear, la música se pausa y la Lock Screen queda inútil.
 
 Al bloquear, `willResignActive` arranca el looper (`LocalPlayer.swift`) en ese
 instante — el mismo gesto que causaba la pausa en primer plano, ahora en el
-bloqueo. Experimento en curso: **pre-arrancar el looper en `init`** (al lanzar
+bloqueo. Experimento aplicado: **pre-arrancar el looper en `init`** (al lanzar
 la app, antes de que exista audio del SDK) para que bloquear no arranque nada
 nuevo; el heartbeat de 2 s solo reintenta en segundo plano.
 
-Alternativas si esta no es la causa, en orden:
+**Resultado de ese experimento:** la Lock Screen ya muestra nuestra sesión
+(título/arte), pero la música se sigue pausando al bloquear y los controles
+del Lock no responden. Dos hallazgos:
 
-1. La primacía iOS 27 (`MediaSession` sin player real) consigue que el sistema
-   suspenda la sesión de WebKit al bloquear → probar a no reclamar
-   SystemPrimary mientras suena el SDK web.
-2. El WebContent se suspende pese al looper → revisar `keepAlivePlayer.timeControlStatus`
-   en el debug (`Now Playing iOS` en el panel de diagnóstico).
+1. **Los controles del Lock estaban encolados por diseño.**
+   `execMediaCommand` (`WebShell.swift`) encolaba todo comando si la app no
+   estaba activa y solo lo entregaba al volver a primer plano: desde el Lock
+   no se ejecutaba nada nunca. Corregido: se intenta `evaluateJavaScript`
+   también en segundo plano y solo se encola si WebKit responde error.
+2. **Primacía iOS 27 sin player real.** Nuestro `MediaSession` no tiene
+   ningún player detrás cuando suena el SDK (el audio vive en WebKit): al
+   bloquear, el sistema puede suspender a la sesión no primaria (la de
+   WebKit, que sí suena) y pausar el audio, mientras la nuestra solo pinta
+   la interfaz. Experimento en curso: **no reclamar `SystemPrimary`**
+   mientras `webPlaying` (solo `ApplicationPrimary`), dejando que la sesión
+   de WebKit sea la primaria del sistema en segundo plano — su audio y sus
+   controles del Lock funcionan nativos, a costa de una Lock Screen menos
+   “nuestra” para el online. Si funciona, el arte extendido se restaura por
+   la vía que no desplace a WebKit (p. ej. metadatos `navigator.mediaSession`
+   del propio WebKit, que el JS ya publica en `pushMedia`).
+
+Si aun así se pausa: revisar `keep=` en el debug (`Now Playing iOS`):
+`keep=2` = looper sonando, `keep=0` = pausado, `keep=1` = esperando; y si la
+pausa es al instante de bloquear o tras unos segundos (separa suspensión del
+sistema de un arranque superpuesto).
 
 ## 3. Contexto (para no re-investigar lo ya descartado)
 

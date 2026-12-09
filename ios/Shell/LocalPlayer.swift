@@ -565,7 +565,7 @@ final class LocalPlayer: NSObject {
                 defer { self.primaryInFlight = false }
                 var appOk = false, sysOk = false
                 do { try await sess.requestToBecomeApplicationPrimary(); appOk = true } catch { self.onDebug?("primaria27 app fallo: \((error as NSError).localizedDescription)") }
-                if UIApplication.shared.applicationState == .active {
+                if UIApplication.shared.applicationState == .active && !self.webPlaying {
                     do { try await sess.requestToBecomeSystemPrimary(); sysOk = true } catch { self.onDebug?("primaria27 system fallo: \((error as NSError).localizedDescription)") }
                 }
                 if appOk && sysOk {
@@ -638,7 +638,7 @@ final class LocalPlayer: NSObject {
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
             syncModel27(m)
             claimAudioSession()
-            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1)")
+            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1)")
             return
         }
         #endif
