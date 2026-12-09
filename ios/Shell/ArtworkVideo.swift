@@ -17,7 +17,7 @@ enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage?; let fullBleed: Bool = false }
+    struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage?; let fullBleed: Bool }
     private static let ci = CIContext()
     private static let blurSigmas: [Double] = [3, 10, 24, 48]
     private static let blurBands: [(CGFloat, CGFloat)] = [(0.04, 0.28), (0.24, 0.52), (0.48, 0.78), (0.72, 1.0)]
@@ -48,9 +48,9 @@ enum ArtworkComposer {
             }
             // Sin composicion vertical valida: nil (antes se devolvia la portada cuadrada y se estiraba a 3:4).
             guard let pair = extendedTall(cg, size: size, soft: soft) else { return nil }
-            return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft)
+            return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false)
         }
-        return Layers(cover: cg, ext: cg, extSoft: nil)
+        return Layers(cover: cg, ext: cg, extSoft: nil, fullBleed: false)
     }
 
     /// Máscara vertical lineal: negro abajo (`from`) → blanco arriba (`to`).
@@ -233,7 +233,9 @@ enum ArtworkComposer {
         if featherH > 2, !levels.isEmpty, let m = rampMask(width: W, height: featherH, from: 0, to: 1) {
             let strip = CGRect(x: 0, y: CGFloat(bot + coverH - featherH), width: CGFloat(W), height: CGFloat(featherH))
             ctx.saveGState(); ctx.clip(to: strip, mask: m)
-            ctx.draw(levels[0], in: strip, from: CGRect(x: 0, y: CGFloat(bandH - featherH), width: CGFloat(W), height: CGFloat(featherH)))
+            if let stripImg = levels[0].cropping(to: CGRect(x: 0, y: CGFloat(bandH - featherH), width: CGFloat(W), height: CGFloat(featherH))) {
+                ctx.draw(stripImg, in: strip)
+            }
             ctx.restoreGState()
         }
         return ctx.makeImage()

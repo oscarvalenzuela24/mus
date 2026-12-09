@@ -770,9 +770,10 @@ final class LocalPlayer: NSObject {
         if FileManager.default.fileExists(atPath: dest.path) { return }
         guard !tallJpegHashes.contains(hash) else { return }
         tallJpegHashes.insert(hash)
+        let fb = artFullBleed
         Task.detached(priority: .utility) { [weak self] in
             var wrote = false
-            if let L = ArtworkComposer.layers(for: img, size: CGSize(width: 720, height: 960), soft: false, fullBleed: artFullBleed),
+            if let L = ArtworkComposer.layers(for: img, size: CGSize(width: 720, height: 960), soft: false, fullBleed: fb),
                let frame = ArtworkComposer.firstFrame(L, size: CGSize(width: 720, height: 960), mode: .tall),
                let data = frame.jpegData(compressionQuality: 0.85) {
                 wrote = (try? data.write(to: dest, options: .atomic)) != nil
@@ -798,8 +799,9 @@ final class LocalPlayer: NSObject {
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
         guard !generatingHashes.contains(hash), !prefetching.contains("clip-" + hash) else { return }
         generatingHashes.insert(hash)
+        let fb = artFullBleed
         Task.detached(priority: .medium) { [weak self] in
-            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir, fullBleed: artFullBleed) { [weak self] in
+            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir, fullBleed: fb) { [weak self] in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, Self.stableHash(self.coverRef) == hash else { return }
                     self.publish()
