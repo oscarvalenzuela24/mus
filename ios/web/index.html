@@ -966,7 +966,7 @@ async function loadLyrics(m, k, attempt){
   if (hit === undefined) { try { const v = JSON.parse(localStorage.getItem(ck)); hit = v == null ? undefined : v; } catch (e) {} }
   if (hit === 0) { hit = undefined; try { localStorage.removeItem(ck); } catch (e) {} }
   if (hit) { if (hit.plain) return showLyrics(hit.s.split('\n').map(x => ({ t:0, s:x })), true); return showLyrics(parseLRC(hit.s), false); }
-  if (!attempt) { note('Buscando letras…'); setTimeout(function(){ if (k === key) note('Sin letra sincronizada por ahora…'); }, 2500); }
+  if (!attempt) { note('Buscando letras…'); setTimeout(function(){ if (k === key && !(L && L.length)) note('Sin letra sincronizada por ahora…'); }, 2500); /* si la letra ya llego, la nota no debe borrarla */ }
   // con el servicio del PC vivo, dale 2 s a la letra empujada antes de ir a la red
   if (!attempt && realPal && !pushedLyr && !SPOTIFY_MODE) { await new Promise(r => setTimeout(r, 2000)); if (k !== key) return;
     if (pushedLyr && kEq(pushedLyr.key, k)) return usePushedLyrics(k); }
