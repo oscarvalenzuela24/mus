@@ -92,6 +92,13 @@ final class LocalPlayer: NSObject {
         configureRemoteCommands()
         #endif
         configureAudioSession()
+        // Pre-arrancar el looper de silencio AHORA (sin audio del SDK todavia):
+        // si el primer play() llegara con el SDK sonando, interrumpe a WebKit
+        // (pausa a ~1 s) — y al bloquear pasaria lo mismo. Ya sonando, al
+        // bloquear no hay ningun arranque nuevo que pueda interrumpirlo.
+        ensureKeepAlivePlayer()
+        keepAlivePlayer?.play()
+        keepAliveActive = true
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
             guard let self else { return }
             if let item = self.player.currentItem {
@@ -117,7 +124,7 @@ final class LocalPlayer: NSObject {
         // (con título/artista y arte animado) sea el último escritor.
         let publishT = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if self.webPlaying {
+            if self.webPlaying && UIApplication.shared.applicationState != .active {
                 self.ensureKeepAlivePlayer()
                 if self.keepAlivePlayer?.timeControlStatus != .playing { self.setKeepAlive(true) }
             }
@@ -136,7 +143,8 @@ final class LocalPlayer: NSObject {
             if self.webPlaying { self.ensureKeepAlivePlayer(); self.setKeepAlive(true); self.keepAlivePlayer?.play() }
         }
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self, self.webPlaying else { return }
+            guard let self else { return }
+            if !self.webPlaying { self.keepAlivePlayer?.pause(); return } // sin audio web: no quedarse en segundo plano en silencio
             self.ensureKeepAlivePlayer()
             self.setKeepAlive(true)
             self.keepAlivePlayer?.play()
@@ -469,11 +477,10 @@ final class LocalPlayer: NSObject {
         if on {
             keepAliveOff?.cancel(); keepAliveOff = nil
             ensureKeepAlivePlayer()
-            if UIApplication.shared.applicationState == .active {
-                // En primer plano el audio del WKWebView no necesita el looper:
-                // arrancarlo aqui interrumpe a WebKit (pausa a ~1 s). Solo se
-                // reproduce al bloquear/pasar a segundo plano (handlers).
-                keepAlivePlayer?.pause()
+            if UIApplication.shared.applicationState == .active && webPlaying && keepAlivePlayer?.timeControlStatus != .playing {
+                // No REINICIAR el looper en primer plano mientras suena el SDK:
+                // arrancarlo tras una pausa interrumpe a WebKit (pausa a ~1 s).
+                // Pre-arrancado en init, al bloquear ya suena y no hay arranque nuevo.
             } else {
                 keepAlivePlayer?.play()
             }
@@ -631,7 +638,7 @@ final class LocalPlayer: NSObject {
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
             syncModel27(m)
             claimAudioSession()
-            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed)")
+            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1)")
             return
         }
         #endif
