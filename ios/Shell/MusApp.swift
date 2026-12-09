@@ -42,6 +42,14 @@ struct MusApp: App {
             }
             UserDefaults.standard.set(true, forKey: "artClipsV16")
         }
+        // v5: recorte inteligente del modo B y tall generados en prefetch/descarga; barrer v4 y tallA/B.
+        if !UserDefaults.standard.bool(forKey: "artClipsV17") {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
+            for name in names where name.hasSuffix("_3x4v4a.mp4") || name.hasSuffix("_3x4v4b.mp4") || name.hasSuffix("_tallA.jpg") || name.hasSuffix("_tallB.jpg") {
+                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
+            }
+            UserDefaults.standard.set(true, forKey: "artClipsV17")
+        }
         // Barrer descargas interrumpidas (.part) de sesiones anteriores.
         if let names = try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path) {
             for name in names where name.contains(".part-") {

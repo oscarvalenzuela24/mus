@@ -375,3 +375,38 @@ comandos y reintento tras 404), B1/B2/B4–B7/B9.
   agrupa por ese nombre (con conteo y peso) y lo suelto va a «Descargado
   suelto». Los ficheros siguen planos en disco; la agrupación es de
   la lista (el siguiente/anterior local sigue la lista global).
+
+## 7. Smart-crop B, offline sin pausas, local-primero y playlists offline
+
+- **Modo B inteligente** (`smartCrop` en `ArtworkVideo.swift`): mapa de
+  importancia en miniatura de 96 px (gradiente^1.5 + desviación +
+  saturación), difuminado radio 2, ventana de menor coste con prioridad
+  al centro; ancla de zoom en el centroide de importancia recortada al
+  centro de la ventana y factor de zoom reducido (0.3× del respiro) si los
+  bordes del recorte son ricos. Si ninguna ventana es segura (`lostBest`
+  >0.20, ambos bordes >8 % con pérdida >0.12, o desplazar no ayuda),
+  **cae a la composición entera A para esa portada** aunque el modo sea B.
+  Versión de ficheros v5 (`_3x4v5a/_3x4v5b`, `_tallA5/_tallB5`); Apple no
+  recorta en runtime: recompone el artista a mano (3:4 propio, safe area
+  de texto/logos); esto aproxima ese juicio sin ML. En online el Lock
+  sigue siendo estático (sesión WebKit): el tall nuevo se genera y guarda
+  al sonar (también en prefetch de la siguiente y al descargar: sale del
+  gate iOS 26 y `generateClipsDetached` ahora escribe el JPEG tall).
+- **Offline sin pausas espurias**: la sesión clásica ahora incluye al
+  player local (`[player, ka]`) y publica su info para locales; el looper
+  no se apaga al entrar en segundo plano si suena un local ni al dar play
+  a un fichero; el elemento JS de silencio ya no se re-arma en `localMode`
+  (peleaba con el AVPlayer); el poll no mata el local recién empezado
+  (gracia 10 s); `timeObserver` no convierte `.waiting` en pausa; repeat
+  de un tema recrea el ítem; `clearMedia` no pisa el local.
+- **Local primero también con internet**: `playTrackSmart` busca copia
+  local por `dlmeta.spid` (luego por nombre) y la reproduce, salvo DJ.
+- **Cola local por grupo**: `enterLocalMode` deriva el grupo de
+  `dlmeta.pl`; next/prev/fin/error/aleatorio caminan la cola del grupo
+  ordenada por `dlmeta.ord` (descargas nuevas), no la lista global.
+- **Playlists offline**: «Mis playlists» lista los grupos descargados
+  (construidos desde la caché de descargas, no escaneando localStorage)
+  y `renderLocalPlaylist` los abre con cabecera, reproducir todo y
+  aleatorio, también sin red. Borrar una descarga ya limpia su `dlmeta`.
+- **Lock al día**: `setPositionState` se refresca cada 2 s en `tickLoop`
+  sin reconstruir metadata (la clave de dedupe no incluía posición).

@@ -109,7 +109,7 @@ final class LocalPlayer: NSObject {
             // publica ahi la metadata del Lock para la fuente web. Si esta
             // sesion desplaza a WebKit y vuelve la pausa en bloqueo, revertir
             // (ver ios/AUDIO-iOS.md §2).
-            session = MPNowPlayingSession(players: [ka])
+            session = MPNowPlayingSession(players: [player, ka])
             session?.automaticallyPublishesNowPlayingInfo = false
         }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
@@ -126,8 +126,9 @@ final class LocalPlayer: NSObject {
                 }
             }
             if self.readyNotified, !self.currentFile.isEmpty, !self.interruptionActive, let item = self.player.currentItem, item.status == .readyToPlay {
-                let actual = self.player.timeControlStatus == .playing
-                if actual != self.isPlayingNow { self.markPlaying(actual) }
+                // Solo voltear con estados firmes: .waiting (buffering/seek) no es una pausa.
+                if self.player.timeControlStatus == .playing, !self.isPlayingNow { self.markPlaying(true) }
+                else if self.player.timeControlStatus == .paused, self.isPlayingNow { self.markPlaying(false) }
             }
             self.pushLocalState()
             self.refreshElapsed()
@@ -157,12 +158,13 @@ final class LocalPlayer: NSObject {
         }
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
-            if !self.webPlaying { self.keepAlivePlayer?.pause(); return } // sin audio web: no quedarse en segundo plano en silencio
+            if !self.webPlaying && self.currentFile.isEmpty { self.keepAlivePlayer?.pause(); return } // sin audio web ni local: no quedarse en segundo plano en silencio
             self.ensureKeepAlivePlayer()
             self.setKeepAlive(true)
         })
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
+            self.interruptionActive = false // defensivo: un ended perdido no debe bloquear claim/sync para siempre
             if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
                 self.player.play()
             }
@@ -197,6 +199,7 @@ final class LocalPlayer: NSObject {
                         // Lo que suena es Spotify dentro del WKWebView: reanudar es del JS.
                         self.onMediaCommand?("resume")
                     } else {
+                        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [])
                         try? AVAudioSession.sharedInstance().setActive(true)
                         self.resume()
                     }
@@ -252,6 +255,7 @@ final class LocalPlayer: NSObject {
             guard let self else { return }
             if !self.currentFile.isEmpty {
                 self.lastClaimAt = .distantPast
+                self.interruptionActive = false
                 let wasPlaying = self.isPlayingNow
                 let url = MusSchemeHandler.musDir.appendingPathComponent(self.currentFile)
                 self.failedNotified = false
@@ -323,7 +327,7 @@ final class LocalPlayer: NSObject {
 
     func play(fileName: String) {
         configureAudioSession()
-        setKeepAlive(false)
+        keepAliveOff?.cancel(); keepAliveOff = nil; keepAliveActive = true // el looper ya suena o no: no programar su apagado al sonar un local
         failedNotified = false
         readyNotified = false
         baseElapsed = 0
@@ -612,7 +616,7 @@ final class LocalPlayer: NSObject {
         let sq = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
         let tall = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
-        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v4b" : "v4a")"
+        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v5b" : "v5a")"
         let fb = artFullBleed
         if !t.isEmpty && t != lastPrimaryTitle { primaryConfirmed = false }
         Task { @MainActor in
@@ -669,6 +673,13 @@ final class LocalPlayer: NSObject {
                 let info = classicNowPlayingInfo()
                 if let session { session.nowPlayingInfoCenter.nowPlayingInfo = info }
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+            } else if !currentFile.isEmpty && !title.isEmpty {
+                // Fuente local: publicar tambien por la sesion clasica (ligada al
+                // player real) para que el sistema mantenga el audio en segundo
+                // plano; el framework sigue pintando el arte animado.
+                let info = classicNowPlayingInfo()
+                if let session { session.nowPlayingInfoCenter.nowPlayingInfo = info }
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
             }
             onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1) cs=\(session?.isActive ?? false)")
             return
@@ -682,7 +693,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func refreshElapsed() {
-        if #available(iOS 27.0, *), npModel != nil { return }
+        if #available(iOS 27.0, *), npModel != nil, currentFile.isEmpty { return }
         guard !title.isEmpty, let session else { return }
         for center in [session.nowPlayingInfoCenter, MPNowPlayingInfoCenter.default()] {
             guard var info = center.nowPlayingInfo else { continue }
@@ -750,7 +761,7 @@ final class LocalPlayer: NSObject {
         }
     }
 
-    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v4\(artFullBleed ? "b" : "a").mp4" }
+    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v5\(artFullBleed ? "b" : "a").mp4" }
 
     /// Modo de portada elegido en la app (A entera / B pantalla completa):
     /// regenera tall/clips del tema actual en el nuevo modo.
@@ -765,8 +776,11 @@ final class LocalPlayer: NSObject {
     /// artwork alto de la metadata WebKit (la sesion que hoy manda en el Lock).
     private func ensureTallJpeg() {
         guard let img = artworkImage, !coverRef.isEmpty else { return }
-        let hash = Self.stableHash(coverRef)
-        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B" : "A").jpg")
+        ensureTallJpeg(image: img, hash: Self.stableHash(coverRef))
+    }
+
+    private func ensureTallJpeg(image img: UIImage, hash: String) {
+        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B5" : "A5").jpg")
         if FileManager.default.fileExists(atPath: dest.path) { return }
         guard !tallJpegHashes.contains(hash) else { return }
         tallJpegHashes.insert(hash)
@@ -790,9 +804,9 @@ final class LocalPlayer: NSObject {
     /// Genera (una vez por portada, en segundo plano) los clips 1:1 y 3:4 del
     /// arte animado de iOS 26+ y republica el Now Playing si sigue esta pista.
     private func ensureAnimatedClips() {
+        ensureTallJpeg() // el JPEG tall va sin gate iOS 26: es la metadata WebKit de cualquier version
         guard #available(iOS 26.0, *), let img = artworkImage, !coverRef.isEmpty else { return }
         let hash = Self.stableHash(coverRef)
-        ensureTallJpeg()
         let dir = MusSchemeHandler.musDir
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
         let tall = dir.appendingPathComponent(tallClipName(hash))
@@ -864,6 +878,7 @@ final class LocalPlayer: NSObject {
         let dir = MusSchemeHandler.musDir
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
         let tall = dir.appendingPathComponent(tallClipName(hash))
+        ensureTallJpeg(image: image, hash: hash)
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
         guard !generatingHashes.contains(hash), !prefetching.contains("clip-" + hash) else { return }
         prefetching.insert("clip-" + hash)

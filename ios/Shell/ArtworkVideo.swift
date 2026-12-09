@@ -17,7 +17,7 @@ enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage?; let fullBleed: Bool }
+    struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage?; let fullBleed: Bool; let anchorX: CGFloat; let anchorY: CGFloat; let zoomFactor: CGFloat }
     private static let ci = CIContext()
     private static let blurSigmas: [Double] = [3, 10, 24, 48]
     private static let blurBands: [(CGFloat, CGFloat)] = [(0.04, 0.28), (0.24, 0.52), (0.48, 0.78), (0.72, 1.0)]
@@ -41,16 +41,21 @@ enum ArtworkComposer {
         guard let cg = normalized(image) else { return nil }
         if size.height > size.width {
             if fullBleed {
-                // Modo B (pantalla completa): la portada rellena el 3:4 con aspect-fill (recorta lados).
-                guard let fb = aspectFill(cg, size: size) else { return nil }
-                let softFb = soft ? blurred(fb, sigma: 18) : nil
-                return Layers(cover: fb, ext: fb, extSoft: softFb, fullBleed: true)
+                // Modo B inteligente: recorte por importancia; si no hay ventana
+                // segura (texto/logos en ambos bordes), cae a la composicion entera.
+                let dec = smartCrop(cg, targetAspect: size.width / size.height)
+                if dec.useFull, let fb = aspectFill(cg, size: size, offX: dec.offX, offY: dec.offY) {
+                    let softFb = soft ? blurred(fb, sigma: 18) : nil
+                    return Layers(cover: fb, ext: fb, extSoft: softFb, fullBleed: true, anchorX: dec.ax, anchorY: dec.ay, zoomFactor: dec.zoom)
+                }
+                guard let pair = extendedTall(cg, size: size, soft: soft) else { return nil }
+                return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
             }
             // Sin composicion vertical valida: nil (antes se devolvia la portada cuadrada y se estiraba a 3:4).
             guard let pair = extendedTall(cg, size: size, soft: soft) else { return nil }
-            return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false)
+            return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
         }
-        return Layers(cover: cg, ext: cg, extSoft: nil, fullBleed: false)
+        return Layers(cover: cg, ext: cg, extSoft: nil, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
     }
 
     /// Máscara vertical lineal: negro abajo (`from`) → blanco arriba (`to`).
@@ -79,15 +84,139 @@ enum ArtworkComposer {
         return made
     }
 
-    /// Aspect-fill centrado al tamaño dado (modo B: pantalla completa, recorta lados).
-    private static func aspectFill(_ cg: CGImage, size: CGSize) -> CGImage? {
+    /// Aspect-fill al tamaño dado con recorte desde (offX, offY) en píxeles de
+    /// la fuente (modo B). Sin offsets, centrado.
+    private static func aspectFill(_ cg: CGImage, size: CGSize, offX: CGFloat = -1, offY: CGFloat = -1) -> CGImage? {
         guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
                                   bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
         ctx.interpolationQuality = .high
         let sc = max(size.width / CGFloat(max(1, cg.width)), size.height / CGFloat(max(1, cg.height)))
         let w = CGFloat(cg.width) * sc, h = CGFloat(cg.height) * sc
-        ctx.draw(cg, in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
+        let ovX = max(0, w - size.width), ovY = max(0, h - size.height)
+        let cx = offX >= 0 ? offX * sc : ovX / 2
+        let cy = offY >= 0 ? offY * sc : ovY / 2
+        // X: recortar más por la izquierda desplaza la imagen a la izquierda.
+        // Y (contexto bottom-up): recortar más por arriba desplaza la imagen abajo.
+        ctx.draw(cg, in: CGRect(x: -cx, y: cy + size.height - h, width: w, height: h))
         return ctx.makeImage()
+    }
+
+    /// Recorte inteligente (modo B): mapa de importancia (gradiente^1.5 +
+    /// desviación + saturación×gradiente) sobre una miniatura de 96 px,
+    /// difuminado radio 2; se elige la ventana de menor coste (importancia
+    /// perdida + corte en bordes + prioridad al centro). Si ninguna ventana
+    /// conserva lo esencial (texto/logos en ambos bordes), useFull=false y
+    /// el llamador cae a la composición entera. Función pura de los píxeles:
+    /// clip, JPEG y previews coinciden siempre.
+    private static func smartCrop(_ cg: CGImage, targetAspect: CGFloat) -> (offX: CGFloat, offY: CGFloat, ax: CGFloat, ay: CGFloat, zoom: CGFloat, useFull: Bool) {
+        let scw = CGFloat(max(1, cg.width)), sch = CGFloat(max(1, cg.height))
+        let visW0 = min(scw, sch * targetAspect), visH0 = min(sch, scw / targetAspect)
+        let centerDec = (offX: (scw - visW0) / 2, offY: (sch - visH0) / 2, ax: CGFloat(0.5), ay: CGFloat(0.5), zoom: CGFloat(1), useFull: true)
+        let TW = 96
+        let TH = max(16, Int((CGFloat(TW) * sch / scw).rounded()))
+        guard let ctx = CGContext(data: nil, width: TW, height: TH, bitsPerComponent: 8, bytesPerRow: TW * 4,
+                                  space: srgb, bitmapInfo: bitmapInfo), let data = ctx.data else { return centerDec }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: TW, height: TH))
+        let px = data.bindMemory(to: UInt8.self, capacity: TW * TH * 4)
+        var ys = [Float](repeating: 0, count: TW * TH)
+        var mean: Float = 0
+        for y in 0..<TH { for x in 0..<TW {
+            let i = (y * TW + x) * 4
+            let v = (0.299 * Float(px[i + 2]) + 0.587 * Float(px[i + 1]) + 0.114 * Float(px[i])) / 255
+            ys[y * TW + x] = v; mean += v
+        } }
+        mean /= Float(TW * TH)
+        var imp = [Float](repeating: 0, count: TW * TH)
+        for y in 0..<TH { for x in 0..<TW {
+            let i = y * TW + x
+            let xm = max(0, x - 1), xp = min(TW - 1, x + 1), ym = max(0, y - 1), yp = min(TH - 1, y + 1)
+            let g = abs(ys[y * TW + xp] - ys[y * TW + xm]) + abs(ys[yp * TW + x] - ys[ym * TW + x])
+            let o = i * 4
+            let r = Float(px[o + 2]), gn = Float(px[o + 1]), b = Float(px[o])
+            let sat = (max(r, max(gn, b)) - min(r, min(gn, b))) / 255
+            let dev = abs(ys[i] - mean)
+            imp[i] = pow(g, 1.5) + 0.25 * dev * dev + 0.20 * sat * g
+        } }
+        var tmp = [Float](repeating: 0, count: imp.count)
+        for y in 0..<TH { for x in 0..<TW { var s: Float = 0; for d in -2...2 { s += imp[y * TW + min(TW - 1, max(0, x + d))] }; tmp[y * TW + x] = s / 5 } }
+        var bl = [Float](repeating: 0, count: imp.count)
+        for y in 0..<TH { for x in 0..<TW { var s: Float = 0; for d in -2...2 { s += tmp[min(TH - 1, max(0, y + d)) * TW + x] }; bl[y * TW + x] = s / 5 } }
+        imp = bl
+        let totalAll = imp.reduce(0, +)
+        guard totalAll > 0.001 else { return centerDec }
+        func pickAxis(_ sums: [Float], _ n: Int, _ win: Int) -> (off: Int, lost: Float, lostCenter: Float, stripL: Float, stripR: Float) {
+            var pref = [Float](repeating: 0, count: n + 1)
+            for i in 0..<n { pref[i + 1] = pref[i] + sums[i] }
+            let tot = pref[n]
+            guard tot > 0, win >= 1, win < n else { return (0, 0, 0, 0, 0) }
+            let slack = n - win
+            func lostAt(_ d: Int) -> Float { 1 - (pref[d + win] - pref[d]) / tot }
+            let center = slack / 2
+            var best = center, bestJ = Float.greatestFiniteMagnitude
+            let avgCol = tot / Float(n)
+            for dist in 0...slack {
+                for cand in [center - dist, center + dist] {
+                    guard cand >= 0, cand <= slack else { continue }
+                    let eL = cand > 0 ? sums[cand - 1] : 0
+                    let eR = cand + win < n ? sums[cand + win] : 0
+                    let boundary = avgCol > 0 ? ((eL + eR) / 2) / avgCol : 0
+                    let cd = slack > 0 ? abs(Float(cand) - Float(center)) / (Float(slack) / 2) : 0
+                    let j = lostAt(cand) + 0.05 * boundary + 0.03 * cd * cd
+                    if j < bestJ { bestJ = j; best = cand }
+                }
+            }
+            let stripN = max(1, n / 8)
+            return (best, lostAt(best), lostAt(center), pref[stripN] / tot, (pref[n] - pref[n - stripN]) / tot)
+        }
+        var colSums = [Float](repeating: 0, count: TW)
+        var rowSums = [Float](repeating: 0, count: TH)
+        for y in 0..<TH { for x in 0..<TW { let v = imp[y * TW + x]; colSums[x] += v; rowSums[y] += v } }
+        let srcAspect = scw / sch
+        let winW = targetAspect < srcAspect ? min(TW, max(8, Int((CGFloat(TH) * targetAspect).rounded()))) : TW
+        let winH = targetAspect > srcAspect ? min(TH, max(8, Int((CGFloat(TW) / targetAspect).rounded()))) : TH
+        let axr = pickAxis(colSums, TW, winW)
+        let ayr = pickAxis(rowSums, TH, winH)
+        let lostBest = max(axr.lost, ayr.lost)
+        let lostCenter = max(axr.lostCenter, ayr.lostCenter)
+        let bothRich = (axr.stripL > 0.08 && axr.stripR > 0.08) || (ayr.stripL > 0.08 && ayr.stripR > 0.08)
+        let useFull = !(lostBest > 0.20 || (bothRich && lostBest > 0.12) || (lostCenter > 0.15 && lostBest > lostCenter - 0.02))
+        guard useFull else { return (centerDec.offX, centerDec.offY, 0.5, 0.5, 1, false) }
+        var axv: CGFloat = 0.5
+        if winW < TW {
+            var s: Float = 0, t: Float = 0
+            for y in 0..<TH { for x in axr.off..<(axr.off + winW) { let v = imp[y * TW + x]; s += v * Float(x); t += v } }
+            if t > 0 {
+                let c = s / t
+                let lo = Float(axr.off) + Float(winW) * 0.25, hi = Float(axr.off) + Float(winW) * 0.75
+                axv = CGFloat((min(max(c, lo), hi) - Float(axr.off)) / Float(winW))
+            }
+        }
+        var ayv: CGFloat = 0.5
+        if winH < TH {
+            var s: Float = 0, t: Float = 0
+            for y in ayr.off..<(ayr.off + winH) { for x in 0..<TW { let v = imp[y * TW + x]; s += v * Float(y); t += v } }
+            if t > 0 {
+                let c = s / t
+                let lo = Float(ayr.off) + Float(winH) * 0.25, hi = Float(ayr.off) + Float(winH) * 0.75
+                // En el lienzo (bottom-up) el ancla Y se invierte respecto a la miniatura.
+                ayv = 1 - CGFloat((min(max(c, lo), hi) - Float(ayr.off)) / Float(winH))
+            }
+        }
+        var zoomF: CGFloat = 1
+        func axisZoom(_ sums: [Float], _ off: Int, _ win: Int) -> CGFloat {
+            guard win > 0, win < sums.count else { return 1 }
+            var pref = [Float](repeating: 0, count: sums.count + 1)
+            for i in 0..<sums.count { pref[i + 1] = pref[i] + sums[i] }
+            let vis = pref[off + win] - pref[off]
+            guard vis > 0 else { return 1 }
+            let band = max(1, win * 3 / 100)
+            let edge = (pref[off + band] - pref[off]) + (pref[off + win] - pref[off + win - band])
+            return edge / vis > 0.12 ? 0.3 : 1
+        }
+        if winW < TW { zoomF = min(zoomF, axisZoom(colSums, axr.off, winW)) }
+        if winH < TH { zoomF = min(zoomF, axisZoom(rowSums, ayr.off, winH)) }
+        return (offX: CGFloat(axr.off) / CGFloat(TW) * scw, offY: CGFloat(ayr.off) / CGFloat(TH) * sch, ax: axv, ay: ayv, zoom: zoomF, useFull: true)
     }
 
     private static func blurred(_ img: CGImage, sigma: Double) -> CGImage? {
@@ -256,8 +385,11 @@ enum ArtworkComposer {
         ctx.fill(CGRect(origin: .zero, size: size))
         if mode == .tall {
             if L.fullBleed {
-                // Modo B: pantalla completa con zoom lento (respiro) y cruce a suave.
-                let r = fill(L.ext, size, zoom: 1.0 + 0.05 * e)
+                // Modo B: pantalla completa con zoom lento anclado en el sujeto
+                // (no en el centro) y cruce a suave; el factor lo baja si el
+                // recorte ya va justo de bordes.
+                let z = CGFloat(1.0 + 0.05 * e * Double(L.zoomFactor))
+                let r = CGRect(x: L.anchorX * size.width * (1 - z), y: L.anchorY * size.height * (1 - z), width: size.width * z, height: size.height * z)
                 ctx.draw(L.ext, in: r)
                 let a = CGFloat(0.45 * e)
                 if a > 0.002, let softImg = L.extSoft {
@@ -293,7 +425,7 @@ enum ArtworkComposer {
 enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, onTallDone: (() -> Void)? = nil) {
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: fullBleed,
-               out: dir.appendingPathComponent("art-\(hash)_3x4v4\(fullBleed ? "b" : "a").mp4"))
+               out: dir.appendingPathComponent("art-\(hash)_3x4v5\(fullBleed ? "b" : "a").mp4"))
         onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
                out: dir.appendingPathComponent("art-\(hash)_1x1v3.mp4"))
