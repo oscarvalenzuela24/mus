@@ -146,7 +146,6 @@ final class LocalPlayer: NSObject {
             if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
                 self.player.play()
             }
-            if self.keepAliveActive { self.keepAlivePlayer?.play() }
             self.requestPrimary27(force: true)
             self.publish()
         })
@@ -185,7 +184,7 @@ final class LocalPlayer: NSObject {
                 if self.wasPlayingBeforeInterruption {
                     self.requestPrimary27(force: true)
                     if self.currentFile.isEmpty {
-                        if opts.contains(.shouldResume) { self.setKeepAlive(true); self.keepAlivePlayer?.play() }
+                        if opts.contains(.shouldResume) { self.setKeepAlive(true) }
                         else { self.webPlaying = false; self.markPlaying(false); self.setKeepAlive(false) }
                     }
                 }
@@ -227,7 +226,6 @@ final class LocalPlayer: NSObject {
                 self.keepAlivePlayer = nil; self.keepAliveLooper = nil
                 self.ensureKeepAlivePlayer()
                 self.setKeepAlive(true)
-                self.keepAlivePlayer?.play()
             }
         }
         NotificationCenter.default.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main) { [weak self] _ in
@@ -252,7 +250,6 @@ final class LocalPlayer: NSObject {
             self.keepAlivePlayer = nil; self.keepAliveLooper = nil
             self.ensureKeepAlivePlayer()
             self.setKeepAlive(true)
-            self.keepAlivePlayer?.play()
         }
     }
 
@@ -472,7 +469,14 @@ final class LocalPlayer: NSObject {
         if on {
             keepAliveOff?.cancel(); keepAliveOff = nil
             ensureKeepAlivePlayer()
-            keepAlivePlayer?.play()
+            if UIApplication.shared.applicationState == .active {
+                // En primer plano el audio del WKWebView no necesita el looper:
+                // arrancarlo aqui interrumpe a WebKit (pausa a ~1 s). Solo se
+                // reproduce al bloquear/pasar a segundo plano (handlers).
+                keepAlivePlayer?.pause()
+            } else {
+                keepAlivePlayer?.play()
+            }
         } else if was {
             // Solo al pasar de sonar a pausa; estados repetidos no reprograman.
             let off = DispatchWorkItem { [weak self] in

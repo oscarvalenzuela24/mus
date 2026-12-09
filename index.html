@@ -2109,6 +2109,12 @@ function spotifyControl(role, v){
             if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); pollSoon(); });
         }
         if (hasTitle) {
+          if (localActive && sdkReady && sdkPlayer && sdkPlayer.resume) {
+            /* En este equipo: activar el elemento y reanudar EN el SDK (el play por
+               API solo no desbloquea el elemento tras una interrupcion/pausa). */
+            return activateSdk().then(function(){ try { var rp5 = sdkPlayer.resume(); if (rp5 && rp5.catch) rp5.catch(function(){}); } catch (e) {} return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }); }).then(function(r){
+              if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); pollSoon(); });
+          }
           return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }).then(function(r){
             if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo reanudar (' + r.status + ')', 3500, true); pollSoon(); });
         }
@@ -2403,7 +2409,7 @@ function initSdk(){
           if (window.__fbKey !== fk) { window.__pbErrCount = 1; window.__fbKey = fk; }
           else window.__pbErrCount = (window.__pbErrCount || 0) + 1;
           window.__fbAt = Date.now();
-          if (window.__pbErrCount < 2) return;
+          if (window.__pbErrCount < 2) { if (!window.__pbResAt || Date.now() - window.__pbResAt > 5000) { window.__pbResAt = Date.now(); activateSdk().then(function(){ try { if (sdkPlayer && sdkPlayer.resume) { var rp4 = sdkPlayer.resume(); if (rp4 && rp4.catch) rp4.catch(function(){}); } } catch (e) {} }); } return; }
           window.__pbErrCount = 0;
           var tr = { id: M.id || '', uri: M.id ? 'spotify:track:' + M.id : '', name: M.title, artists: M.artist ? M.artist.split(', ').map(function(n){ return { name: n }; }) : [], duration_ms: M.dur || 0, album: { images: M.coverUrl ? [{ url: M.coverUrl }] : [] } };
           if (window.NativeBridge && NativeBridge.ytDownload) {
@@ -2424,8 +2430,7 @@ function initSdk(){
       window.__afKey = fk; window.__afAt = Date.now();
       lastSdkError = 'autoplay bloqueado (reintentado)'; try { localStorage.setItem('sp_sdk_error', lastSdkError); } catch (e) {}
       console.log('sdk autoplay_failed');
-      activateSdk();
-      try { if (window.__musDJ && sdkPlayer.resume) { var rp = sdkPlayer.resume(); if (rp && rp.catch) rp.catch(function(){}); } else sdkPlayer.getCurrentState().then(function(st){ if (st && st.paused) sdkPlayer.togglePlay(); }).catch(function(){}); } catch (e) {}
+      activateSdk().then(function(){ try { if (sdkPlayer && sdkPlayer.resume) { var rp = sdkPlayer.resume(); if (rp && rp.catch) rp.catch(function(){}); } } catch (e) {} });
     });
     try { var cp = sdkPlayer.connect(); if (cp && cp.catch) cp.catch(function(){}); } catch (e) {}
   };
@@ -2819,7 +2824,7 @@ function playDJ(force){
   if (!force && window.__musDJ && M && M.title) { toast('El DJ ya está sonando'); if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false); return; }
   toast('Tu DJ de Spotify está eligiendo…', 3000);
   async function goLocalDJ(){
-    try { await Promise.race([activateSdk(), new Promise(function(r){ setTimeout(r, 800); })]); } catch (e) {}
+    try { await Promise.race([activateSdk(), new Promise(function(r){ setTimeout(r, 2500); })]); } catch (e) {} /* la activacion debe confirmarse antes del play por API o iOS lo bloquea */
     return spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId), { method: 'PUT', json: { context_uri: DJ_URI } }).then(function(r){
       if (r.status >= 200 && r.status < 300) {
         window.__musDJ = true; window.__preferLocal = true; expectTrack = null; lastPollTrack = null; localActive = true;
@@ -3377,7 +3382,7 @@ async function playTrackSmart(t, contextUri){
   window.__transportGen = (window.__transportGen || 0) + 1;
   if (t && t.is_playable === false) { playYouTubeInstead(t); return; }
   if (t && t.id && fbIds[t.id]) { playYouTubeInstead(t); return; }
-  try { await Promise.race([activateSdk(), new Promise(function(r){ setTimeout(r, 800); })]); } catch (e) {}
+  try { await Promise.race([activateSdk(), new Promise(function(r){ setTimeout(r, 2500); })]); } catch (e) {} /* la activacion debe confirmarse antes del play por API o iOS lo bloquea */
   expectTrack = { uri: t.uri, at: Date.now(), prevUri: (M && M.id) ? 'spotify:track:' + M.id : '', track: t, gen: window.__transportGen || 0 };
   if (contextUri) playContext(contextUri, t.uri);
   else playUris([t.uri]);
