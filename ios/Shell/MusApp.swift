@@ -16,6 +16,15 @@ struct MusApp: App {
             }
             UserDefaults.standard.set(true, forKey: "artClipsV12")
         }
+        // Una sola vez: borrar los clips del algoritmo anterior (filas estiradas)
+        // para que se regeneren con el fade detallado por columna.
+        if !UserDefaults.standard.bool(forKey: "artClipsV13") {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
+            for name in names where name.hasPrefix("art-") && (name.hasSuffix("_1x1.mp4") || name.hasSuffix("_3x4.mp4")) {
+                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
+            }
+            UserDefaults.standard.set(true, forKey: "artClipsV13")
+        }
     }
     var body: some Scene {
         WindowGroup {
