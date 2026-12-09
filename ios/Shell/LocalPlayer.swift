@@ -172,7 +172,11 @@ final class LocalPlayer: NSObject {
             let url = MusSchemeHandler.musDir.appendingPathComponent(self.currentFile)
             self.failedNotified = false
             self.readyNotified = false
-            self.player.replaceCurrentItem(with: AVPlayerItem(url: url))
+            for token in self.localItemTokens { NotificationCenter.default.removeObserver(token) }
+            self.localItemTokens.removeAll()
+            let newItem = AVPlayerItem(url: url)
+            self.player.replaceCurrentItem(with: newItem)
+            self.registerLocalItemObservers(newItem)
             if wasPlaying { self.player.play() }
         }
     }
@@ -199,6 +203,7 @@ final class LocalPlayer: NSObject {
         // WebKit comparte la sesion: si ya esta como queremos, no la toques.
         if s.category == .playback, s.mode == .default, s.categoryOptions.isEmpty {
             lastClaimAt = now
+            session?.becomeActiveIfPossible(completion: nil) // categoria correcta pero la sesion/framework puede estar inactivo (WebKit la comparte)
             return
         }
         do {
@@ -229,10 +234,25 @@ final class LocalPlayer: NSObject {
         localItemTokens.removeAll()
         let item = AVPlayerItem(url: url)
         player.replaceCurrentItem(with: item)
+        registerLocalItemObservers(item)
+        player.play()
+        markPlaying(true)
+        if item.status == .failed {
+            markPlaying(false)
+            onError?(item.error?.localizedDescription ?? "no se pudo reproducir el archivo")
+        }
+        // La portada/pista se anuncia desde setMediaInfo (JS conoce título y artista).
+    }
+
+    /// Observers de fin/fallo de un item local. Se vuelve a registrar al
+    /// restaurar el item tras mediaServicesWereLost (los observers viejos
+    /// quedaban ligados al item descartado y el fin de pista se perdia).
+    private func registerLocalItemObservers(_ item: AVPlayerItem) {
         // Fin de pista -> el JS avanza a la siguiente (advanceAfterLocalEnded).
         let endedToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.markPlaying(false)
+            self.setKeepAlive(false) // nada suena ya: no dejar el WAV mudo en bucle con el movil bloqueado
             self.baseElapsed = 0
             self.currentFile = ""
             self.readyNotified = false
@@ -250,13 +270,6 @@ final class LocalPlayer: NSObject {
             self.onError?(msg)
         }
         localItemTokens.append(failedToken)
-        player.play()
-        markPlaying(true)
-        if item.status == .failed {
-            markPlaying(false)
-            onError?(item.error?.localizedDescription ?? "no se pudo reproducir el archivo")
-        }
-        // La portada/pista se anuncia desde setMediaInfo (JS conoce título y artista).
     }
 
     func pause() { wasPlayingBeforeInterruption = false; interruptionActive = false; player.pause(); markPlaying(false) }
@@ -428,6 +441,7 @@ final class LocalPlayer: NSObject {
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
             syncModel27(m)
+            claimAudioSession()
             onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category)")
             return
         }
@@ -510,13 +524,16 @@ final class LocalPlayer: NSObject {
             }
             publish(); return
         }
-        let local = MusSchemeHandler.musDir.appendingPathComponent(cover)
-        if let img = UIImage(contentsOfFile: local.path) {
+        if let name = MusSchemeHandler.safeName(cover),
+           let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(name).path) {
             artworkImage = img; publish(); ensureAnimatedClips(); return
         }
         guard let url = URL(string: cover) else { publish(); return }
-        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-" + Self.stableHash(cover) + ".jpg")
         let hash = Self.stableHash(cover)
+        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-" + hash + ".jpg")
+        if let img = UIImage(contentsOfFile: dest.path) {
+            artworkImage = img; publish(); ensureAnimatedClips(); return
+        }
         Task {
             if let (data, response) = try? await URLSession.shared.data(from: url),
                (response as? HTTPURLResponse)?.statusCode == 200,
@@ -644,7 +661,9 @@ final class LocalPlayer: NSObject {
 
     private func registerCommands(_ center: MPRemoteCommandCenter) {
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            self?.onMediaCommand?("togglePlayPause"); return .success
+            guard let self else { return .success }
+            if !self.currentFile.isEmpty { self.isPlayingNow ? self.pause() : self.resume(); return .success }
+            self.onMediaCommand?("togglePlayPause"); return .success
         }
         center.playCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("play"); return .success }
         center.pauseCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("pause"); return .success }
@@ -652,7 +671,8 @@ final class LocalPlayer: NSObject {
         center.previousTrackCommand.addTarget { [weak self] _ in self?.onMediaCommand?("prev"); return .success }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
             if let e = event as? MPChangePlaybackPositionCommandEvent {
-                self?.onMediaCommand?("seek:\(Int(e.positionTime * 1000))")
+                if let self, !self.currentFile.isEmpty { self.seek(milliseconds: Int(e.positionTime * 1000)) }
+                else { self?.onMediaCommand?("seek:\(Int(e.positionTime * 1000))") }
             }
             return .success
         }

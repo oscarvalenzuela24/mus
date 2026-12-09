@@ -85,7 +85,15 @@ def load_tokens(path: Path) -> bytes:
     try:
         mode = path.stat().st_mode & 0o777
         if mode & 0o077:
-            print(f"AVISO: {path} tiene permisos {oct(mode)}; se recomienda 0600.", file=sys.stderr)
+            try:
+                path.chmod(0o600)
+            except OSError:
+                raise SystemExit(f"FALLA: {path} tiene permisos {oct(mode)} y no se pudo corregir a 0600; chmod 600 \"{path}\" y reintenta.")
+            if path.stat().st_mode & 0o077:
+                raise SystemExit(f"FALLA: {path} sigue legible por grupo/otros tras chmod 600; no se sirve nada.")
+            print(f"Permisos de {path} corregidos a 0600.", file=sys.stderr)
+    except SystemExit:
+        raise
     except OSError:
         pass
     data = json.loads(path.read_text())
@@ -207,11 +215,14 @@ class Handler(BaseHTTPRequestHandler):
         # El refresh presentado a Spotify debe ser el ultimo conocido: eso
         # encadena la rotacion (el nuevo par solo se acepta si viene de
         # canjear el par vigente, no de un par inventado).
-        if not hmac.compare_digest(presented, self._current_refresh()):
-            self._send(403, b"forbidden")
-            return
-        persist(self.file_path, access, refresh, expires, (qs.get("scope") or [""])[0])
-        self.tokens = minimal({"access_token": access, "refresh_token": refresh, "expires_in": expires})
+        # Atomico bajo STATE_LOCK: validar contra el par vigente y persistir
+        # sin que otro update concurrente se cuele entre ambas operaciones.
+        with STATE_LOCK:
+            if not hmac.compare_digest(presented, self._current_refresh()):
+                self._send(403, b"forbidden")
+                return
+            persist(self.file_path, access, refresh, expires, (qs.get("scope") or [""])[0])
+            self.tokens = minimal({"access_token": access, "refresh_token": refresh, "expires_in": expires})
         self._send(200, b'{"ok":true}', "application/json", {"Access-Control-Allow-Origin": "*"})
         print("Par rotado persistido desde la TV.", flush=True)
 

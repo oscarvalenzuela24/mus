@@ -13,12 +13,14 @@ final class DownloadManager {
     private let cancelLock = NSLock()
     func cancelDownload(id: Int) { cancelLock.lock(); cancelledIDs.insert(id); cancelLock.unlock() }
     func isCancelled(id: Int) -> Bool { cancelLock.lock(); defer { cancelLock.unlock() }; return cancelledIDs.contains(id) }
+    func clearCancelled(id: Int) { cancelLock.lock(); cancelledIDs.remove(id); cancelLock.unlock() } /* los ids del JS renacen en cada carga de pagina */
 
     private func sanitize(_ base: String) -> String {
         let bad = CharacterSet(charactersIn: "/\\:?*\"<>|")
         let s = base.unicodeScalars.map { bad.contains($0) ? "-" : Character($0) }
         let cleaned = String(s).trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "mus" : cleaned
+        if cleaned.isEmpty { return "mus" }
+        return String(cleaned.prefix(120)) /* lejos del limite de 255 bytes por componente de fichero */
     }
 
     @discardableResult func saveFile(name: String, base64: String) -> Bool {
@@ -44,9 +46,11 @@ final class DownloadManager {
         let bgTask = UIApplication.shared.beginBackgroundTask(withName: "mus-download-\(id)") { [weak self] in
             self?.cancelDownload(id: id)
         }
+        clearCancelled(id: id)
         let base = sanitize(baseName)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             defer {
+                self?.clearCancelled(id: id)
                 if bgTask != .invalid {
                     DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(bgTask) }
                 }
@@ -358,12 +362,19 @@ enum Innertube {
                 var result: (Int, Data, HTTPURLResponse?)?
                 var failure: Error?
                 let sem = DispatchSemaphore(value: 0)
-                URLSession.shared.dataTask(with: req) { d, r, error in
+                let task = URLSession.shared.dataTask(with: req) { d, r, error in
                     if let error { failure = error }
                     result = ((r as? HTTPURLResponse)?.statusCode ?? -1, d ?? Data(), r as? HTTPURLResponse)
                     sem.signal()
-                }.resume()
-                sem.wait()
+                }
+                task.resume()
+                // Esperas por rebanadas: si expira el background task (o el deadline), se cancela el chunk en curso en vez de bloquear hasta el timeout de red.
+                var waited = false
+                while !waited {
+                    if shouldCancel?() == true { task.cancel(); throw err("cancelled") }
+                    if Date() > downloadDeadline { task.cancel(); throw err("descarga excedio el tiempo") }
+                    waited = sem.wait(timeout: .now() + 2) == .success
+                }
                 if let failure {
                     if attempt < 3 { Thread.sleep(forTimeInterval: 0.6); continue chunkFetch }
                     throw failure
@@ -378,6 +389,18 @@ enum Innertube {
                 }
                 code = r.0; data = r.1; resp = r.2
                 break chunkFetch
+            }
+            // Total del Content-Range tambien en 416 ("bytes */TOTAL"), y en 206 el rango debe empezar en lo ya escrito.
+            if let cr = resp?.value(forHTTPHeaderField: "Content-Range"), let slash = cr.lastIndex(of: "/") {
+                let totalStr = cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+                if let tot = Int(totalStr), tot > 0 { expected = tot }
+                if code == 206 {
+                    let rangePart = cr[..<slash]
+                    if rangePart.hasPrefix("bytes "), let dash = rangePart.lastIndex(of: "-") {
+                        let startStr = rangePart[rangePart.index(rangePart.startIndex, offsetBy: 6)..<dash].trimmingCharacters(in: .whitespaces)
+                        if let rstart = Int(startStr), rstart != written { throw err("rango desplazado del servidor (\(rstart) != \(written))") }
+                    }
+                }
             }
             if code == 416 { break }
             guard code == 200 || code == 206 else { throw err("HTTP \(code) al descargar") }

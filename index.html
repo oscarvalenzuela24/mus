@@ -1078,11 +1078,16 @@ function run(role, v){
 }
 let busyT; const busy = () => { E.title.style.opacity = .45; clearTimeout(busyT); busyT = setTimeout(() => E.title.style.opacity = '', 4000); };
 function resync(ms, playing){ base = ms; at = performance.now(); if (M && playing != null) M.playing = playing; }
+var seekApiT = null, seekApiV = 0;
 function seekTo(ms){
   ms = Math.max(0, Math.round(ms || 0));
   if (M && M.dur) ms = Math.min(ms, M.dur);
   mediaEpoch++;
-  if (run('seek', Math.round(ms / 1000)) && M) { resync(ms); posDirty = true; }
+  if (localMode) { if (run('seek', Math.round(ms / 1000)) && M) { resync(ms); posDirty = true; } return; }
+  if (M) { resync(ms); posDirty = true; }
+  seekApiV = Math.round(ms / 1000);
+  if (seekApiT) clearTimeout(seekApiT);
+  seekApiT = setTimeout(function(){ seekApiT = null; run('seek', seekApiV); }, 250);
 }
 $('prev').onclick = () => { if (run('prev')) { T.press = performance.now(); busy(); } }; $('next').onclick = () => { if (run('next')) { T.press = performance.now(); busy(); } };
 $('play').onclick = () => {
@@ -1686,6 +1691,7 @@ function forceRelogin(bypassDefer){
   try { clearTimeout(pollTimer); } catch (e) {}
   try { homeCache = { at: 0, ok: false, recent: [], playlists: [], status: 0 }; } catch (e) {}
   try { ['sp_access', 'sp_refresh', 'sp_expires', 'sp_verifier', 'sp_oauth_state', 'sp_tizen_login_url', 'sp_tizen_login', 'sp_lan', 'sp_lan_secret', 'sp_scope'].forEach(function(k){ localStorage.removeItem(k); }); } catch (e) {}
+  try { window.__emptySince = 0; M = null; key = ''; onState({ media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false } }); setHub(true); } catch (e) {}
   showLogin(true);
   setHubStatus('Sesión caducada', 'Vuelve a conectar tu Spotify', 'sin señal');
   toast('Tu sesión de Spotify caducó: vuelve a conectarte', 5000, true);
@@ -1790,7 +1796,7 @@ function logApi(status, path){
 function spotifyApiReq(path, opts, tries){
   if (tries === 0 && (opts.method || 'GET') === 'GET' && spBackoffLeft(path, 'GET') > 0) { logApi('429e', path); return Promise.resolve({ status: 429, json: null, synthetic: true }); }
   return spotifyToken(false).then(function(token){
-    if (!token) { var er = new Error('no-token'); er.status = 0; throw er; }
+    if (!token) { if (window.__pendingRelogin) { try { forceRelogin(true); } catch (e) {} } var er = new Error('no-token'); er.status = 0; throw er; }
     function doFetch(t){
       var headers = { 'Authorization': 'Bearer ' + t };
       var body = null;
@@ -1922,12 +1928,12 @@ function pollPlayer(){
          suena otra (salto) o no arranca, rescatarla por YouTube en este equipo */
       /* Salto automático en la cola (sin expectTrack): la pista anterior apenas sonó -> rescatarla (sin aprenderla: puede ser un skip manual tuyo fuera de mus) */
       if (!window.__musDJ && localActive && r.json.item && r.json.is_playing && lastPollTrack && lastPollTrack.uri !== r.json.item.uri && lastPollTrack.wasPlaying && Date.now() - lastSkipAt > 8000) {
-        var heardMs = Math.min(lastPollTrack.lastPos || 0, Date.now() - lastPollTrack.at);
+        var heardMs = (lastPollTrack.lastPos || 0) + (Date.now() - lastPollTrack.at); /* cota superior de escucha: progreso en la ultima muestra + tiempo desde esa muestra */
         if (heardMs < 3500 && lastPollTrack.track && (lastPollTrack.track.duration_ms || 0) > 10000) { var gt = lastPollTrack.track; toast('Esa canción no suena ahí; probando YouTube…', 3500); playYouTubeInstead(gt, false); }
       }
       if (r.json.item) {
         if (!lastPollTrack || lastPollTrack.uri !== r.json.item.uri) lastPollTrack = { uri: r.json.item.uri, at: Date.now(), lastPos: r.json.progress_ms || 0, wasPlaying: !!r.json.is_playing, track: r.json.item };
-        else { lastPollTrack.lastPos = r.json.progress_ms || 0; lastPollTrack.wasPlaying = !!r.json.is_playing; }
+        else { lastPollTrack.lastPos = r.json.progress_ms || 0; lastPollTrack.wasPlaying = !!r.json.is_playing; lastPollTrack.at = Date.now(); }
       }
       if (expectTrack) {
         var expUri = r.json.item && r.json.item.uri, expAge = Date.now() - expectTrack.at;
@@ -1957,7 +1963,7 @@ function pollPlayer(){
       schedulePoll(12000);
     } else if (r.status === 403 || r.status === 404) { refreshExtDevice(); schedulePoll(15000); }
     else schedulePoll(8000);
-  }).catch(function(){ pollInFlight = false; schedulePoll(8000); });
+  }).catch(function(){ pollInFlight = false; if (window.__pendingRelogin) { try { forceRelogin(true); } catch (e) {} return; } schedulePoll(8000); });
 }
 /* --- Controles --- */
 function devParam(sep){ return (localActive && localDeviceId) ? sep + 'device_id=' + encodeURIComponent(localDeviceId) : ''; }
@@ -2113,7 +2119,7 @@ function refreshExtDevice(){
 function transferToDevice(id, name){
   function attempt(){ return spotifyApi('/me/player', { method: 'PUT', json: { device_ids: [id], play: true } }); }
   return attempt().then(function(r){
-    if ((r.status === 404 || r.status === 403)) return new Promise(function(res){ setTimeout(function(){ attempt().then(res); }, 900); });
+    if ((r.status === 404 || r.status === 403)) return new Promise(function(res){ setTimeout(function(){ attempt().then(res, function(){ res({ status: 0, json: null }); }); }, 900); });
     return r;
   }).then(function(r){
     if (r.status >= 200 && r.status < 300) { window.__preferLocal = false; toast('Sonando en ' + name); pollSoon(); return true; }
@@ -2167,14 +2173,14 @@ function checkFavLibrary(){
 }
 function spotifyToggleFav(){
   if (!M || !M.id) { toast('Sin canción de Spotify', 3000, true); return; }
-  var on = !favOf(key), id = M.id;
-  favs[key] = on; paintFav();
+  var on = !favOf(key), id = M.id, k = key;
+  favs[k] = on; paintFav();
   libSet(id, on).then(function(r){
     if (r.status >= 200 && r.status < 300) {
-      try { on ? localStorage.setItem('fav:' + key, '1') : localStorage.removeItem('fav:' + key); } catch (e) {}
+      try { on ? localStorage.setItem('fav:' + k, '1') : localStorage.removeItem('fav:' + k); } catch (e) {}
       toast(on ? 'Añadido a Me gusta' : 'Eliminado de Me gusta');
-    } else { favs[key] = !on; paintFav(); toast('No se pudo guardar (' + r.status + ')', 4000, true); }
-  }).catch(function(){ favs[key] = !on; paintFav(); toast('Error de red al guardar', 4000, true); });
+    } else { favs[k] = !on; if (k === key) paintFav(); toast('No se pudo guardar (' + r.status + ')', 4000, true); }
+  }).catch(function(){ favs[k] = !on; if (k === key) paintFav(); toast('Error de red al guardar', 4000, true); });
 }
 /* --- Web Playback SDK: registra ESTE equipo como dispositivo de Spotify Connect --- */
 /* Cada instalación es SU PROPIO mus: nombre único por equipo para saber adónde va el audio */
@@ -2252,6 +2258,7 @@ function initSdk(){
         window.__sdkWatch = setInterval(function(){
           try {
             if (!sdkPlayer || !sdkReady) return;
+            if (localMode) return; /* suena un local: el SDK pausado no pisa titulo/letras */
             sdkPlayer.getCurrentState().then(function(st){
               if (!st || !st.track_window || !st.track_window.current_track) return;
               if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) {
@@ -2274,7 +2281,7 @@ function initSdk(){
       setTimeout(function(){ try { if (sdkPlayer && !localDeviceId) sdkPlayer.connect(); } catch (e) {} }, 2500);
     });
     sdkPlayer.addListener('player_state_changed', function(st){
-      if (!st) return;
+      if (!st || localMode) return;
       window.__preferLocal = true;
       syncKeepAwake(!st.paused);
       var t = st.track_window && st.track_window.current_track;
@@ -2699,7 +2706,7 @@ function playBody(body){
     var q = devId ? '?device_id=' + encodeURIComponent(devId) : '';
     function go(){ return spotifyApi('/me/player/play' + q, { method: 'PUT', json: body }); }
     return go().then(function(r){
-      if (devId && (r.status === 404 || r.status === 403)) return new Promise(function(res){ setTimeout(function(){ go().then(res); }, 900); });
+      if (devId && (r.status === 404 || r.status === 403)) return new Promise(function(res){ setTimeout(function(){ go().then(res, function(){ res({ status: 0, json: null }); }); }, 900); });
       return r;
     });
   }
@@ -2826,7 +2833,7 @@ async function renderRecent(){
   panelTab = 'lib'; syncTabs();
   setPanelTitle('Reproducido recientemente'); setPanelNote('Cargando…');
   var body = $('panelBody'); body.textContent = '';
-  var r = await spotifyApi('/me/player/recently-played?limit=10');
+  var r; try { r = await spotifyApi('/me/player/recently-played?limit=10'); } catch (e) { r = { status: 0, json: null }; }
   if (!panelSeqOk(seq)) return;
   fetchStatus = r.status;
   if (r.status === 429) schedulePanelRetry(function(){ if (panelSeqOk(seq)) renderRecent(); }, spBackoffLeft('/me/player/recently-played', 'GET') + 500);
@@ -2846,29 +2853,42 @@ function updateVolUI(pct){
   var vb = $('volBar');
   if (vb && pct >= 0) { vb.setAttribute('aria-valuemin', '0'); vb.setAttribute('aria-valuemax', '100'); vb.setAttribute('aria-valuenow', String(Math.round(pct))); }
 }
+var volApiT = null, volApiPct = 0;
 function setVolume(pct){
   pct = Math.max(0, Math.min(100, Math.round(pct)));
   currentVolume = pct; updateVolUI(pct);
-  spotifyApi('/me/player/volume?volume_percent=' + pct + devParam('&'), { method: 'PUT' }).then(function(r){
+  volApiPct = pct;
+  if (volApiT) clearTimeout(volApiT);
+  volApiT = setTimeout(function(){ volApiT = null; spotifyApi('/me/player/volume?volume_percent=' + volApiPct + devParam('&'), { method: 'PUT' }).then(function(r){
     if (r.status >= 300) {
       toast('Este dispositivo no acepta volumen por API (' + r.status + ')', 3500, true);
-      spotifyApi('/me/player').then(function(r2){ if (r2.json && r2.json.device && r2.json.device.volume_percent != null) { currentVolume = r2.json.device.volume_percent; updateVolUI(currentVolume); } });
+      spotifyApi('/me/player').then(function(r2){ if (r2.json && r2.json.device && r2.json.device.volume_percent != null) { currentVolume = r2.json.device.volume_percent; updateVolUI(currentVolume); } }).catch(function(){});
     }
   }).catch(function(){});
+  }, 250);
 }
 function playQueueItem(uri){
-  return spotifyApi('/me/player/next?uri=' + encodeURIComponent(uri) + devParam('&'), { method: 'POST' }).then(function(r){
-    if (r.status >= 200 && r.status < 300) { toast('Reproduciendo'); pollSoon(); return true; }
-    toast('No se pudo saltar a esa canción (' + r.status + ')', 3500, true);
+  /* POST /me/player/next NO acepta uri (se ignoraba y saltaba al siguiente):
+     solo se puede saltar al primero de la cola; al resto no llega la API. */
+  return spotifyApi('/me/player/queue' + devParam('?')).then(function(r){
+    var q = (r.json && r.json.queue) || [], first = q[0] ? unwrapTrack(q[0]) : null;
+    if (first && first.uri === uri) {
+      return spotifyApi('/me/player/next' + devParam('?'), { method: 'POST' }).then(function(r2){
+        if (r2.status >= 200 && r2.status < 300) { toast('Reproduciendo'); pollSoon(); return true; }
+        toast('No se pudo saltar a esa canción (' + r2.status + ')', 3500, true);
+        return false;
+      });
+    }
+    toast('Spotify no deja saltar a un tema concreto de la cola: pulsa siguiente hasta llegar a él', 4500, true);
     return false;
-  }).catch(function(){ return false; });
+  }).catch(function(){ toast('Sin conexión con Spotify al leer la cola', 3500, true); return false; });
 }
 async function renderQueue(){
   var seq = panelSeqNext();
   panelTab = 'queue'; syncTabs();
   setPanelTitle('Cola de reproducción'); setPanelNote('Cargando…');
   var body = $('panelBody'); body.textContent = '';
-  var r = await spotifyApi('/me/player/queue');
+  var r; try { r = await spotifyApi('/me/player/queue'); } catch (e) { r = { status: 0, json: null }; }
   if (!panelSeqOk(seq)) return;
   fetchStatus = r.status;
   if (r.status === 429) schedulePanelRetry(function(){ if (panelSeqOk(seq)) renderQueue(); }, spBackoffLeft('/me/player/queue', 'GET') + 500);
@@ -2895,7 +2915,7 @@ async function doSearch(q){
   setPanelOpen(true);
   setPanelTitle('Buscar: ' + q); setPanelNote('Buscando…');
   var body = $('panelBody'); body.textContent = '';
-  var r = await spotifyApi('/search?q=' + encodeURIComponent(q) + '&type=track,playlist&limit=10');
+  var r; try { r = await spotifyApi('/search?q=' + encodeURIComponent(q) + '&type=track,playlist&limit=10'); } catch (e) { r = { status: 0, json: null }; }
   if (!panelSeqOk(seq)) return;
   fetchStatus = r.status;
   if (r.status !== 200 || !r.json) { setPanelNote('No se pudo buscar (' + r.status + ').'); try { ensureFocus(); } catch (e) {} return; }
@@ -3155,11 +3175,11 @@ async function enterLocalMode(fname){
   var disp = fname.replace(/\.[^.]+$/, ''), parts = disp.split(' - '), art = parts.length > 1 ? parts[0] : '', ttl = parts.length > 1 ? parts.slice(1).join(' - ') : disp;
   if (meta && meta.title) { ttl = meta.title; art = meta.artist || art; }
   var t = { name: ttl, artists: art ? [{ name: art }] : [], duration_ms: (meta && meta.dur) || 0, album: { images: meta && meta.cover ? [{ url: meta.cover }] : [] }, id: (meta && meta.spid) || '' };
-  await ensureLyricsCached(t);
-  setPanelOpen(false);
+  setPanelOpen(false); /* publicar ya: el audio no espera a la letra */
   if (homeOpen) closeHome();
   onState({ media: { title: ttl, artist: art, album: '', posMs: 0, durMs: t.duration_ms || 0, playing: true, id: t.id || '', coverUrl: meta && meta.cover ? meta.cover : '' } });
   startLocalSync();
+  if (ensureLyricsCached) ensureLyricsCached(t).catch(function(){});
 }
 function stopLocalAudio(){
   if (localAudio) { try { localAudio.pause(); } catch (e) {} }
@@ -3434,7 +3454,7 @@ async function renderDevices(){
   panelTab = 'dev'; syncTabs();
   setPanelTitle('Escuchar en'); setPanelNote('Buscando dispositivos…');
   var body = $('panelBody'); body.textContent = '';
-  var r = await spotifyApi('/me/player/devices');
+  var r; try { r = await spotifyApi('/me/player/devices'); } catch (e) { r = { status: 0, json: null }; }
   if (!panelSeqOk(seq)) return;
   fetchStatus = r.status;
   if (r.status === 429) schedulePanelRetry(function(){ if (panelSeqOk(seq)) renderDevices(); }, spBackoffLeft('/me/player/devices', 'GET') + 500);
@@ -3505,7 +3525,9 @@ function logoutSpotify(){
   clearTimeout(pollTimer);
   try { ['sp_access', 'sp_refresh', 'sp_expires', 'sp_verifier', 'sp_oauth_state', 'sp_tizen_login_url', 'sp_tizen_login', 'sp_lan', 'sp_lan_secret', 'sp_scope'].forEach(function(k){ localStorage.removeItem(k); }); } catch (e) {}
   setPanelOpen(false);
+  try { window.__emptySince = 0; M = null; key = ''; } catch (e) {}
   onState({ media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false } });
+  try { setHub(true); } catch (e) {}
   showLogin(true);
   setHubStatus('Sin conexión', 'Conecta tu Spotify Premium para empezar', 'sin señal');
   try { if (window.NativeBridge && NativeBridge.clearCookies) NativeBridge.clearCookies(); } catch (e) {}
@@ -3548,7 +3570,7 @@ function setHomeOpen(open){
 }
 function closeHome(){ if (!homeOpen) return; setHomeOpen(false); restorePanelFocus(); }
 function openHome(auto){
-  if (!auto) window.__bootHomeAuto = false;
+  window.__bootHomeAuto = !!auto;
   if (!isLogged()) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return; }
   setHomeOpen(true);
   setFocus($('homeClose'));
@@ -3727,7 +3749,7 @@ $('homeShuffle').onclick = function(){
     if (r.status >= 200 && r.status < 300) { curShuffle = next; updateHomeNow(); }
     else toast('Aleatorio no disponible (' + r.status + ')', 3500, true);
     pollSoon();
-  });
+  }).catch(function(){ toast('Sin conexión con Spotify', 3500, true); });
 };
 $('homeRepeat').onclick = function(){
   var order = ['off', 'context', 'track'], idx = order.indexOf(curRepeat);
@@ -3737,7 +3759,7 @@ $('homeRepeat').onclick = function(){
     if (r.status >= 200 && r.status < 300) { curRepeat = next; updateHomeNow(); }
     else toast('Repetir no disponible (' + r.status + ')', 3500, true);
     pollSoon();
-  });
+  }).catch(function(){ toast('Sin conexión con Spotify', 3500, true); });
 };
 /* Pantalla completa (nativa en la APK; API web si se abre en navegador) */
 let fsOn = false;
@@ -3855,7 +3877,7 @@ clockTick(true);
     }, 500);
     timers.push(iv);
   }
-  window.__sdkLogSet = function(on){ try { on ? start() : (box && (box.style.display = 'none')); } catch (e) {} };
+  window.__sdkLogSet = function(on){ try { if (on) start(); else { if (box) box.style.display = 'none'; timers.forEach(function(iv){ try { clearInterval(iv); } catch (e) {} }); timers.length = 0; } } catch (e) {} };
 })();
 </script>
 <script>

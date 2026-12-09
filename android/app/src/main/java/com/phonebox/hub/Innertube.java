@@ -33,7 +33,7 @@ final class Innertube {
     private static final String WEB_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
     private static final Pattern VISITOR_RE = Pattern.compile("Cg[A-Za-z0-9_%-]{40,}");
 
-    private static String visitorData;
+    private static volatile String visitorData;
 
     static final class AudioTrack {
         String url;
@@ -378,7 +378,7 @@ final class Innertube {
         }
         if (written == 0) throw new Exception("descarga vacía");
         if (expected > 0 && written != expected) throw new Exception("descarga incompleta (" + written + "/" + expected + " bytes)");
-        if (expected <= 0 && !ended416 && !ended200) throw new Exception("descarga incompleta (sin tamano total)");
+        /* Sin total conocido (sin Content-Range/Content-Length) se acepta el EOF: no hay forma de verificar integridad. */
     }
 
     private static String httpGet(String url, Map<String, String> headers) throws Exception {

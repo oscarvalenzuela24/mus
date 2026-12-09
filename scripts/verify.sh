@@ -33,6 +33,11 @@ PY
 for f in "$TMPD"/mus-script-*.js; do node --check "$f"; done
 echo "JS OK"
 
+echo "== Sintaxis JS (SDK local) y shell =="
+for f in android/app/src/main/assets/sdk/*.js; do node --check "$f"; done
+for f in scripts/*.sh tizen/*.sh; do bash -n "$f"; done
+echo "SDK/shell OK"
+
 echo "== Servidor de sesion LAN =="
 python3 -m py_compile scripts/mus-token-server.py
 echo "mus-token-server.py OK"

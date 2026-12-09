@@ -455,7 +455,7 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public String ytSearchResult(int id) {
-            String s = searchResults.get(id);
+            String s = searchResults.remove(id);
             return s == null ? "" : s;
         }
 
@@ -511,13 +511,8 @@ public class MainActivity extends Activity {
                 @Override public void run() {
                     try {
                         if (localPlayer != null && filename.equals(localFileName)) {
-                            if (!localPlayer.isPlaying()) localPlayer.start();
+                            if (localPrepared) { try { if (!localPlayer.isPlaying()) localPlayer.start(); } catch (Exception ignored) {} }
                             return;
-                        }
-                        if (localPlayer != null) {
-                            try { localPlayer.release(); } catch (Exception ignored) {}
-                            localPlayer = null;
-                            localPrepared = false;
                         }
                         File f = new File(musDir(), filename == null ? "" : filename);
                         if (filename == null || filename.contains("/") || filename.contains("\\") || filename.contains("..")
@@ -530,6 +525,11 @@ public class MainActivity extends Activity {
                             webView.evaluateJavascript("window.__localNativeError && window.__localNativeError('no-existe')", null);
                             return;
                         }
+                        if (localPlayer != null) {
+                            try { localPlayer.release(); } catch (Exception ignored) {}
+                            localPlayer = null;
+                            localPrepared = false;
+                        }
                         requestAudioFocusNative();
                         localPlayer = new android.media.MediaPlayer();
                         localPlayer.setAudioAttributes(new android.media.AudioAttributes.Builder()
@@ -540,6 +540,7 @@ public class MainActivity extends Activity {
                         localFileName = filename;
                         localPlayer.setOnPreparedListener(new android.media.MediaPlayer.OnPreparedListener() {
                             @Override public void onPrepared(android.media.MediaPlayer mp) {
+                                if (mp != localPlayer) return;
                                 localPrepared = true;
                                 mp.start();
                                 refreshLocalStateCache();
@@ -548,12 +549,14 @@ public class MainActivity extends Activity {
                         });
                         localPlayer.setOnCompletionListener(new android.media.MediaPlayer.OnCompletionListener() {
                             @Override public void onCompletion(android.media.MediaPlayer mp) {
+                                if (mp != localPlayer) return;
                                 refreshLocalStateCache();
                                 webView.evaluateJavascript("window.__localNativeEnded && window.__localNativeEnded()", null);
                             }
                         });
                         localPlayer.setOnErrorListener(new android.media.MediaPlayer.OnErrorListener() {
                             @Override public boolean onError(android.media.MediaPlayer mp, int what, int extra) {
+                                if (mp != localPlayer) return true;
                                 pausedByFocusLoss = false;
                                 duckedByFocus = false;
                                 localPrepared = false;
@@ -750,11 +753,18 @@ public class MainActivity extends Activity {
             @Override
             public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
                 long now = System.currentTimeMillis();
-                if (now - lastWebRecoveryAt < 30000) return true;
+                boolean quickRepeat = now - lastWebRecoveryAt < 30000;
                 lastWebRecoveryAt = now;
                 try { view.destroy(); } catch (Exception ignored) {}
                 if (webView == view) webView = null;
-                recreate();
+                if (quickRepeat) {
+                    // Segundo crash seguido: recrear igualmente (con respiro), nunca dejar WebView zombie.
+                    new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(new Runnable() {
+                        @Override public void run() { recreate(); }
+                    }, 4000);
+                } else {
+                    recreate();
+                }
                 return true;
             }
 
@@ -802,7 +812,7 @@ public class MainActivity extends Activity {
                 Uri uri = request.getUrl();
                 if (!ASSET_HOST.equals(uri.getHost())) return null;
                 String p = uri.getPath();
-                if (p != null && p.startsWith("/local/")) return serveLocalFile(uri);
+                if (p != null && p.startsWith("/local/")) return serveLocalFile(uri, request.getRequestHeaders());
                 return serveAsset(uri);
             }
         });
@@ -871,7 +881,17 @@ public class MainActivity extends Activity {
     }
 
     /** Sirve los audios descargados (Música/mus) para reproducirlos en el WebView. */
-    private WebResourceResponse serveLocalFile(Uri uri) {
+    private WebResourceResponse rangeNotSatisfiable(long len) {
+        WebResourceResponse r416 = new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+        java.util.Map<String, String> h416 = new java.util.HashMap<>();
+        h416.put("Content-Range", "bytes */" + len);
+        h416.put("Content-Length", "0");
+        r416.setResponseHeaders(h416);
+        r416.setStatusCodeAndReasonPhrase(416, "Range Not Satisfiable");
+        return r416;
+    }
+
+    private WebResourceResponse serveLocalFile(Uri uri, java.util.Map<String, String> reqHeaders) {
         try {
             String encoded = uri.getEncodedPath();
             if (encoded == null) return notFoundResp();
@@ -882,11 +902,52 @@ public class MainActivity extends Activity {
             File f = new File(musDir(), name);
             if (!f.exists() || !f.isFile()) return notFoundResp();
             if (!new File(musDir().getCanonicalPath()).equals(f.getCanonicalFile().getParentFile())) return notFoundResp();
-            WebResourceResponse r = new WebResourceResponse(mimeFor(name), "UTF-8", new FileInputStream(f));
+            long len = f.length();
+            long start = 0, end = len - 1;
+            boolean partial = false;
+            String range = reqHeaders != null ? reqHeaders.get("Range") : null;
+            if (range == null && reqHeaders != null) range = reqHeaders.get("range");
+            if (range != null && range.startsWith("bytes=") && len > 0) {
+                try {
+                    String spec = range.substring(6).split(",")[0].trim();
+                    int dash = spec.indexOf('-');
+                    if (dash >= 0) {
+                        String a = spec.substring(0, dash).trim(), b = spec.substring(dash + 1).trim();
+                        if (a.isEmpty()) {
+                            long suffix = Long.parseLong(b);
+                            if (suffix <= 0) throw new NumberFormatException("suffix");
+                            start = Math.max(0, len - suffix); end = len - 1;
+                        } else {
+                            start = Long.parseLong(a);
+                            end = b.isEmpty() ? len - 1 : Long.parseLong(b);
+                        }
+                        if (start < 0 || start >= len || end < start) return rangeNotSatisfiable(len);
+                        if (end >= len) end = len - 1;
+                        partial = true;
+                    }
+                } catch (NumberFormatException nfe) {
+                    return rangeNotSatisfiable(len);
+                }
+            }
+            java.io.FileInputStream fis = new java.io.FileInputStream(f);
+            if (partial && start > 0) {
+                long skipped = 0;
+                while (skipped < start) {
+                    long sk = fis.skip(start - skipped);
+                    if (sk <= 0) { if (fis.read() < 0) break; sk = 1; }
+                    skipped += sk;
+                }
+            }
+            WebResourceResponse r = new WebResourceResponse(mimeFor(name), "UTF-8", fis);
             java.util.Map<String, String> hdrs = new java.util.HashMap<>();
             hdrs.put("Cache-Control", "no-cache");
             hdrs.put("X-Content-Type-Options", "nosniff");
-            hdrs.put("Content-Length", String.valueOf(f.length()));
+            hdrs.put("Accept-Ranges", "bytes");
+            hdrs.put("Content-Length", String.valueOf(partial ? (end - start + 1) : len));
+            if (partial) {
+                hdrs.put("Content-Range", "bytes " + start + "-" + end + "/" + len);
+                r.setStatusCodeAndReasonPhrase(206, "Partial Content");
+            }
             r.setResponseHeaders(hdrs);
             return r;
         } catch (Exception e) {
@@ -975,6 +1036,7 @@ public class MainActivity extends Activity {
             }
             if (audioManager != null) {
                 if (Build.VERSION.SDK_INT >= 26) {
+                    if (focusRequest != null) { try { audioManager.abandonAudioFocusRequest(focusRequest); } catch (Exception ignored) {} focusRequest = null; }
                     focusRequest = new android.media.AudioFocusRequest.Builder(android.media.AudioManager.AUDIOFOCUS_GAIN)
                             .setAudioAttributes(new android.media.AudioAttributes.Builder()
                                     .setUsage(android.media.AudioAttributes.USAGE_MEDIA)

@@ -126,14 +126,50 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
             urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 404))
             return
         }
-        var headers = ["Content-Type": mime, "Content-Length": "\(data.count)", "X-Content-Type-Options": "nosniff"]
+        // Range (AVPlayer pide rangos para seek): sin Range, respuesta completa
+        // como siempre; con Range valido, 206 con el subrango; si no, 416.
+        var bodyData = data
+        var statusCode = 200
+        var extra: [String: String] = [:]
+        if !isIndex {
+            extra["Accept-Ranges"] = "bytes"
+            if let range = urlSchemeHandlerTask.request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes=") {
+                let spec = String(range.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
+                let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+                if parts.count == 2 {
+                    let total = data.count
+                    var start = 0, end = total - 1, okRange = true
+                    if parts[0].isEmpty {
+                        if let suffix = Int(parts[1]), suffix > 0 { start = max(0, total - suffix) } else { okRange = false }
+                    } else if let st = Int(parts[0]) {
+                        start = st
+                        end = parts[1].isEmpty ? total - 1 : (Int(parts[1]) ?? -1)
+                    } else { okRange = false }
+                    if !okRange || start < 0 || start >= total || end < start {
+                        let h416 = ["Content-Type": mime, "Content-Length": "0", "X-Content-Type-Options": "nosniff", "Content-Range": "bytes */\(total)", "Accept-Ranges": "bytes"]
+                        if let r416 = HTTPURLResponse(url: url, statusCode: 416, httpVersion: "HTTP/1.1", headerFields: h416) {
+                            urlSchemeHandlerTask.didReceive(r416)
+                            urlSchemeHandlerTask.didFinish()
+                            return
+                        }
+                    } else {
+                        if end >= total { end = total - 1 }
+                        bodyData = data.subdata(in: start..<(end + 1))
+                        statusCode = 206
+                        extra["Content-Range"] = "bytes \(start)-\(end)/\(total)"
+                    }
+                }
+            }
+        }
+        var headers = ["Content-Type": mime, "Content-Length": "\(bodyData.count)", "X-Content-Type-Options": "nosniff"]
+        for (k, v) in extra { headers[k] = v }
         if isIndex { headers["Cache-Control"] = "no-cache" }
-        guard let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers) else {
+        guard let resp = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else {
             urlSchemeHandlerTask.didFailWithError(NSError(domain: "mus", code: 500))
             return
         }
         urlSchemeHandlerTask.didReceive(resp)
-        urlSchemeHandlerTask.didReceive(data)
+        urlSchemeHandlerTask.didReceive(bodyData)
         urlSchemeHandlerTask.didFinish()
     }
 

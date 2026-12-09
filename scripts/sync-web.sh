@@ -17,6 +17,11 @@ else
   sum() { shasum -a 256 "$1" | awk '{print $1}'; }
 fi
 
+if [ "$#" -gt 0 ] && [ "${1:-}" != "--check" ]; then
+  echo "Uso: $0 [--check] (sin argumentos: sincroniza)" >&2
+  exit 2
+fi
+
 if [ "${1:-}" = "--check" ]; then
   a="$(sum "$SRC")"; b="$(sum "$ANDROID_ASSET")"; c="$(sum "$IOS_WEB")"
   if [ "$a" != "$b" ] || [ "$a" != "$c" ]; then

@@ -41,6 +41,7 @@ final class MediaNotifier {
     private final MediaSession session;
     private final BroadcastReceiver receiver;
     private String lastCoverUrl = "";
+    private volatile String coverFetchUrl = null;
     private Bitmap lastCover = null;
     private int seq = 0;
 
@@ -81,9 +82,14 @@ final class MediaNotifier {
             @Override public void run() {
                 Bitmap bmp = lastCover;
                 if (coverUrl != null && !coverUrl.equals(lastCoverUrl)) {
-                    bmp = loadCover(coverUrl);
-                    synchronized (MediaNotifier.this) {
-                        if (mySeq == seq) { lastCoverUrl = coverUrl; lastCover = bmp; }
+                    boolean claim;
+                    synchronized (MediaNotifier.this) { claim = !coverUrl.equals(coverFetchUrl); if (claim) coverFetchUrl = coverUrl; }
+                    if (claim) {
+                        bmp = loadCover(coverUrl);
+                        synchronized (MediaNotifier.this) {
+                            coverFetchUrl = null;
+                            if (mySeq == seq && bmp != null) { lastCoverUrl = coverUrl; lastCover = bmp; }
+                        }
                     }
                 }
                 final Bitmap fBmp = bmp;

@@ -24,6 +24,7 @@ on:
     paths:
       - "ios/**"
       - "index.html"
+      - "scripts/sync-web.sh"
       - ".github/workflows/build-ios.yml"
 
 jobs:
