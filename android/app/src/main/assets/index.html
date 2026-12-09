@@ -2049,6 +2049,7 @@ window.__musForeground = function(){
   } catch (e) {}
 };
 function spotifyControl(role, v){
+  try { ensureSilentLoop(); } catch (e) {}
   if (!isLogged()) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return false; }
   /* Capturar la intención AHORA, síncrono: el handler del botón voltea M.playing
      optimísticamente justo después de llamar a run(), y leerlo en el .then()
@@ -2127,8 +2128,39 @@ function spotifyControl(role, v){
   return true;
 }
 function activateSdk(){ try { if (sdkPlayer && sdkPlayer.activateElement) { var pr = sdkPlayer.activateElement(); if (pr && pr.then) return pr.catch(function(){}); } } catch (e) {} return Promise.resolve(); }
+/* Elemento de audio propio en la PAGINA PRINCIPAL (silencio en bucle del
+   servidor local, volumen ~0 sin atributo muted): su sesion WebKit es la de
+   esta pagina y toma la metadata que pushMedia publica (titulo/artista/
+   caratula), en vez de la sesion del iframe del SDK ("Spotify Embedded
+   Player"). Arrancarlo dentro del gesto, antes del play del SDK. Mismo
+   WebContent: no interrumpe al SDK como un AVPlayer. Ver AUDIO-iOS.md §2. */
+function ensureSilentLoop(){
+  if (!window.__musIOS) return;
+  try {
+    var a = window.__silentLoopEl;
+    if (!a) {
+      a = document.createElement('audio');
+      a.loop = true; a.preload = 'auto'; a.volume = 0.01;
+      a.style.display = 'none';
+      a.src = ORIGIN + '/local/keepalive.wav';
+      document.body.appendChild(a);
+      window.__silentLoopEl = a;
+      try {
+        if (navigator.mediaSession && navigator.mediaSession.setActionHandler) {
+          var act = function(cmd){ return function(){ try { if (window.__mediaCommand) window.__mediaCommand(cmd); } catch (e) {} }; };
+          navigator.mediaSession.setActionHandler('play', act('play'));
+          navigator.mediaSession.setActionHandler('pause', act('pause'));
+          navigator.mediaSession.setActionHandler('previoustrack', act('prev'));
+          navigator.mediaSession.setActionHandler('nexttrack', act('next'));
+        }
+      } catch (e) {}
+    }
+    if (a.paused) { var pr = a.play(); if (pr && pr.catch) pr.catch(function(){}); }
+  } catch (e) {}
+}
 function transferLocal(){
   if (!localDeviceId) { toast('Este equipo aún no puede reproducir localmente (' + sdkState + ')', 4500, true); return Promise.resolve(false); }
+  try { ensureSilentLoop(); } catch (e) {}
   try { stopLocalAudio(); } catch (e) {}
   activateSdk();
   return spotifyApi('/me/player', { method: 'PUT', json: { device_ids: [localDeviceId], play: true } }).then(function(r){
@@ -2820,6 +2852,7 @@ function playUris(uris){ window.__musDJ = false; window.__ytToken = (window.__yt
 const DJ_URI = 'spotify:playlist:37i9dQZF1EYkqdzj48dyYq';
 function playDJ(force){
   if (!isLogged()) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return; }
+  try { ensureSilentLoop(); } catch (e) {}
   try { activateSdk(); } catch (e) {}
   if (!force && window.__musDJ && M && M.title) { toast('El DJ ya está sonando'); if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false); return; }
   toast('Tu DJ de Spotify está eligiendo…', 3000);
@@ -3380,6 +3413,7 @@ async function playTrackSmart(t, contextUri){
   try { toast('Reproduciendo\u2026', 2500); } catch (e) {}
   window.__ytToken = (window.__ytToken || 0) + 1;
   window.__transportGen = (window.__transportGen || 0) + 1;
+  try { ensureSilentLoop(); } catch (e) {}
   if (t && t.is_playable === false) { playYouTubeInstead(t); return; }
   if (t && t.id && fbIds[t.id]) { playYouTubeInstead(t); return; }
   try { await Promise.race([activateSdk(), new Promise(function(r){ setTimeout(r, 2500); })]); } catch (e) {} /* la activacion debe confirmarse antes del play por API o iOS lo bloquea */
@@ -3497,6 +3531,7 @@ function pushMedia(){
           if (lsP.length >= 4 && lsP[3] && lsP[0] === 'true') { var rf = lsP[3]; setTimeout(function(){ if (!localMode && !(M && M.title)) { localFile = rf; localMode = true; localNativeOn = true; nativePaused = false; enterLocalMode(rf, true); } }, 0); return; }
         } catch (e) {}
       }
+      try { if (window.__silentLoopEl && !window.__silentLoopEl.paused) window.__silentLoopEl.pause(); } catch (e) {}
       try { if (navigator.mediaSession) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; } document.title = 'mus'; } catch (e) {}
       if (hasNative) { try { NativeBridge.clearMedia(); } catch (e) {} } return;
     }

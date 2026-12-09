@@ -109,6 +109,17 @@ página principal (alimenta la metadata de la propia sesión de WebKit:
 `navigator.mediaSession` ya se publica en `pushMedia`). El debug incluye
 `cs=` (sesión clásica activa) para discriminar.
 
+**Resultado:** la sesión clásica tampoco llega a pintarse (el Lock sigue
+mostrando “Spotify Embedded Player” en 27.2.1). Plan B aplicado: elemento
+de audio propio en la página principal (`ensureSilentLoop` en el JS: bucle
+de silencio `keepalive.wav` del servidor local, volumen ~0 sin `muted`,
+arrancado en el gesto antes del play del SDK) para que la sesión de WebKit
+sea la de esta página y tome la metadata de `pushMedia` (título/artista/
+carátula), con handlers `mediaSession` (play/pause/prev/next → `__mediaCommand`)
+para que los controles del Lock sigan mandando. Mismo WebContent: no debe
+interrumpir al SDK como hacía un `AVPlayer`. Pendiente en el iPhone: que
+pinte, que el audio siga en bloqueo y que los controles respondan.
+
 Si aun así se pausa: revisar `keep=` en el debug (`Now Playing iOS`):
 `keep=2` = looper sonando, `keep=0` = pausado, `keep=1` = esperando; y si la
 pausa es al instante de bloquear o tras unos segundos (separa suspensión del
