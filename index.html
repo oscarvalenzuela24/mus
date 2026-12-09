@@ -259,8 +259,8 @@ html:not(.booting) #boot { opacity: 0; }
 @keyframes bootPulse { from { opacity: .45; transform: scale(.98); } to { opacity: 1; transform: scale(1); } }
 html.lite .boot-mark { animation: none; }
 #coverbg { position: fixed; top:-14%;right:-14%;bottom:-14%;left:-14%; z-index: 0; opacity: 0; transition: opacity var(--d-amb) ease; background-size: cover; background-position: center; filter: blur(54px) saturate(1.7) brightness(.8); display: none; pointer-events: none; }
-html.rich #coverbg { display: block; }
-html.rich #coverbg.on { opacity: .62; }
+html.rich #coverbg, html.med #coverbg { display: block; }
+html.rich #coverbg.on, html.med #coverbg.on { opacity: .62; }
 html.max #coverbg.on { opacity: .7; }
 .card.hero { grid-column: span 2; }
 .card.hero img, .card.hero .cimg { aspect-ratio: 21/10; }
@@ -360,7 +360,7 @@ html.portrait #htime { font-size: calc(110px * var(--u)); }
 html:not(.lite) #card { -webkit-backdrop-filter: blur(18px) saturate(150%); backdrop-filter: blur(18px) saturate(150%); }
 /* TV en modo musica: detras de la tarjeta el fondo ya va difuminado (mesh + coverbg);
    quitar el backdrop-filter evita refiltrar esa zona cada frame con el mesh en movimiento. */
-html.tv.rich #card, html.tv.max #card { -webkit-backdrop-filter: none; backdrop-filter: none; }
+html.tv.rich #card, html.tv.max #card, html.tv.med #card { -webkit-backdrop-filter: none; backdrop-filter: none; }
 html.lite #card, html.tv.tizen #card {
   background:
     linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,.04) 100%),
@@ -571,8 +571,8 @@ html.tv.keynav #cover.focused { outline-offset: 2px; }
 html.tv.keynav button.focused, html.tv.keynav #cover.focused { animation: none; }
 html.max #cover .cv.on { animation: coverZoom 36s ease-in-out infinite alternate; }
 @keyframes coverZoom { from { transform: scale(1.02); } to { transform: scale(1.1); } }
-html.rich #fill { box-shadow: 0 0 calc(12px * var(--u)) var(--edge-glow, rgba(255,255,255,.35)); background: linear-gradient(90deg, var(--edge, #fff), #fff); }
-html.rich .l.on { background-image: linear-gradient(90deg, #fff var(--lp, 100%), rgba(255,255,255,.45) var(--lp, 100%)); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; text-shadow: none; }
+html.rich #fill, html.med #fill { box-shadow: 0 0 calc(12px * var(--u)) var(--edge-glow, rgba(255,255,255,.35)); background: linear-gradient(90deg, var(--edge, #fff), #fff); }
+html.rich .l.on, html.med .l.on { background-image: linear-gradient(90deg, #fff var(--lp, 100%), rgba(255,255,255,.45) var(--lp, 100%)); -webkit-background-clip: text; background-clip: text; color: transparent; -webkit-text-fill-color: transparent; text-shadow: none; }
 html.max #cover::after { content: ""; position: absolute; top: 0; right: 0; bottom: 0; left: 0; background: linear-gradient(115deg, transparent 30%, rgba(255,255,255,.13) 48%, transparent 62%); animation: sheen 7s ease-in-out infinite alternate; pointer-events: none; }
 @keyframes sheen { from { transform: translateX(-60%); } to { transform: translateX(60%); } }
 </style>
@@ -2355,9 +2355,10 @@ function effectiveQuality(q){
 }
 function applyQuality(q){
   var root = document.documentElement;
-  root.classList.remove('lite', 'rich', 'max');
+  root.classList.remove('lite', 'rich', 'max', 'med');
   var eff = effectiveQuality(q);
   if (eff === 'low') root.classList.add('lite');
+  else if (eff === 'medium') root.classList.add('med');
   else if (eff === 'high') root.classList.add('rich');
   else if (eff === 'max') { root.classList.add('rich'); root.classList.add('max'); }
   var b1 = $('spQuality'); if (b1) b1.textContent = 'Gráficos: ' + qualityLabel(true);
