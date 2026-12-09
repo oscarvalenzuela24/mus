@@ -20,16 +20,17 @@ trap 'restore_wgt; exit 130' INT TERM
 fail() { echo "FALLA: $*" >&2; exit 1; }
 
 echo "== Sintaxis JS (script principal) =="
-python3 - "$TMPD/mus-main-check.js" <<'PY'
+python3 - "$TMPD" <<'PY'
 import re, pathlib, sys
 src = pathlib.Path('index.html').read_text(errors='ignore')
 scripts = re.findall(r'<script>(.*?)</script>', src, re.S)
 if not scripts:
     raise SystemExit('sin <script> en index.html')
-pathlib.Path(sys.argv[1]).write_text(scripts[-1])
+for i, sc in enumerate(scripts):
+    pathlib.Path(sys.argv[1], f'mus-script-{i}.js').write_text(sc)
 print(f'scripts: {len(scripts)}')
 PY
-node --check "$TMPD/mus-main-check.js"
+for f in "$TMPD"/mus-script-*.js; do node --check "$f"; done
 echo "JS OK"
 
 echo "== Servidor de sesion LAN =="

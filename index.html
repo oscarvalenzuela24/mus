@@ -880,7 +880,7 @@ function setCover(url){
     if (cb) {
       // Ambiental pre-difuminado en canvas pequeno: el desenfoque ya viene horneado
       // (sin filtro CSS a pantalla completa en cada cambio de pista); respaldo .raw si falla.
-      var doneCb = function(u2, raw) { if (myTok !== setCoverTok) return; cb.classList.toggle('raw', !!raw); cb.style.backgroundImage = 'url("' + u2 + '")'; cb.classList.add('on'); };
+      var doneCb = function(u2, raw) { if (myTok !== setCoverTok) return; cb.classList.toggle('raw', !!raw); cb.style.filter = raw ? '' : 'none'; cb.style.backgroundImage = 'url("' + u2 + '")'; cb.classList.add('on'); };
       try {
         var im2 = new Image(); im2.crossOrigin = 'anonymous';
         im2.onload = function(){
@@ -913,7 +913,6 @@ function setCover(url){
               for (var c3 = 0; c3 < 3; c3++) a2[p2 + c3] = Math.max(0, Math.min(255, (lum + (a2[p2 + c3] - lum) * 1.7) * .95));
             }
             x2.putImageData(id2, 0, 0);
-            cb.style.filter = 'none';
             doneCb(c2.toDataURL('image/png'), false);
           } catch (e) { doneCb(String(url).replace(/"/g, ''), true); }
         };
@@ -1558,12 +1557,27 @@ function sha256B64Fallback(str){
   var K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
   var H = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
   var bytes = [], i;
-  for (i = 0; i < str.length; i++) bytes.push(str.charCodeAt(i) & 255);
+  /* UTF-8 real: charCodeAt & 255 solo coincidia con el hash nativo en ASCII. */
+  for (i = 0; i < str.length; i++) {
+    var cc = str.codePointAt(i); if (cc > 0xFFFF) i++;
+    if (cc < 0x80) bytes.push(cc);
+    else if (cc < 0x800) bytes.push(0xC0 | (cc >> 6), 0x80 | (cc & 63));
+    else if (cc < 0x10000) bytes.push(0xE0 | (cc >> 12), 0x80 | ((cc >> 6) & 63), 0x80 | (cc & 63));
+    else bytes.push(0xF0 | (cc >> 18), 0x80 | ((cc >> 12) & 63), 0x80 | ((cc >> 6) & 63), 0x80 | (cc & 63));
+  }
   var bitLen = bytes.length * 8;
   bytes.push(0x80);
   while ((bytes.length % 64) !== 56) bytes.push(0);
   bytes.push(0, 0, 0, 0, (bitLen >>> 24) & 255, (bitLen >>> 16) & 255, (bitLen >>> 8) & 255, bitLen & 255);
   function rotr(x, n){ return (x >>> n) | (x << (32 - n)); }
+  var K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
   var w = new Array(64), t, blk;
   for (blk = 0; blk < bytes.length; blk += 64) {
     for (t = 0; t < 16; t++) w[t] = (bytes[blk + t*4] << 24) | (bytes[blk + t*4 + 1] << 16) | (bytes[blk + t*4 + 2] << 8) | bytes[blk + t*4 + 3];
@@ -1913,10 +1927,10 @@ function noDeviceToast(){
    la cancion donde estaba. Solo actua si de verdad era la pantalla local. */
 function waitReady(ms){ return new Promise(function(res){ var t0 = Date.now();
   (function wk(){ if (sdkReady && localDeviceId) return res(true); if (Date.now() - t0 > ms) return res(false); setTimeout(wk, 250); })(); }); }
-function recoverLocal(){
+function recoverLocal(force){
   if (window.__recovering || !sdkPlayer || !isLogged()) return Promise.resolve(false);
   window.__recovering = true;
-  var wasPlaying = !!(M && M.playing), pos = M ? Math.round(now()) : 0, id = M && M.id;
+  var wasPlaying = force || !!(M && M.playing), pos = M ? Math.round(now()) : 0, id = M && M.id;
   return sdkPlayer.getCurrentState().catch(function(){ return null; }).then(function(st){
     return spotifyApi('/me/player/devices').then(function(r){
       var alive = r.status === 200 && r.json && (r.json.devices || []).some(function(d){ return d.id === localDeviceId; });
@@ -2840,8 +2854,6 @@ async function fetchOneLrc(title, artist, album, durSec){
   if (album) q.set('album_name', album);
   if (durSec) q.set('duration', durSec);
   var B = 'https://lrclib.net/api/';
-  var jobs = [timed(B + 'get-cached?' + q, 5000), timed(B + 'get?' + q, 6500), timed(B + 'search?q=' + encodeURIComponent(t + ' ' + a), 6500)];
-  var res = await Promise.all(jobs.map(function(p){ return p.catch(function(){ return null; }); }));
   function pick(j){
     if (!j) return null;
     if (!Array.isArray(j)) return j.syncedLyrics ? { s: j.syncedLyrics } : null;
@@ -2849,7 +2861,16 @@ async function fetchOneLrc(title, artist, album, durSec){
     c.sort(function(x, y){ return Math.abs((x.duration || durSec) - durSec) - Math.abs((y.duration || durSec) - durSec); });
     return c.length ? { s: c[0].syncedLyrics } : null;
   }
-  for (var i = 0; i < res.length; i++) { var pk = pick(res[i]); if (pk) return pk; }
+  /* Una peticion a la vez (get-cached suele acertar y corta): en rafaga LRCLIB responde 429. */
+  var jobs = [[B + 'get-cached?' + q, 5000], [B + 'get?' + q, 6500], [B + 'search?q=' + encodeURIComponent(t + ' ' + a), 6500]];
+  var res = [];
+  for (var si = 0; si < jobs.length; si++) {
+    var jj = null;
+    try { jj = await timed(jobs[si][0], jobs[si][1]); } catch (e) { continue; }
+    if (!jj) continue;
+    res.push(jj);
+    var pk = pick(jj); if (pk) return pk;
+  }
   for (var j = 0; j < res.length; j++) {
     var jj = res[j], pl = Array.isArray(jj) ? jj.find(function(x){ return x.plainLyrics; }) : (jj && jj.plainLyrics ? jj : null);
     if (pl) return { s: pl.plainLyrics, plain: 1 };
@@ -3310,7 +3331,7 @@ window.__mediaCommand = function(cmd){
   if (cmd === 'togglePlayPause') { $('play').click(); }
   else if (cmd === 'play') { if (M && !M.playing) $('play').click(); }
   else if (cmd === 'pause') { if (M && M.playing) $('play').click(); }
-  else if (cmd === 'resume') { recoverLocal(); }
+  else if (cmd === 'resume') { recoverLocal(true); }
   else if (cmd === 'next') $('next').click();
   else if (cmd === 'prev') $('prev').click();
   else if (cmd.indexOf('seek:') === 0) seekTo(parseInt(cmd.slice(5), 10) || 0);

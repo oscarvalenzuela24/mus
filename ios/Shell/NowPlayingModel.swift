@@ -32,12 +32,21 @@ final class NowPlayingModel: MediaSessionRepresentable {
     var clipTallURL: URL?
     var animatedArtworkID = ""
 
-    private static func previewData(_ img: UIImage, tall: Bool) -> Data {
+    /// Preview del arte animado ya compuesta: una vez por portada y variante
+    /// (el sistema la pide varias veces y la composicion extendida es pesada).
+    private static let previewCache = NSCache<NSString, NSData>()
+
+    private static func previewData(_ img: UIImage, tall: Bool, artID: String) -> Data {
+        let key = artID + (tall ? "|tall" : "|square")
+        if let hit = previewCache.object(forKey: key as NSString) { return hit as Data }
         let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
         guard img.size.width > 0, img.size.height > 0 else { return transparentPNG }
-        if let L = ArtworkComposer.layers(for: img, size: size),
-           let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square) {
-            return f.jpegData(compressionQuality: 0.85) ?? transparentPNG
+        // soft: false: en el primer fotograma la segunda variante no se ve.
+        if let L = ArtworkComposer.layers(for: img, size: size, soft: false),
+           let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square),
+           let d = f.jpegData(compressionQuality: 0.85) {
+            previewCache.setObject(d as NSData, forKey: key as NSString)
+            return d
         }
         return transparentPNG
     }
@@ -67,7 +76,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
                 supportedAspectRatios: [.square, .tall],
                 preview: { _, ratio in
                     if let img {
-                        return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall))
+                        return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall, artID: animID))
                     }
                     return try ArtworkRepresentation(data: Self.transparentPNG)
                 },
