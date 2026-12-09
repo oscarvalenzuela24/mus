@@ -40,6 +40,7 @@ final class LocalPlayer: NSObject {
     private var artworkImage: UIImage?
     private var generatingHashes = Set<String>()
     private var tallJpegHashes = Set<String>()
+    private var lastPrefetchHash: String = ""
     /// Modo de portada elegido en la app: false = A entera (fade), true = B pantalla completa.
     private var artFullBleed = UserDefaults.standard.bool(forKey: "musArtFullBleed")
     private var animCache: [String: AnyObject] = [:]
@@ -619,7 +620,8 @@ final class LocalPlayer: NSObject {
     @available(iOS 27.0, *)
     private func syncModel27(_ m: NowPlayingModel) {
         // El modelo es @MainActor: se lee el estado aqui y se muta en el hop.
-        let t = title, a = artist, dur = durationSec, el = elapsedNow(), playing = isPlayingNow
+        let liveDur = player.currentItem?.duration.seconds ?? 0
+        let t = title, a = artist, dur = durationSec > 0 ? durationSec : (liveDur.isFinite && liveDur > 0 ? liveDur : 0), el = elapsedNow(), playing = isPlayingNow
         let img = artworkImage
         let artID = "mus-art-" + Self.stableHash(coverRef) + (artworkImage != nil ? "-ok" : "-wait")
         let hashNow = Self.stableHash(coverRef)
@@ -730,7 +732,7 @@ final class LocalPlayer: NSObject {
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
         var total: Int64 = 0
         var entries: [(String, Date, Int64)] = []
-        for name in names where name.hasPrefix("art-") && (name.hasSuffix(".mp4") || name.hasSuffix(".jpg")) {
+        for name in names where name.hasPrefix("art-") && (name.hasSuffix(".mp4") || name.hasSuffix(".jpg")) && !name.contains(".tmp-") {
             let p = dir.appendingPathComponent(name).path
             guard let attrs = try? FileManager.default.attributesOfItem(atPath: p) else { continue }
             let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
@@ -741,6 +743,7 @@ final class LocalPlayer: NSObject {
         for (name, _, size) in entries.sorted(by: { $0.1 < $1.1 }) {
             if total < 200 * 1024 * 1024 { break }
             if name.contains(hash) { continue }
+            if !lastPrefetchHash.isEmpty && name.contains(lastPrefetchHash) { continue }
             if (try? FileManager.default.removeItem(atPath: dir.appendingPathComponent(name).path)) != nil { total -= size }
         }
     }
@@ -800,11 +803,11 @@ final class LocalPlayer: NSObject {
     }
 
     private func ensureTallJpeg(image img: UIImage, hash: String) {
-        if ArtworkComposer.isBackgrounded { return }
         let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B6" : "A6").jpg")
         if FileManager.default.fileExists(atPath: dest.path) { return }
-        guard !tallJpegHashes.contains(hash) else { return }
-        tallJpegHashes.insert(hash)
+        let fk = "\(hash)|\(artFullBleed ? "b" : "a")"
+        guard !tallJpegHashes.contains(fk) else { return }
+        tallJpegHashes.insert(fk)
         let fb = artFullBleed
         Task.detached(priority: .utility) { [weak self] in
             var wrote = false
@@ -816,7 +819,7 @@ final class LocalPlayer: NSObject {
             let didWrite = wrote
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.tallJpegHashes.remove(hash)
+                self.tallJpegHashes.remove(fk)
                 if didWrite { self.onTallReady?(hash) } // avisa al JS: su sondeo puede haber expirado (A1)
             }
         }
@@ -859,7 +862,7 @@ final class LocalPlayer: NSObject {
         let hash = Self.stableHash(urlString)
         let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash).jpg")
         if FileManager.default.fileExists(atPath: dest.path) {
-            if let img = UIImage(contentsOfFile: dest.path) { generateClipsDetached(image: img, hash: hash) }
+            if let img = UIImage(contentsOfFile: dest.path) { lastPrefetchHash = hash; generateClipsDetached(image: img, hash: hash) }
             return
         }
         guard !prefetching.contains(hash) else { return }
@@ -869,7 +872,7 @@ final class LocalPlayer: NSObject {
                (response as? HTTPURLResponse)?.statusCode == 200,
                let img = UIImage(data: data) {
                 try? data.write(to: dest, options: .atomic)
-                await MainActor.run { [weak self] in self?.generateClipsDetached(image: img, hash: hash) }
+                await MainActor.run { [weak self] in self?.lastPrefetchHash = hash; self?.generateClipsDetached(image: img, hash: hash) }
             }
             _ = await MainActor.run { [weak self] in self?.prefetching.remove(hash) }
         }

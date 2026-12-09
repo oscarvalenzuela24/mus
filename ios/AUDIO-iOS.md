@@ -657,3 +657,37 @@ auditorías + búsqueda, y mejorar todo el sistema de comunicaciones.
 - **Experimento `ApplicationPrimary` revertido**: no muestra en Lock por
   diseño (solo `SystemPrimary` muestra, y esa pausa el audio al bloquear
   al expulsar a WebKit). Online seguirá estático; animado solo en locals.
+
+## 12. Frescura de info, portadas en ambos modos, aleatorio y hub (build `209f492`+)
+
+Auditoría completa en 4 frentes (info/portadas/aleatorio/hub) con estas
+correcciones, sin tocar la propiedad de sesiones verificada:
+
+- **Portadas teletransportadas al bloquear**: el JPEG tall ya se genera
+  también en background con renderer de software (`ciSoft`, sin GPU,
+  que en background mata la app), así que bloquear justo tras «play»
+  ya no deja el tall esperando al primer desbloqueo. La decisión de
+  recorte del modo B **no se memoiza** cuando se calculó sin Vision
+  (background), para no envenenar la caché. La poda protege además el
+  hash precargado (`lastPrefetchHash`), excluye ficheros `.tmp-` en
+  curso y la guarda del tall es por hash+modo (alternar A/B regenera).
+  El sondeo JS del tall usa backoff corto (250 ms→5 s) en vez de 1,2 s
+  fijo: el tall aparece en el Lock ~1 s tras generarse.
+- **Info al instante de bloquear**: `visibilitychange` publica la
+  posición fresca antes de la suspensión; el poll en bloqueado
+  sonando baja de 20 s a 12 s; al volver, `reassertTopSession(true)`
+  (con ciclo) recupera la sesión principal en primer plano. La
+  duración del modelo de iOS 27 usa el metadato y, solo sin él, la
+  del ítem vivo como fallback.
+- **Aleatorio**: en local, «anterior» con aleatorio vuelve a la última
+  canción **escuchada** (pila `__dlHist` alimentada por cada cambio en
+  `playLocalFile`, limpia al cambiar de cola), no a la vecina de la
+  lista; la bolsa sigue excluyendo la actual al rellenar (sin repetir
+  al cruzar el borde). Online, el botón cambia al momento (optimista,
+  revierte si falla) y ante un 404 recupera el dispositivo y reintenta
+  una vez, como el resto de controles.
+- **Hub**: cabeceras de sección con filete y aire, tarjetas con
+  degradado/sombra y portada con sombra, nowcard con sombra y
+  elevación, barra de progreso con el color de la portada, tabs con
+  `gap` y salto de línea en pantallas estrechas, y aire al final del
+  scroll. Solo CSS: sin cambios de foco ni de estructura.

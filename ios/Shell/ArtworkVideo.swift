@@ -20,6 +20,7 @@ enum ArtworkComposer {
 
     struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage?; let fullBleed: Bool; let anchorX: CGFloat; let anchorY: CGFloat; let zoomFactor: CGFloat }
     private static let ci = CIContext()
+    private static let ciSoft = CIContext(options: [.useSoftwareRenderer: true])
     /// Flag de ciclo de vida para no generar en segundo plano (GPU revocada mataria la app).
     private static let bgLock = NSLock()
     private static var _backgrounded = false
@@ -258,7 +259,7 @@ enum ArtworkComposer {
         for y in 0..<TH { for x in 0..<TW { var s: Float = 0; for d in -2...2 { s += tmp[min(TH - 1, max(0, y + d)) * TW + x] }; bl[y * TW + x] = s / 5 } }
         imp = bl
         var prioBoxesX: [CGRect] = []
-        if let vm = visionMaps(cg, tw: TW, th: TH), let vMax = vm.grid.max(), vMax > 0, let gMax = imp.max(), gMax > 0 {
+        if !isBackgrounded, let vm = visionMaps(cg, tw: TW, th: TH), let vMax = vm.grid.max(), vMax > 0, let gMax = imp.max(), gMax > 0 {
             let vw: Float = vm.heatMax < 0.08 ? 0 : 0.65 * min(1, vm.heatMax / 0.3)
             for i in imp.indices { imp[i] = vw * (vm.grid[i] / vMax) + (1 - vw) * (imp[i] / gMax) }
             prioBoxesX = vm.boxesX
@@ -318,7 +319,9 @@ enum ArtworkComposer {
         }
         let useFull = !(lostBest > 0.20 || (bothRich && lostBest > 0.12) || (lostCenter > 0.15 && lostBest > lostCenter - 0.02)) && retainedX >= 0.85
         guard useFull else {
-            cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0" as NSString, forKey: cropKey)
+            // En background no hubo Vision: no memoizar (la decision quedaria
+            // envenenada para el primer plano, que si puede analizar).
+            if !isBackgrounded { cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0" as NSString, forKey: cropKey) }
             return (centerDec.offX, centerDec.offY, 0.5, 0.5, 1, false)
         }
         var axv: CGFloat = 0.5
@@ -356,7 +359,7 @@ enum ArtworkComposer {
         if winW < TW { zoomF = min(zoomF, axisZoom(colSums, axr.off, winW)) }
         if winH < TH { zoomF = min(zoomF, axisZoom(rowSums, ayr.off, winH)) }
         let result = (offX: CGFloat(axr.off) / CGFloat(TW) * scw, offY: CGFloat(ayr.off) / CGFloat(TH) * sch, ax: axv, ay: ayv, zoom: zoomF, useFull: true)
-        cropCache.setObject("\(result.offX),\(result.offY),\(result.ax),\(result.ay),\(result.zoom),1" as NSString, forKey: cropKey)
+        if !isBackgrounded { cropCache.setObject("\(result.offX),\(result.offY),\(result.ax),\(result.ay),\(result.zoom),1" as NSString, forKey: cropKey) }
         return result
     }
 
@@ -515,6 +518,7 @@ enum ArtworkComposer {
     /// dados, paleta y sombra. La portada se dibuja igual en ambas variantes.
     private static func tallComposition(_ cg: CGImage, stretched: CGImage, sigmas: [Double],
                                         W: Int, H: Int, coverH: Int, bot: Int, bandH: Int, neutral: Bool = false) -> CGImage? {
+        let ciCtx = isBackgrounded ? ciSoft : ci
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: srgb, bitmapInfo: bitmapInfo) else { return nil }
         ctx.interpolationQuality = .high
@@ -529,11 +533,11 @@ enum ArtworkComposer {
                 let hw = max(1, W / 2), hh = max(1, bandH / 2)
                 let smallRect = CGRect(x: 0, y: 0, width: hw, height: hh)
                 let b = base.transformed(by: CGAffineTransform(scaleX: 0.5, y: 0.5)).clampedToExtent().applyingGaussianBlur(sigma: sig * 0.5).cropped(to: smallRect)
-                guard let o = ci.createCGImage(b, from: smallRect, format: .BGRA8, colorSpace: srgb) else { return nil }
+                guard let o = ciCtx.createCGImage(b, from: smallRect, format: .BGRA8, colorSpace: srgb) else { return nil }
                 levels.append(o)
             } else {
                 let b = base.clampedToExtent().applyingGaussianBlur(sigma: sig).cropped(to: rect)
-                guard let o = ci.createCGImage(b, from: rect, format: .BGRA8, colorSpace: srgb) else { return nil }
+                guard let o = ciCtx.createCGImage(b, from: rect, format: .BGRA8, colorSpace: srgb) else { return nil }
                 levels.append(o)
             }
         }
@@ -551,7 +555,7 @@ enum ArtworkComposer {
         var amb = CIImage(cgImage: cg).transformed(by: CGAffineTransform(scaleX: CGFloat(pw) / CGFloat(cg.width),
                                                                          y: CGFloat(ph) / CGFloat(cg.height)))
         amb = amb.clampedToExtent().applyingGaussianBlur(sigma: 7.5).cropped(to: CGRect(x: 0, y: 0, width: pw, height: ph))
-        if let ambCG = ci.createCGImage(amb, from: CGRect(x: 0, y: 0, width: pw, height: ph), format: .BGRA8, colorSpace: srgb),
+        if let ambCG = ciCtx.createCGImage(amb, from: CGRect(x: 0, y: 0, width: pw, height: ph), format: .BGRA8, colorSpace: srgb),
            let m = rampMask(width: W, height: bandH, from: 0, to: 1) {
             ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.setAlpha(0.18)
             ctx.draw(ambCG, in: bandRect); ctx.restoreGState()

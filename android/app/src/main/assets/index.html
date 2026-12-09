@@ -115,8 +115,7 @@ html.spotify #app.hub #hub { grid-template-columns: minmax(0, 900px); justify-co
 .sheet { width: 94vw; max-width: 920px; height: 88vh; max-height: calc(760px * var(--u)); display: flex; flex-direction: column; padding: calc(18px * var(--u)) calc(20px * var(--u)); }
 .sheet-head { display: flex; align-items: center;  margin-bottom: calc(10px * var(--u)); }
 .sheet-head>*+*{margin-left:calc(10px * var(--u))}
-.sheet-tabs { display: flex;  }
-.sheet-tabs>*+*{margin-left:calc(8px * var(--u))}
+.sheet-tabs { display: flex; flex-wrap: wrap; gap: calc(8px * var(--u)); }
 .tab { all: unset; cursor: pointer; height: auto; padding: calc(8px * var(--u)) calc(18px * var(--u)); border-radius: 99px; background: rgba(255,255,255,.10); color: var(--text-secondary); font-family: var(--font); font-size: calc(15px * var(--u)); font-weight: 700; }
 .tab.on { background: #1ed760; color: #04150a; }
 #panelClose { margin-left: auto; background: rgba(255,255,255,.10); }
@@ -180,13 +179,13 @@ html.rich #home { background: rgba(5,6,10,.55); -webkit-backdrop-filter: blur(16
 #homeClose, #homeFs { background: rgba(255,255,255,.10); }
 #homeClose svg, #homeFs svg { width: calc(15px * var(--u)); fill: none; stroke: #fff; stroke-width: 2.2; stroke-linecap: round; }
 .home-main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) calc(360px * var(--u)); gap: calc(22px * var(--u)); }
-.home-scroll { overflow-y: auto; min-height: 0; padding-right: calc(6px * var(--u)); scrollbar-width: none; }
+.home-scroll { overflow-y: auto; min-height: 0; padding-right: calc(6px * var(--u)); padding-bottom: calc(20px * var(--u)); scrollbar-width: none; }
 .home-scroll::-webkit-scrollbar { display: none; }
-.home-sec { font-family: var(--font-big); font-size: calc(21px * var(--u)); font-weight: 700; margin: calc(20px * var(--u)) 0 calc(12px * var(--u)); }
-.home-sec:first-child { margin-top: calc(2px * var(--u)); }
-.shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(148px * var(--u)), 1fr)); gap: calc(14px * var(--u)); }
-.card { display: flex !important; flex-direction: column; box-sizing: border-box; height: auto; min-width: 0; align-items: stretch; width: 100%; text-align: left; padding: calc(10px * var(--u)); border-radius: calc(18px * var(--u)); background: rgba(255,255,255,.07); border: 1px solid rgba(255,255,255,.10); cursor: pointer; font-family: var(--font); color: var(--text-primary); }
-.card img, .card .cimg { width: 100%; aspect-ratio: 1; border-radius: calc(12px * var(--u)); object-fit: cover; background: rgba(255,255,255,.10); display: block; }
+.home-sec { font-family: var(--font-big); font-size: calc(21px * var(--u)); font-weight: 700; letter-spacing: -.01em; margin: calc(24px * var(--u)) 0 calc(12px * var(--u)); padding-bottom: calc(8px * var(--u)); border-bottom: 1px solid rgba(255,255,255,.08); }
+#homeNote + .home-sec, #homeRetry + .home-sec { margin-top: calc(10px * var(--u)); }
+.shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(148px * var(--u)), 1fr)); gap: calc(16px * var(--u)); }
+.card { display: flex !important; flex-direction: column; box-sizing: border-box; height: auto; min-width: 0; align-items: stretch; width: 100%; text-align: left; padding: calc(10px * var(--u)); border-radius: calc(18px * var(--u)); background: linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,.05)); border: 1px solid rgba(255,255,255,.10); box-shadow: 0 calc(8px * var(--u)) calc(20px * var(--u)) rgba(0,0,0,.28), inset 0 1px 0 rgba(255,255,255,.10); cursor: pointer; font-family: var(--font); color: var(--text-primary); }
+.card img, .card .cimg { width: 100%; aspect-ratio: 1; border-radius: calc(12px * var(--u)); object-fit: cover; background: rgba(255,255,255,.10); display: block; box-shadow: 0 calc(6px * var(--u)) calc(16px * var(--u)) rgba(0,0,0,.35); }
 .card .cimg-liked { display: grid; place-items: center; font-size: calc(44px * var(--u)); color: #fff; background: linear-gradient(145deg, #3d2f8f, #1ed760); }
 .card .cname { margin-top: calc(9px * var(--u)); font-size: calc(14px * var(--u)); font-weight: 700; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .card .csub { font-size: calc(12px * var(--u)); color: var(--text-secondary); min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -197,7 +196,7 @@ html.lite .card.skel .cimg { animation: none; }
 .home-scroll .card { content-visibility: auto; contain-intrinsic-size: auto calc(230px * var(--u)); }
 .home-side { display: flex; flex-direction: column;  min-height: 0; }
 .home-side>*+*{margin-top:calc(12px * var(--u))}
-.nowcard { padding: calc(16px * var(--u)); display: flex; flex-direction: column; align-items: center; text-align: center; }
+.nowcard { padding: calc(16px * var(--u)); display: flex; flex-direction: column; align-items: center; text-align: center; box-shadow: 0 calc(18px * var(--u)) calc(44px * var(--u)) rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.14); }
 .nowcard img { width: 100%; max-height: calc(300px * var(--u)); aspect-ratio: 1; object-fit: cover; border-radius: calc(16px * var(--u)); box-shadow: 0 calc(14px * var(--u)) calc(30px * var(--u)) rgba(0,0,0,.45); }
 .nowph { width: 100%; aspect-ratio: 1; max-height: calc(300px * var(--u)); border-radius: calc(16px * var(--u)); display: grid; place-items: center; font-size: calc(64px * var(--u)); color: var(--text-tertiary); background: rgba(255,255,255,.06); }
 #homeTitle { font-family: var(--font-big); font-size: calc(21px * var(--u)); font-weight: 700; margin-top: calc(12px * var(--u)); max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -205,7 +204,7 @@ html.lite .card.skel .cimg { animation: none; }
 .nowtimes { display: flex; align-items: center;  width: 100%; margin-top: calc(12px * var(--u)); font-size: calc(12px * var(--u)); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .nowtimes>*+*{margin-left:calc(10px * var(--u))}
 .nowbar { flex: 1; height: calc(4px * var(--u)); border-radius: 99px; background: rgba(255,255,255,.18); overflow: hidden; }
-#homeFill { height: 100%; background: #fff; transform-origin: left; transform: scaleX(0); }
+#homeFill { height: 100%; background: linear-gradient(90deg, #fff, var(--edge, #fff)); transform-origin: left; transform: scaleX(0); }
 .nowctl { display: flex; align-items: center; justify-content: center;  margin-top: calc(12px * var(--u)); }
 .nowctl>*+*{margin-left:calc(8px * var(--u))}
 .nowctl button { background: rgba(255,255,255,.10); }
@@ -2006,7 +2005,7 @@ function pollPlayer(){
       if (!(localActive && sdkReady && Date.now() - (window.__sdkStateAt || 0) < 12000)) onState(spotifyToState(r.json, Date.now() - __pollAge0)); /* en local manda el SDK, pero si lleva >12 s sin empujar el poll refresca la pantalla */
       try { setTxt($('devLine'), localActive ? 'Sonando en esta pantalla' : (currentDeviceName ? 'Sonando en: ' + currentDeviceName : '')); } catch (e) {}
       if (window.__pendingRelogin && !r.json.is_playing) forceRelogin();
-      schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 8000 : 15000) : (document.hidden ? 20000 : 8000)) : 15000);
+      schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 8000 : 15000) : (document.hidden ? 12000 : 8000)) : 15000);
     } else if (r.status === 204) {
       localActive = false; currentDeviceName = ''; updateLocalBtn(); syncKeepAwake(false);
       if (!bootHomeDone) { bootHomeDone = true; openHome(true); }
@@ -2067,7 +2066,7 @@ function on404Retry(fn){ return recoverLocal().then(function(ok){ if (!ok) { noD
 window.__musForeground = function(){
   try { pollSoon(); } catch (e) {}
   try { registerMediaSessionHandlers(); if (M && M.title && M.playing) ensureSilentLoop(); } catch (e) {}
-  try { reassertTopSession(); } catch (e) {}
+  try { reassertTopSession(true); } catch (e) {}
   var wasLocal = false;
   try { wasLocal = !!window.__musWasLocal; window.__musWasLocal = false; } catch (e) {}
   if (wasLocal) { try { recoverLocal(); } catch (e) {} }
@@ -2116,6 +2115,13 @@ function spotifyControl(role, v){
         return true;
       }
       if (li < 0) li = 0;
+      /* En aleatorio, «anterior» vuelve a la ultima cancion ESCUCHADA (pila),
+         no a la vecina en orden de lista; sin historial, orden de lista. */
+      if (role === 'prev' && localShuffle && window.__dlHist && window.__dlHist.length) {
+        var hn = null;
+        while (window.__dlHist.length) { var candH = window.__dlHist.pop(); if (candH !== localFile && qNames.indexOf(candH) >= 0) { hn = candH; break; } }
+        if (hn) { playLocalFile(hn); return true; }
+      }
       var ni = (role === 'next' && localShuffle) ? pickNextInQueue(qNames, localFile) : li + (role === 'next' ? 1 : -1);
       if (ni >= 0 && ni < qNames.length) playLocalFile(qNames[ni]);
       return true;
@@ -2173,10 +2179,10 @@ function activateSdk(){ try { if (sdkPlayer && sdkPlayer.activateElement) { var 
    Player"). Arrancarlo dentro del gesto, antes del play del SDK. Mismo
    WebContent: no interrumpe al SDK como un AVPlayer. Ver AUDIO-iOS.md §2. */
 /* Handlers del Lock siempre registrados en iOS (antes solo al crear el
-   elemento: en sesiones que empezaban en local nunca existian). Ojo: en iOS
-   los handlers seekbackward/seekforward DESPLAZAN a prev/next en el Lock;
-   quedan los dos juegos registrados y manda el sistema. Offsets desde
-   details.seekOffset (15 s por defecto), simetricos. */
+   elemento: en sesiones que empezaban en local nunca existian). En iOS los
+   handlers seekbackward/seekforward DESPLAZAN a prev/next en el Lock, asi
+   que se anulan con null a proposito: en el Lock mandan anterior/siguiente
+   (el scrubber seekto sigue activo). */
 function registerMediaSessionHandlers(){
   if (!window.__musIOS || !navigator.mediaSession || !navigator.mediaSession.setActionHandler) return;
   try {
@@ -2232,11 +2238,11 @@ function probeTallArt(cover){
   window.__tallArtOk = window.__tallArtOk || {}; window.__tallProbing = window.__tallProbing || {};
   if (window.__tallArtOk[cover] || window.__tallProbing[cover]) return;
   window.__tallProbing[cover] = 1;
-  var tries = 0;
+  var tries = 0, delays = [250, 500, 900, 1400, 2000, 2800, 3800, 5000];
   (function probe(){
     var im = new Image();
     im.onload = function(){ window.__tallProbing[cover] = 0; window.__tallArtOk[cover] = 1; mediaEpoch++; };
-    im.onerror = function(){ if (++tries < 10) setTimeout(probe, 1200); else window.__tallProbing[cover] = 0; /* no bloquear para siempre (A1) */ };
+    im.onerror = function(){ if (tries < delays.length) setTimeout(probe, delays[tries++]); else window.__tallProbing[cover] = 0; /* no bloquear para siempre (A1); backoff corto al principio: la generacion en primer plano tarda <2 s */ };
     im.src = ORIGIN + '/local/art-' + musDjb2(cover) + '_tall' + tallSuffix() + '.jpg?t=' + tries;
   })();
 }
@@ -2868,6 +2874,9 @@ window.addEventListener('online', function(){
 window.addEventListener('offline', function(){ try { toast('Sin conexión: la reproducción online puede cortarse', 4000, true); } catch (e) {} });
 document.addEventListener('visibilitychange', function(){
   if (document.hidden) {
+    /* Foto fresca en el instante de bloquear: tras la suspension ya no hay JS
+       que corrija titulo/posicion hasta el siguiente fetch/publish nativo. */
+    try { if (M && M.title && navigator.mediaSession && navigator.mediaSession.setPositionState) navigator.mediaSession.setPositionState({ duration: (M.dur || 0) / 1000, playbackRate: M.playing ? 1 : 0, position: Math.max(0, now() / 1000) }); } catch (e) {}
     try { window.__musWasLocal = !!(localActive && M && M.playing); } catch (e) {}
     try { if (isLogged()) { var expH = +localStorage.getItem('sp_expires') || 0; if (expH && expH - Date.now() < 300000) spotifyToken(true).catch(function(){}); } } catch (e) {}
     try { reassertTopSession(); } catch (e) {}
@@ -3463,6 +3472,9 @@ function resumeSpotifyAfterLocal(){
 }
 function playLocalFile(fname, groupName){
   if (window.__musIOS && /\.webm$/i.test(fname)) { toast('Este archivo es WebM y iOS no puede reproducirlo aqui; se usa Spotify', 4500, true); return; }
+  /* Historial para el «anterior» en aleatorio local: cada cambio de pista
+     (manual, siguiente o fin de tema) deja la saliente en la pila. */
+  try { if (localMode && localFile && localFile !== fname) { window.__dlHist = window.__dlHist || []; window.__dlHist.push(localFile); if (window.__dlHist.length > 100) window.__dlHist.shift(); } } catch (e) {}
   expectTrack = null; lastPollTrack = null;
   window.__localEndFired = 0;
   window.__localGroup = groupName || null;
@@ -3621,7 +3633,7 @@ function localQueueNames(){
 function pickNextInQueue(qNames, curName){
   if (qNames.length <= 1) return qNames.indexOf(curName);
   var sig = qNames.join('|');
-  if (window.__dlBagSig !== sig) { window.__dlBagSig = sig; window.__dlBag = null; }
+  if (window.__dlBagSig !== sig) { window.__dlBagSig = sig; window.__dlBag = null; window.__dlHist = []; }
   if (!window.__dlBag || !window.__dlBag.length) window.__dlBag = qNames.filter(function(nm){ return nm !== curName; });
   window.__dlBag = window.__dlBag.filter(function(nm){ return nm !== curName && qNames.indexOf(nm) >= 0; });
   if (!window.__dlBag.length) window.__dlBag = qNames.filter(function(nm){ return nm !== curName; });
@@ -4188,12 +4200,16 @@ $('homeSearchInput').addEventListener('keydown', function(e){ if (e.key === 'Ent
 $('homeSearchInput').addEventListener('blur', function(){ closeKeyboard(); });
 $('homeShuffle').onclick = function(){
   if (localMode) { localShuffle = !localShuffle; try { localStorage.setItem('sp_dlshuffle', localShuffle ? '1' : '0'); } catch (e) {} window.__dlBag = null; updateHomeNow(); toast(localShuffle ? 'Aleatorio en descargadas: activado' : 'Aleatorio en descargadas: desactivado'); return; }
-  var next = !curShuffle;
+  var next = !curShuffle, prevSh = curShuffle;
+  curShuffle = next; updateHomeNow(); /* optimista: el boton responde al instante; se revierte si falla */
   spotifyApi('/me/player/shuffle?state=' + next + devParam('&'), { method: 'PUT' }).then(function(r){
-    if (r.status >= 200 && r.status < 300) { curShuffle = next; updateHomeNow(); }
-    else toast('Aleatorio no disponible (' + r.status + ')', 3500, true);
-    pollSoon();
-  }).catch(function(){ toast('Sin conexión con Spotify', 3500, true); });
+    if (r.status >= 200 && r.status < 300) { pollSoon(); return; }
+    if (r.status === 404 && localDeviceId) return on404Retry(function(){ return spotifyApi('/me/player/shuffle?state=' + next, { method: 'PUT' }); }).then(function(r2){
+      if (r2 && r2.status >= 200 && r2.status < 300) pollSoon();
+      else { curShuffle = prevSh; updateHomeNow(); toast('Aleatorio no disponible (' + (r2 ? r2.status : '—') + ')', 3500, true); }
+    });
+    curShuffle = prevSh; updateHomeNow(); toast('Aleatorio no disponible (' + r.status + ')', 3500, true); pollSoon();
+  }).catch(function(){ curShuffle = prevSh; updateHomeNow(); toast('Sin conexión con Spotify', 3500, true); });
 };
 $('homeRepeat').onclick = function(){
   if (localMode) { var ordL = ['off', 'context', 'track'], ixL = ordL.indexOf(curRepeat); curRepeat = ordL[((ixL < 0 ? 0 : ixL) + 1) % 3]; updateHomeNow(); toast(curRepeat === 'track' ? 'Repetir canción (descargadas)' : curRepeat === 'context' ? 'Repetir lista (descargadas)' : 'Sin repetir (descargadas)'); return; }
