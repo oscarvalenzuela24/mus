@@ -38,8 +38,9 @@ final class LocalPlayer: NSObject {
     private var animCache: [String: AnyObject] = [:]
     private var prefetching = Set<String>()
     private let artQueue = DispatchQueue(label: "mus.artclips", qos: .utility)
-    private var keepAlivePlayer: AVPlayer?
-    private var keepAliveToken: NSObjectProtocol?
+    private var keepAlivePlayer: AVQueuePlayer?
+    private var keepAliveLooper: AVPlayerLooper?
+    private var keepAliveOff: DispatchWorkItem?
     private var keepAliveActive = false
     private var centerTokens: [NSObjectProtocol] = []
     private var session: MPNowPlayingSession?
@@ -115,6 +116,9 @@ final class LocalPlayer: NSObject {
             self.lastClaimAt = .distantPast
             self.claimAudioSession()
             self.publish()
+            // Al ir a segundo plano, asegurar el silencio que mantiene vivo el
+            // WebView (el estado del JS puede venir retrasado y apagar el keepAlive).
+            if self.isPlayingNow { self.setKeepAlive(true) }
         }
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
@@ -328,19 +332,30 @@ final class LocalPlayer: NSObject {
     /// Mantiene vivo el proceso en segundo plano mientras el SDK suena dentro
     /// del WKWebView (sin esto iOS suspende el WebView y el audio se corta).
     /// Reproduce un WAV de silencio en bucle a volumen 0 con la sesión .playback.
+    /// El bucle va con AVPlayerLooper (sin notificaciones: en segundo plano el
+    /// hilo principal puede retrasarse y un bucle por notificación dejaría de sonar).
+    /// El apagado se retrasa 30 s: un buffering corto no debe dejar el proceso expuesto.
     private func setKeepAlive(_ on: Bool) {
+        let was = keepAliveActive
         keepAliveActive = on
-        if !on { keepAlivePlayer?.pause(); return }
-        if keepAlivePlayer == nil {
-            let item = AVPlayerItem(url: silentWavURL())
-            let p = AVPlayer(playerItem: item)
-            p.volume = 0
-            keepAlivePlayer = p
-            keepAliveToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak p] _ in
-                p?.seek(to: .zero); p?.play()
+        if on {
+            keepAliveOff?.cancel(); keepAliveOff = nil
+            if keepAlivePlayer == nil {
+                let queue = AVQueuePlayer()
+                queue.volume = 0
+                keepAliveLooper = AVPlayerLooper(player: queue, templateItem: AVPlayerItem(url: silentWavURL()))
+                keepAlivePlayer = queue
             }
+            keepAlivePlayer?.play()
+        } else if was {
+            // Solo al pasar de sonar a pausa; estados repetidos no reprograman.
+            let off = DispatchWorkItem { [weak self] in
+                guard let self, !self.keepAliveActive else { return }
+                self.keepAlivePlayer?.pause()
+            }
+            keepAliveOff = off
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: off)
         }
-        keepAlivePlayer?.play()
     }
 
     private func silentWavURL() -> URL {
