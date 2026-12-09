@@ -258,7 +258,7 @@ html:not(.booting) #boot { opacity: 0; }
 .boot-mark { font-family: var(--font-big); font-size: calc(56px * var(--u)); font-weight: 700; letter-spacing: .22em; text-indent: .22em; color: #fff; animation: bootPulse 1.1s ease-in-out infinite alternate; }
 @keyframes bootPulse { from { opacity: .45; transform: scale(.98); } to { opacity: 1; transform: scale(1); } }
 html.lite .boot-mark { animation: none; }
-#coverbg { position: fixed; top:-14%;right:-14%;bottom:-14%;left:-14%; z-index: 0; opacity: 0; transition: opacity var(--d-amb) ease; background-size: cover; background-position: center; display: none; pointer-events: none; }
+#coverbg { position: fixed; top:-14%;right:-14%;bottom:-14%;left:-14%; z-index: 0; opacity: 0; transition: opacity var(--d-amb) ease; background-size: cover; background-position: center; filter: blur(10px); display: none; pointer-events: none; }
 #coverbg.raw { filter: blur(54px) saturate(1.7) brightness(.8); }
 html.rich #coverbg, html.med #coverbg { display: block; }
 html.rich #coverbg.on, html.med #coverbg.on { opacity: .62; }
@@ -889,11 +889,11 @@ function setCover(url){
         var im2 = new Image(); im2.crossOrigin = 'anonymous';
         im2.onload = function(){
           try {
-            var c2 = document.createElement('canvas'); c2.width = 192; c2.height = 192;
-            var x2 = c2.getContext('2d'); x2.filter = 'blur(5px) saturate(1.7) brightness(.82)';
-            var sc2 = Math.max(192 / im2.width, 192 / im2.height), w2 = im2.width * sc2, h2 = im2.height * sc2;
-            x2.drawImage(im2, (192 - w2) / 2, (192 - h2) / 2, w2, h2);
-            doneCb(c2.toDataURL('image/jpeg', .72), false);
+            var c2 = document.createElement('canvas'); c2.width = 512; c2.height = 512;
+            var x2 = c2.getContext('2d'); x2.filter = 'blur(16px) saturate(1.7) brightness(.82)';
+            var sc2 = Math.max(512 / im2.width, 512 / im2.height), w2 = im2.width * sc2, h2 = im2.height * sc2;
+            x2.drawImage(im2, (512 - w2) / 2, (512 - h2) / 2, w2, h2);
+            doneCb(c2.toDataURL('image/jpeg', .85), false);
           } catch (e) { doneCb(String(url).replace(/"/g, ''), true); }
         };
         im2.onerror = function(){ doneCb(String(url).replace(/"/g, ''), true); };
