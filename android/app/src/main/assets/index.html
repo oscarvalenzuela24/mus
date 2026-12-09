@@ -362,7 +362,6 @@ html:not(.lite) #card { -webkit-backdrop-filter: blur(18px) saturate(150%); back
 /* TV en modo musica: detras de la tarjeta el fondo ya va difuminado (mesh + coverbg);
    quitar el backdrop-filter evita refiltrar esa zona cada frame con el mesh en movimiento. */
 html.tv.rich #card, html.tv.max #card, html.tv.med #card { -webkit-backdrop-filter: none; backdrop-filter: none; }
-html.ios #card { -webkit-backdrop-filter: none; backdrop-filter: none; }
 html.lite #card, html.tv.tizen #card {
   background:
     linear-gradient(180deg, rgba(255,255,255,.14), rgba(255,255,255,.04) 100%),
