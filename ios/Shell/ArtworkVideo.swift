@@ -17,7 +17,7 @@ enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    struct Layers { let cover: CGImage; let ext: CGImage }
+    struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage }
     private static let ci = CIContext()
     private static let blurSigmas: [Double] = [3, 10, 24, 48]
     private static let blurBands: [(CGFloat, CGFloat)] = [(0.04, 0.28), (0.24, 0.52), (0.48, 0.78), (0.72, 1.0)]
@@ -29,11 +29,13 @@ enum ArtworkComposer {
 
     static func layers(for image: UIImage, size: CGSize) -> Layers? {
         // Cuadrado: portada a pantalla completa con zoom suave.
-        // Vertical (Lock): composicion extendida horneada una sola vez; cada
-        // fotograma solo la dibuja, preview y clips siguen siendo rapidos.
+        // Vertical (Lock): composicion extendida horneada una sola vez (dos
+        // variantes de suavidad para el respiro lento); el album no se mueve.
         guard let cg = normalized(image) else { return nil }
-        let ext = size.height > size.width ? (extendedTall(cg, size: size) ?? cg) : cg
-        return Layers(cover: cg, ext: ext)
+        if size.height > size.width, let pair = extendedTall(cg, size: size) {
+            return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft)
+        }
+        return Layers(cover: cg, ext: cg, extSoft: cg)
     }
 
     /// Máscara vertical lineal: negro abajo (`from`) → blanco arriba (`to`).
@@ -58,17 +60,18 @@ enum ArtworkComposer {
     /// 1:1 las filas superiores y se va estirando hacia arriba, con desenfoque
     /// progresivo, mezcla de paleta y oscurecido para el reloj. Sin espejo ni
     /// franja estirada (evitan duplicados y rayas de colores).
-    private static func extendedTall(_ cg: CGImage, size: CGSize) -> CGImage? {
+    private static func extendedTall(_ cg: CGImage, size: CGSize) -> (ext: CGImage, soft: CGImage)? {
         let W = Int(size.width), H = Int(size.height)
         let coverH = Int((CGFloat(cg.height) * size.width / CGFloat(max(1, cg.width))).rounded())
-        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: srgb, bitmapInfo: bitmapInfo) else { return nil }
-        ctx.interpolationQuality = .high
         if coverH >= H {
+            guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: srgb, bitmapInfo: bitmapInfo) else { return nil }
+            ctx.interpolationQuality = .high
             let sc = max(size.width / CGFloat(cg.width), size.height / CGFloat(cg.height))
             let w = CGFloat(cg.width) * sc, h = CGFloat(cg.height) * sc
             ctx.draw(cg, in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
-            return ctx.makeImage()
+            guard let img = ctx.makeImage() else { return nil }
+            return (img, img)
         }
         let bot = 8
         let bandH = H - coverH - bot
@@ -104,17 +107,31 @@ enum ArtworkComposer {
         }
         guard let stretched = sctx.makeImage() else { return nil }
 
-        // 3) niveles de desenfoque fundidos por distancia (negro en la costura:
-        //    cerca del álbum sigue nítido; arriba acaba en el más difuso).
+        // 3) dos composiciones: normal y una mas suave (el "respiro" del Lock
+        //    cruza entre ambas; la portada es identica en las dos, no se mueve).
+        guard let normal = tallComposition(cg, stretched: stretched, sigmas: blurSigmas,
+                                           W: W, H: H, coverH: coverH, bot: bot, bandH: bandH),
+              let soft = tallComposition(cg, stretched: stretched, sigmas: blurSigmas.map { $0 * 1.6 },
+                                         W: W, H: H, coverH: coverH, bot: bot, bandH: bandH) else { return nil }
+        return (normal, soft)
+    }
+
+    /// Compone la portada pegada abajo + extension con los niveles de desenfoque
+    /// dados, paleta y sombra. La portada se dibuja igual en ambas variantes.
+    private static func tallComposition(_ cg: CGImage, stretched: CGImage, sigmas: [Double],
+                                        W: Int, H: Int, coverH: Int, bot: Int, bandH: Int) -> CGImage? {
+        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: srgb, bitmapInfo: bitmapInfo) else { return nil }
+        ctx.interpolationQuality = .high
         let rect = CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(bandH))
+        let bandRect = CGRect(x: 0, y: CGFloat(coverH + bot), width: CGFloat(W), height: CGFloat(bandH))
         let base = CIImage(cgImage: stretched)
         var levels: [CGImage] = []
-        for sig in blurSigmas {
+        for sig in sigmas {
             let b = base.clampedToExtent().applyingGaussianBlur(sigma: sig).cropped(to: rect)
             guard let o = ci.createCGImage(b, from: rect, format: .BGRA8, colorSpace: srgb) else { return nil }
             levels.append(o)
         }
-        let bandRect = CGRect(x: 0, y: CGFloat(coverH + bot), width: CGFloat(W), height: CGFloat(bandH))
         ctx.draw(stretched, in: bandRect)
         for (i, lv) in levels.enumerated() {
             let (a, b) = blurBands[i]
@@ -122,8 +139,7 @@ enum ArtworkComposer {
                 ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.draw(lv, in: bandRect); ctx.restoreGState()
             }
         }
-
-        // 4) paleta global de la portada al 18 % (colores armónicos hacia arriba)
+        // paleta global de la portada al 18 % (colores armónicos hacia arriba)
         var amb = CIImage(cgImage: cg).transformed(by: CGAffineTransform(scaleX: CGFloat(W) / CGFloat(cg.width),
                                                                          y: CGFloat(bandH) / CGFloat(cg.height)))
         amb = amb.clampedToExtent().applyingGaussianBlur(sigma: 60).cropped(to: rect)
@@ -132,8 +148,7 @@ enum ArtworkComposer {
             ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.setAlpha(0.18)
             ctx.draw(ambCG, in: bandRect); ctx.restoreGState()
         }
-
-        // 5) oscurecer hacia arriba (reloj legible)
+        // oscurecer hacia arriba (reloj legible)
         ctx.saveGState(); ctx.clip(to: bandRect)
         if let g = CGGradient(colorsSpace: srgb,
                              colors: [UIColor.black.withAlphaComponent(0).cgColor,
@@ -142,8 +157,7 @@ enum ArtworkComposer {
             ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: CGFloat(coverH + bot)), end: CGPoint(x: 0, y: CGFloat(H)), options: [])
         }
         ctx.restoreGState()
-
-        // 6) borde inferior (8 px con la última fila) y portada
+        // borde inferior (8 px con la última fila) y portada
         if let last = cg.cropping(to: CGRect(x: 0, y: cg.height - 1, width: cg.width, height: 1)) {
             ctx.draw(last, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(bot)))
         }
@@ -165,10 +179,15 @@ enum ArtworkComposer {
         ctx.setFillColor(UIColor.black.cgColor)
         ctx.fill(CGRect(origin: .zero, size: size))
         if mode == .tall {
-            // Zoom anclado abajo: el borde inferior no se mueve; va y vuelve sin salto.
-            let z = CGFloat(1.0 + 0.06 * e)
-            let w = size.width * z, h = size.height * z
-            ctx.draw(L.ext, in: CGRect(x: (size.width - w) / 2, y: 0, width: w, height: h))
+            // Sin movimiento del album: la extension respira entre dos niveles de
+            // suavidad (cruce lento) y el encuadre queda fijo.
+            ctx.draw(L.ext, in: CGRect(origin: .zero, size: size))
+            let a = CGFloat(0.45 * e)
+            if a > 0.002 {
+                ctx.setAlpha(a)
+                ctx.draw(L.extSoft, in: CGRect(origin: .zero, size: size))
+                ctx.setAlpha(1)
+            }
         } else {
             ctx.draw(L.cover, in: fill(L.cover, size, zoom: 1.0 + 0.07 * e))
         }
@@ -206,7 +225,7 @@ enum ArtworkVideoMaker {
                 AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
                 AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2],
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 2_500_000,
+                AVVideoAverageBitRateKey: mode == .tall ? 3_500_000 : 2_500_000,
                 AVVideoMaxKeyFrameIntervalKey: 24,
                 AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel],
         ]
