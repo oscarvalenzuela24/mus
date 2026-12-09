@@ -1657,7 +1657,7 @@ function takeLanSession(){
   tryOnce(0);
 }
 function isLogged(){ try { return !!localStorage.getItem('sp_refresh'); } catch (e) { return false; } }
-var refreshP = null;
+var refreshP = null, refreshCooldownUntil = 0;
 let tokenFails = 0;
 function forceRelogin(bypassDefer){
   tokenFails = 0;
@@ -1689,6 +1689,7 @@ function spotifyToken(force){
   var rt = null;
   try { rt = localStorage.getItem('sp_refresh'); } catch (e) {}
   if (!rt) return Promise.resolve(null);
+  if (!force && Date.now() < refreshCooldownUntil) return Promise.resolve(null);
   if (!refreshP) {
     var body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: rt, client_id: SP.clientId });
     refreshP = fetchTO('https://accounts.spotify.com/api/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body.toString() }, 8000)
@@ -1705,9 +1706,10 @@ function spotifyToken(force){
         // transitorio NO debe expulsarte (el token puede seguir siendo válido).
         if (res.status === 400 && res.j && res.j.error === 'invalid_grant') forceRelogin();
         else tokenFails++;
+        refreshCooldownUntil = Date.now() + 10000;
         return null;
       })
-      .catch(function(){ tokenFails++; return null; })
+      .catch(function(){ tokenFails++; refreshCooldownUntil = Date.now() + 10000; return null; })
       .then(function(v){ refreshP = null; return v; });
   }
   return refreshP;
@@ -1788,17 +1790,22 @@ function spotifyApiReq(path, opts, tries){
     }).then(function(r){
       if (r.status === 429) {
         var ra = parseInt(r.headers.get('Retry-After') || '5', 10) || 5;
-        SP.backoffUntil = Date.now() + ra * 1000;
-        try { window.__last429 = path + ' · ' + ra + 's · ' + new Date().toLocaleTimeString(); } catch (e) {}
+        /* Si el 429 se repite seguido, la ventana de espera se duplica (máx 60 s):
+           reintentar demasiado pronto solo alarga el castigo de Spotify. */
+        var streak = (Date.now() - (SP.backoffAt || 0) < 90000) ? (SP.backoffStreak || 1) + 1 : 1;
+        SP.backoffStreak = streak; SP.backoffAt = Date.now();
+        var wait = Math.min(60, Math.max(ra, ra * streak));
+        SP.backoffUntil = Date.now() + wait * 1000;
+        try { window.__last429 = path + ' · ' + wait + 's · ' + new Date().toLocaleTimeString(); } catch (e) {}
         logApi('429', path);
         /* Un 429 en un play/next no debe perder la acción: se reintenta UNA vez
            tras el Retry-After (los GET se frenan con el backoff global). */
-        if (tries < 1 && ra <= 8) {
-          toast('Spotify pide esperar ' + ra + ' s', 2500, true);
-          return new Promise(function(res){ setTimeout(res, Math.min(ra, 8) * 1000); })
+        if (tries < 1 && wait <= 8) {
+          toast('Spotify pide esperar ' + wait + ' s (' + String(path).split('?')[0] + ')', 2500, true);
+          return new Promise(function(res){ setTimeout(res, wait * 1000); })
             .then(function(){ return spotifyApiReq(path, opts, tries + 1); });
         }
-        toast('Spotify pide esperar ' + ra + ' s', 3500, true);
+        toast('Spotify pide esperar ' + wait + ' s (' + String(path).split('?')[0] + ')', 3500, true);
       }
       if (r.status >= 300) logApi(r.status, path);
       if (r.status === 204) return { status: 204, json: null };
@@ -1916,7 +1923,7 @@ function pollPlayer(){
       if (!(localActive && sdkReady)) onState(spotifyToState(r.json)); /* en local manda el SDK: el poll llega atrasado en transiciones del DJ y pisaba la cancion/letra */
       try { setTxt($('devLine'), localActive ? 'Sonando en esta pantalla' : (currentDeviceName ? 'Sonando en: ' + currentDeviceName : '')); } catch (e) {}
       if (window.__pendingRelogin && !r.json.is_playing) forceRelogin();
-      schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 5000 : 12000) : (document.hidden ? 15000 : 5000)) : 12000);
+      schedulePoll(r.json.is_playing ? (localActive ? (window.__musDJ ? 8000 : 15000) : (document.hidden ? 20000 : 8000)) : 15000);
     } else if (r.status === 204) {
       localActive = false; currentDeviceName = ''; updateLocalBtn(); syncKeepAwake(false);
       if (!bootHomeDone) { bootHomeDone = true; openHome(true); }
@@ -1943,6 +1950,7 @@ function waitReady(ms){ return new Promise(function(res){ var t0 = Date.now();
   (function wk(){ if (sdkReady && localDeviceId) return res(true); if (Date.now() - t0 > ms) return res(false); setTimeout(wk, 250); })(); }); }
 function recoverLocal(force){
   if (window.__recovering || !sdkPlayer || !isLogged()) return Promise.resolve(false);
+  if (!force && SP.backoffUntil > Date.now()) return Promise.resolve(false);
   window.__recovering = true;
   var wasPlaying = force || !!(M && M.playing), pos = M ? Math.round(now()) : 0, id = M && M.id;
   return sdkPlayer.getCurrentState().catch(function(){ return null; }).then(function(st){
@@ -2127,6 +2135,7 @@ function checkFavLibrary(){
   if (!M || !M.id || !isLogged()) return;
   var k = key, id = M.id;
   if (favs[k] !== undefined) { paintFav(); return; }   /* ya conocido: sin gastar una petición por pista */
+  if (SP.backoffUntil > Date.now()) return;           /* rate limit activo: nada accesorio */
   libContains(id).then(function(v){ if (k === key) { favs[k] = v; paintFav(); } }).catch(function(){});
 }
 function spotifyToggleFav(){
@@ -2227,7 +2236,7 @@ function initSdk(){
       try { var nx = st.track_window.next_tracks && st.track_window.next_tracks[0]; if (nx && nx.album && nx.album.images && nx.album.images[0]) { var nu = nx.album.images[0].url; var pim = new Image(); pim.decoding = 'async'; pim.src = nu; if (window.NativeBridge && NativeBridge.prefetchCover) { try { NativeBridge.prefetchCover(nu); } catch (e2) {} } } } catch (e) {}
             }).catch(function(){});
           } catch (e) {}
-        }, 3000);
+        }, 5000);
       }
     });
     sdkPlayer.addListener('not_ready', function(d){
