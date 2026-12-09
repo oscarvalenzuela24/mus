@@ -76,8 +76,13 @@ PY
 fi
 
 if [ "$MODE" = "ios-web" ] || [ "$MODE" = "all" ]; then
-  echo "== iOS web: solo sincronía (el IPA se compila en GitHub Actions) =="
+  echo "== iOS web: sincronía + chequeos de proyecto (el IPA se compila en GitHub Actions) =="
   test -f ios/web/index.html || fail "falta ios/web/index.html"
+  grep -q 'sdk.scdn.co/spotify-player.js' ios/web/index.html || fail "falta la carga del SDK en ios/web/index.html"
+  grep -A2 'UIBackgroundModes' ios/project.yml | grep -q 'audio' || fail "UIBackgroundModes sin audio en project.yml"
+  grep -q '"17.0"' ios/project.yml || fail "deploymentTarget 17.0 no encontrado en project.yml"
+  grep -q 'callbackURLScheme: "mus"' ios/Shell/WebShell.swift || fail "scheme mus no encontrado en WebShell.swift"
+  grep -q "mus://callback" index.html || fail "redirect mus://callback no encontrado en index.html"
   echo "iOS web OK"
 fi
 

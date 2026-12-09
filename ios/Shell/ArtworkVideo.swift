@@ -24,7 +24,13 @@ enum ArtworkComposer {
 
     private static func normalized(_ image: UIImage) -> CGImage? {
         let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
-        return UIGraphicsImageRenderer(size: image.size, format: f).image { _ in image.draw(at: .zero) }.cgImage
+        var size = image.size
+        let longest = max(size.width, size.height)
+        if longest > 2048 {
+            let sc = 2048 / longest
+            size = CGSize(width: (size.width * sc).rounded(), height: (size.height * sc).rounded())
+        }
+        return UIGraphicsImageRenderer(size: size, format: f).image { _ in image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
     }
 
     static func layers(for image: UIImage, size: CGSize, soft: Bool = true) -> Layers? {
@@ -72,6 +78,7 @@ enum ArtworkComposer {
     private static func extendedTall(_ cg: CGImage, size: CGSize, soft: Bool) -> (ext: CGImage, soft: CGImage?)? {
         let W = Int(size.width), H = Int(size.height)
         let coverH = Int((CGFloat(cg.height) * size.width / CGFloat(max(1, cg.width))).rounded())
+        guard coverH >= 2 else { return nil }
         if coverH >= H {
             guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: srgb, bitmapInfo: bitmapInfo) else { return nil }
@@ -99,14 +106,14 @@ enum ArtworkComposer {
         //    el color sigue hacia arriba y el detalle se disuelve sin estirar
         //    filas concretas ni espejar formas. Ventana deslizante: O(W) por fila.
         let L = max(8.0, 0.07 * Double(coverH))
-        let topRows = max(2, Int(Double(coverH) * 0.08))
+        let topRows = min(coverH, max(2, Int(Double(coverH) * 0.08)))
         var far = [Double](repeating: 0, count: stride)
         for y in 0..<topRows { for i in 0..<stride { far[i] += Double(cp[y * stride + i]) } }
         for i in 0..<stride { far[i] /= Double(topRows) }
         guard let sctx = CGContext(data: nil, width: W, height: bandH, bitsPerComponent: 8, bytesPerRow: stride,
                                    space: srgb, bitmapInfo: bitmapInfo), let sdata = sctx.data else { return nil }
         let sp = sdata.bindMemory(to: UInt8.self, capacity: stride * bandH)
-        let maxW = max(2, Int(Double(coverH) * 0.45))
+        let maxW = min(coverH, max(2, Int(Double(coverH) * 0.45)))
         var sums = [Float](repeating: 0, count: stride)
         var curW = 0
         // De la costura hacia arriba: la ventana solo crece (k aumenta con el bucle).
@@ -248,7 +255,7 @@ enum ArtworkVideoMaker {
         let fm = FileManager.default
         if fm.fileExists(atPath: out.path) { return }
         guard let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall) else { return }
-        let tmpOut = out.deletingLastPathComponent().appendingPathComponent(out.lastPathComponent + ".tmp.mp4")
+        let tmpOut = out.deletingLastPathComponent().appendingPathComponent(out.lastPathComponent + ".tmp-" + UUID().uuidString + ".mp4")
         try? fm.removeItem(at: tmpOut)
         guard let writer = try? AVAssetWriter(outputURL: tmpOut, fileType: .mp4) else { return }
         let settings: [String: Any] = [
@@ -297,7 +304,10 @@ enum ArtworkVideoMaker {
         input.markAsFinished()
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting { sem.signal() }
-        _ = sem.wait(timeout: .now() + 10)
+        if sem.wait(timeout: .now() + 10) == .timedOut {
+            writer.cancelWriting()
+            _ = sem.wait(timeout: .now() + 5)
+        }
         if writer.status == .completed && written == frames && !abort {
             try? fm.removeItem(at: out); try? fm.moveItem(at: tmpOut, to: out)
         } else { try? fm.removeItem(at: tmpOut) }

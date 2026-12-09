@@ -10,17 +10,35 @@ final class DownloadManager {
     var onSearchResult: ((Int, String) -> Void)?
     var onChanged: (() -> Void)?
     private var cancelledIDs: Set<Int> = []
+    private var cancelTokens: [Int: UUID] = [:]
     private let cancelLock = NSLock()
     func cancelDownload(id: Int) { cancelLock.lock(); cancelledIDs.insert(id); cancelLock.unlock() }
     func isCancelled(id: Int) -> Bool { cancelLock.lock(); defer { cancelLock.unlock() }; return cancelledIDs.contains(id) }
-    func clearCancelled(id: Int) { cancelLock.lock(); cancelledIDs.remove(id); cancelLock.unlock() } /* los ids del JS renacen en cada carga de pagina */
+    // Token por intento: los ids del JS renacen en cada carga de pagina y una
+    // descarga vieja no debe resucitar ni borrar la cancelacion de la nueva.
+    func beginDownload(id: Int) -> UUID {
+        let g = UUID()
+        cancelLock.lock(); cancelTokens[id] = g; cancelledIDs.remove(id); cancelLock.unlock()
+        return g
+    }
+    func isCancelled(id: Int, gen: UUID) -> Bool {
+        cancelLock.lock(); defer { cancelLock.unlock() }
+        return cancelTokens[id] != gen || cancelledIDs.contains(id)
+    }
+    func clearCancelled(id: Int, gen: UUID) {
+        cancelLock.lock()
+        if cancelTokens[id] == gen { cancelTokens.removeValue(forKey: id); cancelledIDs.remove(id) }
+        cancelLock.unlock()
+    }
 
     private func sanitize(_ base: String) -> String {
         let bad = CharacterSet(charactersIn: "/\\:?*\"<>|")
         let s = base.unicodeScalars.map { bad.contains($0) ? "-" : Character($0) }
         let cleaned = String(s).trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty { return "mus" }
-        return String(cleaned.prefix(120)) /* lejos del limite de 255 bytes por componente de fichero */
+        var out = String(cleaned.prefix(120))
+        while out.utf8.count > 180 { out.removeLast() } // limite en bytes UTF-8, con margen para extension y .part
+        return out
     }
 
     @discardableResult func saveFile(name: String, base64: String) -> Bool {
@@ -46,11 +64,11 @@ final class DownloadManager {
         let bgTask = UIApplication.shared.beginBackgroundTask(withName: "mus-download-\(id)") { [weak self] in
             self?.cancelDownload(id: id)
         }
-        clearCancelled(id: id)
+        let cancelGen = beginDownload(id: id)
         let base = sanitize(baseName)
         DispatchQueue.global(qos: .utility).async { [weak self] in
             defer {
-                self?.clearCancelled(id: id)
+                self?.clearCancelled(id: id, gen: cancelGen)
                 if bgTask != .invalid {
                     DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(bgTask) }
                 }
@@ -58,12 +76,12 @@ final class DownloadManager {
             self?.onStatus?(id, "working")
             var outURL: URL?
             do {
-                let t = try Innertube.resolveAudio(videoId: videoId)
+                let t = try Innertube.resolveAudio(videoId: videoId, shouldCancel: { [weak self] in self?.isCancelled(id: id, gen: cancelGen) == true })
                 guard !t.mime.contains("webm") else { throw NSError(domain: "mus", code: -3, userInfo: [NSLocalizedDescriptionKey: "audio solo WebM (no playable en iOS)"]) }
                 let out = MusSchemeHandler.musDir.appendingPathComponent(base + Innertube.ext(t.mime))
                 let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + Innertube.ext(t.mime))
                 outURL = part
-                try Innertube.download(t, to: part, shouldCancel: { [weak self] in self?.isCancelled(id: id) == true })
+                try Innertube.download(t, to: part, shouldCancel: { [weak self] in self?.isCancelled(id: id, gen: cancelGen) == true })
                 if FileManager.default.fileExists(atPath: out.path) { try FileManager.default.removeItem(at: out) }
                 try FileManager.default.moveItem(at: part, to: out)
                 self?.onStatus?(id, "done:" + out.lastPathComponent)
@@ -123,7 +141,7 @@ enum Innertube {
 
     // MARK: HTTP síncrono (semáforo) — corre en colas de fondo
 
-    private static func request(_ urlString: String, method: String = "GET", body: Data? = nil, headers: [String: String] = [:]) throws -> (Int, Data) {
+    private static func request(_ urlString: String, method: String = "GET", body: Data? = nil, headers: [String: String] = [:], shouldCancel: (() -> Bool)? = nil) throws -> (Int, Data) {
         guard let url = URL(string: urlString) else { throw err("URL inválida") }
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.httpMethod = method
@@ -132,27 +150,33 @@ enum Innertube {
         var result: (Int, Data)?
         var failure: Error?
         let sem = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: req) { data, resp, error in
+        let task = URLSession.shared.dataTask(with: req) { data, resp, error in
             if let error { failure = error }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? -1
             result = (code, data ?? Data())
             sem.signal()
-        }.resume()
-        sem.wait()
+        }
+        task.resume()
+        let deadline = Date().addingTimeInterval(105)
+        while true {
+            if shouldCancel?() == true { task.cancel(); throw err("cancelled") }
+            if sem.wait(timeout: .now() + 2) == .success { break }
+            if Date() > deadline { task.cancel(); throw err("timeout de red") }
+        }
         if let failure { throw failure }
         return result ?? (-1, Data())
     }
 
-    private static func httpGet(_ url: String, _ headers: [String: String]) throws -> String {
-        let (code, data) = try request(url, headers: headers)
+    private static func httpGet(_ url: String, _ headers: [String: String], shouldCancel: (() -> Bool)? = nil) throws -> String {
+        let (code, data) = try request(url, headers: headers, shouldCancel: shouldCancel)
         let body = String(data: data, encoding: .utf8) ?? ""
         guard (200..<300).contains(code) else { throw err("HTTP \(code) en \(url)") }
         return body
     }
 
-    private static func httpPost(_ url: String, _ json: [String: Any], _ headers: [String: String]) throws -> String {
+    private static func httpPost(_ url: String, _ json: [String: Any], _ headers: [String: String], shouldCancel: (() -> Bool)? = nil) throws -> String {
         let body = try JSONSerialization.data(withJSONObject: json)
-        let (code, data) = try request(url, method: "POST", body: body, headers: headers)
+        let (code, data) = try request(url, method: "POST", body: body, headers: headers, shouldCancel: shouldCancel)
         let text = String(data: data, encoding: .utf8) ?? ""
         guard (200..<300).contains(code) else { throw err("HTTP \(code) en player") }
         return text
@@ -160,17 +184,17 @@ enum Innertube {
 
     // MARK: visitorData
 
-    static func ensureVisitorData() throws -> String {
+    static func ensureVisitorData(shouldCancel: (() -> Bool)? = nil) throws -> String {
         visitorLock.lock()
-        defer { visitorLock.unlock() }
-        if let v = visitorDataCache { return v }
-        let body = try httpGet("https://www.youtube.com/sw.js_data", ["User-Agent": webUA])
+        if let v = visitorDataCache { visitorLock.unlock(); return v }
+        visitorLock.unlock()
+        let body = try httpGet("https://www.youtube.com/sw.js_data", ["User-Agent": webUA], shouldCancel: shouldCancel)
         guard let s = body.firstIndex(where: { $0 == "{" || $0 == "[" }) else { throw err("sw.js_data sin JSON") }
         let jsonText = String(body[s...])
         guard let data = jsonText.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) else { throw err("sw.js_data ilegible") }
         guard let vd = findVisitorData(root) else { throw err("visitorData no encontrado en sw.js_data") }
-        visitorDataCache = vd
+        visitorLock.lock(); visitorDataCache = vd; visitorLock.unlock()
         return vd
     }
 
@@ -275,10 +299,10 @@ enum Innertube {
 
     // MARK: Resolve + download
 
-    static func resolveAudio(videoId: String) throws -> AudioTrack {
+    static func resolveAudio(videoId: String, shouldCancel: (() -> Bool)? = nil) throws -> AudioTrack {
         var lastError: Error?
         for attempt in 0..<2 {
-            let vd = try ensureVisitorData()
+            let vd = try ensureVisitorData(shouldCancel: shouldCancel)
             for c in clients {
                 do {
                     let body: [String: Any] = [
@@ -288,7 +312,7 @@ enum Innertube {
                         "racyCheckOk": true,
                         "contentCheckOk": true,
                     ]
-                    let resp = try httpPost("https://www.youtube.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false", body, headers(c, vd))
+                    let resp = try httpPost("https://www.youtube.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false", body, headers(c, vd), shouldCancel: shouldCancel)
                     guard let data = resp.data(using: .utf8),
                           let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
                     let ps = d["playabilityStatus"] as? [String: Any]
@@ -402,6 +426,7 @@ enum Innertube {
                     }
                 }
             }
+            if code == 206 && resp?.value(forHTTPHeaderField: "Content-Range") == nil { throw err("206 sin Content-Range") }
             if code == 416 { break }
             guard code == 200 || code == 206 else { throw err("HTTP \(code) al descargar") }
             if code == 200, written > 0 {
@@ -415,12 +440,13 @@ enum Innertube {
             if expected < 0, code == 200, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
                 expected = Int(cl.trimmingCharacters(in: .whitespaces)) ?? -1
             }
+            if written + data.count > maxBytes { throw err("descarga demasiado grande") }
             if !data.isEmpty { try handle.write(contentsOf: data) }
             written += data.count
-            if written > maxBytes { throw err("descarga demasiado grande") }
             if Date() > downloadDeadline { throw err("descarga excedio el tiempo") }
             if code == 200 { break }
-            if data.count < chunk { break }
+            if data.count == 0 { break }
+            if data.count < chunk && (expected < 0 || written >= expected) { break }
         }
         if written == 0 { throw err("descarga vacía") }
         if expected > 0, written != expected { throw err("descarga incompleta (\(written)/\(expected) bytes)") }

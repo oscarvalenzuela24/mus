@@ -8,6 +8,10 @@ name: Build IPA (iOS, sin firmar)
 permissions:
   contents: read
 
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 on:
   workflow_dispatch:
     inputs:
@@ -26,26 +30,33 @@ on:
       - "index.html"
       - "scripts/sync-web.sh"
       - ".github/workflows/build-ios.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "index.html"
+      - "scripts/sync-web.sh"
+      - ".github/workflows/build-ios.yml"
 
 jobs:
   build:
-    # Push -> macos-26 (fiable; el runner xcode-27 puede quedarse en cola sin
-    # aprovisionar en repos privados). Dispatch manual -> el elegido (default xcode-27).
-    runs-on: ${{ inputs.runner || 'macos-26' }}
-    timeout-minutes: 25
+    # Push -> xcode-27 (SDK 27 weak-linkea NowPlaying: mismo minimo iOS 17 y
+    # compila la ruta iOS 27 que usa el iPhone; macos-26 sigue via dispatch).
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+
+      - name: Elegir Xcode (pin por runner: subir version = cambio revisado de este fichero)
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: ${{ inputs.runner == 'macos-26' && '26.6.0' || '27.2.0' }}
 
       - name: Diagnóstico de Xcodes disponibles
         run: |
           ls /Applications | grep -i xcode || true
-          xcodebuild -version || true
-          ls /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/ 2>/dev/null || true
-
-      - name: Elegir Xcode reciente (runner xcode-27, SDK iOS 27 + framework NowPlaying)
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
+          xcodebuild -version
+          ls /Applications/Xcode*.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/
 
       - name: Sincronizar web (la raíz manda, sin copia manual)
         run: ./scripts/sync-web.sh
@@ -53,6 +64,7 @@ jobs:
       - name: Instalar XcodeGen y generar el proyecto
         run: |
           brew install xcodegen
+          xcodegen --version
           cd ios && xcodegen generate
 
       - name: Compilar (sin firmar)
@@ -71,14 +83,26 @@ jobs:
         run: |
           cd ios
           mkdir -p Payload
-          cp -R build/Build/Products/Debug-iphoneos/Mus.app Payload/
+          cp -R build/Build/Products/Debug-iphoneos/*.app Payload/
           zip -qr mus-unsigned.ipa Payload
           ls -lh mus-unsigned.ipa
 
+      - name: Verificar estructura del IPA
+        run: |
+          cd ios
+          APP=$(echo Payload/*.app)
+          test -x "$APP/mus"
+          test -s "$APP/index.html"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")" = "17.0"
+          /usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes' "$APP/Info.plist" | grep -q audio
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$APP/Info.plist" | grep -qx mus
+          unzip -l mus-unsigned.ipa | grep -q 'Payload/.*\.app/Info.plist'
+          shasum -a 256 mus-unsigned.ipa
+
       - name: Subir el IPA como artefacto
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
-          name: mus-ios-ipa-sin-firmar
+          name: mus-ios-${{ inputs.runner || 'xcode-27' }}-sin-firmar
           path: ios/mus-unsigned.ipa
           if-no-files-found: error
           retention-days: 7

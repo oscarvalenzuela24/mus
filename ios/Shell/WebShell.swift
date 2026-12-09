@@ -35,7 +35,7 @@ if (!window.NativeBridge) {
     deviceModel: function(){ return __cache.deviceModel || 'iPhone'; },
     openAuth: function(u){ call('openAuth', [u]); },
     clearHistory: function(){ call('clearHistory'); },
-    consumeCode: function(){ var v = __cache.oauthCode || ''; __cache.oauthCode = ''; return v; },
+    consumeCode: function(){ var v = __cache.oauthCode || ''; __cache.oauthCode = ''; call('consumeCode', []); return v; },
     setKeepAwake: function(on){ call('setKeepAwake', [on ? 1 : 0]); },
     setFullscreen: function(f){ call('setFullscreen', [f ? 1 : 0]); },
     setPanelOpen: function(o){ call('setPanelOpen', [o ? 1 : 0]); },
@@ -71,6 +71,12 @@ if (!window.NativeBridge) {
 // musapp://app/local/<fichero>   -> <Documents>/mus/<fichero> (audio/portadas)
 
 final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
+    private var cancelledTasks: Set<ObjectIdentifier> = []
+    private let cancelledLock = NSLock()
+    private func isCancelled(_ task: WKURLSchemeTask) -> Bool {
+        cancelledLock.lock(); defer { cancelledLock.unlock() }
+        return cancelledTasks.contains(ObjectIdentifier(task))
+    }
     static let musDir: URL = {
         let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let dir = base.appendingPathComponent("mus", isDirectory: true)
@@ -96,6 +102,10 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         let path = url.path
+        if path.hasPrefix("/local/") {
+            streamLocalFile(task: urlSchemeHandlerTask, url: url, rawName: String(path.dropFirst("/local/".count)))
+            return
+        }
         let fileURL: URL?
         let mime: String
         var isIndex = false
@@ -173,7 +183,88 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         urlSchemeHandlerTask.didFinish()
     }
 
-    func webView(_ webView: WKWebView, stop urlSchemeHandlerTask: WKURLSchemeTask) {}
+    // Overflow -> saturacion (nil solo si la sintaxis no es numerica en el inicio).
+    private static func parseRange(_ header: String, total: UInt64) -> (UInt64, UInt64)? {
+        guard header.hasPrefix("bytes="), total > 0 else { return nil }
+        let spec = String(header.dropFirst(6)).split(separator: ",").first.map(String.init) ?? ""
+        let parts = spec.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        func u64(_ s: Substring) -> UInt64? { UInt64(s.trimmingCharacters(in: .whitespaces)) }
+        var start: UInt64 = 0, end: UInt64 = total - 1
+        if parts[0].isEmpty {
+            let suffix = u64(parts[1]) ?? UInt64.max
+            guard suffix > 0 else { return nil }
+            start = suffix >= total ? 0 : total - suffix
+        } else {
+            guard let st = u64(parts[0]) else { return nil }
+            start = st
+            if !parts[1].isEmpty { end = u64(parts[1]) ?? UInt64.max }
+        }
+        if start > end || start >= total { return nil }
+        if end >= total { end = total - 1 }
+        return (start, end)
+    }
+
+    // Streaming por chunks (sin cargar el fichero entero en memoria).
+    private func streamLocalFile(task: WKURLSchemeTask, url: URL, rawName: String) {
+        guard let name = Self.safeName(rawName) else {
+            task.didFailWithError(NSError(domain: "mus", code: 403))
+            return
+        }
+        let fileURL = Self.musDir.appendingPathComponent(name)
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            task.didFailWithError(NSError(domain: "mus", code: 404))
+            return
+        }
+        defer {
+            try? handle.close()
+            cancelledLock.lock(); cancelledTasks.remove(ObjectIdentifier(task)); cancelledLock.unlock()
+        }
+        let total = (try? handle.seekToEndOfFile()) ?? 0
+        let mime = Self.mime(for: name)
+        var start: UInt64 = 0
+        var end: UInt64 = total > 0 ? total - 1 : 0
+        var statusCode = 200
+        var unsatisfiable = false
+        if total > 0, let range = task.request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes=") {
+            if let r = Self.parseRange(range, total: total) {
+                start = r.0; end = r.1; statusCode = 206
+            } else {
+                unsatisfiable = true
+            }
+        }
+        if unsatisfiable {
+            let h416 = ["Content-Type": mime, "Content-Length": "0", "X-Content-Type-Options": "nosniff", "Content-Range": "bytes */\(total)", "Accept-Ranges": "bytes"]
+            if let resp = HTTPURLResponse(url: url, statusCode: 416, httpVersion: "HTTP/1.1", headerFields: h416) {
+                task.didReceive(resp)
+            }
+            task.didFinish()
+            return
+        }
+        try? handle.seek(toOffset: start)
+        let length: UInt64 = total > 0 ? (end - start + 1) : 0
+        var headers = ["Content-Type": mime, "Content-Length": "\(length)", "X-Content-Type-Options": "nosniff", "Accept-Ranges": "bytes"]
+        if statusCode == 206 { headers["Content-Range"] = "bytes \(start)-\(end)/\(total)" }
+        guard let resp = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else {
+            task.didFailWithError(NSError(domain: "mus", code: 500))
+            return
+        }
+        task.didReceive(resp)
+        var remaining = length
+        while remaining > 0 {
+            if isCancelled(task) { return }
+            let chunkSize = Int(min(remaining, 256 * 1024))
+            let chunk = (try? handle.read(upToCount: chunkSize)) ?? nil
+            guard let chunk, !chunk.isEmpty else { break }
+            task.didReceive(chunk)
+            remaining -= UInt64(chunk.count)
+        }
+        if !isCancelled(task) { task.didFinish() }
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeHandlerTask: WKURLSchemeTask) {
+        cancelledLock.lock(); cancelledTasks.insert(ObjectIdentifier(urlSchemeHandlerTask)); cancelledLock.unlock()
+    }
 
     static func mime(for name: String) -> String {
         let p = name.lowercased()
@@ -230,7 +321,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // dispositivo Connect (404) y necesita reconectar/reanudar.
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
-            if let cmd = self?.pendingMediaCmd { self?.pendingMediaCmd = nil; self?.execMediaCommand(cmd) }
+            self?.flushPendingMediaCmds()
         }
         webView = WKWebView(frame: view.bounds, configuration: config)
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -260,6 +351,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         push(cacheKey: "deviceModel", value: UIDevice.current.model)
         refreshDownloadsCache()
         loadApp(code: nil)
+        flushStoredOAuthCode()
     }
 
     func teardownBridge() {
@@ -291,8 +383,10 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private var pendingCache: [String: String] = [:]
-    private var pendingMediaCmd: String?
+    private var pendingMediaCmds: [String] = []
     private var lastRecoverAt: Date = .distantPast
+    private var recoverAttempts = 0
+    private var recoverScheduled = false
 
     private func push(cacheKey: String, value: String) {
         DispatchQueue.main.async { [weak self] in
@@ -313,19 +407,34 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    private func enqueueMediaCmd(_ cmd: String) {
+        if cmd.hasPrefix("seek:") { pendingMediaCmds.removeAll { $0.hasPrefix("seek:") } }
+        pendingMediaCmds.append(cmd)
+        if pendingMediaCmds.count > 8 { pendingMediaCmds.removeFirst(pendingMediaCmds.count - 8) }
+    }
+
+    private func flushPendingMediaCmds() {
+        guard UIApplication.shared.applicationState == .active, !pendingMediaCmds.isEmpty else { return }
+        let cmds = pendingMediaCmds
+        pendingMediaCmds = []
+        for cmd in cmds { execMediaCommand(cmd) }
+    }
+
     private func execMediaCommand(_ cmd: String) {
         // Online el comando se ejecuta en JS: si la app no esta activa, el
         // WebContent puede estar suspendido y el evaluate se perderia.
-        // Se guarda y se reenvia al volver a primer plano (didBecomeActive).
+        // Se encola (FIFO, coalesciendo seeks) y se reenvia al volver.
         if UIApplication.shared.applicationState != .active {
-            pendingMediaCmd = cmd
+            enqueueMediaCmd(cmd)
             return
         }
-        let js = "window.__mediaCommand && window.__mediaCommand(\(jsQuote(cmd)))"
+        let js = "window.__mediaCommand ? window.__mediaCommand(\(jsQuote(cmd))) : (() => { throw new Error('no-handler') })()"
         DispatchQueue.main.async { [weak self] in
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             self?.webView.evaluateJavaScript(js) { [weak self] _, error in
-                if error != nil { self?.pendingMediaCmd = cmd }
+                guard let self, error != nil else { return }
+                self.enqueueMediaCmd(cmd)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
             }
         }
     }
@@ -360,6 +469,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 guard let self else { return }
                 self.authSession = nil
                 if let callback { self.handleOAuth(callback) }
+                else if error != nil { self.webView?.evaluateJavaScript("window.__spotifyAuthError && window.__spotifyAuthError()", completionHandler: nil) }
             }
         }
         session.presentationContextProvider = self
@@ -368,12 +478,25 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         if !session.start() { authSession = nil }
     }
 
+    // Callback OAuth que llego antes de existir el VC (cold start por deep-link).
+    private func flushStoredOAuthCode() {
+        let d = UserDefaults.standard
+        guard let code = d.string(forKey: "mus_oauth_code"), !code.isEmpty else { return }
+        let state = d.string(forKey: "mus_oauth_state") ?? ""
+        d.removeObject(forKey: "mus_oauth_code")
+        d.removeObject(forKey: "mus_oauth_state")
+        var comps = URLComponents(string: "mus://callback")
+        comps?.queryItems = [URLQueryItem(name: "code", value: code), URLQueryItem(name: "state", value: state)]
+        if let u = comps?.url { handleOAuth(u) }
+    }
+
     func handleOAuth(_ url: URL) {
         let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let code = comps?.queryItems?.first { $0.name == "code" }?.value ?? ""
         let state = comps?.queryItems?.first { $0.name == "state" }?.value ?? ""
         guard !code.isEmpty else { return }
         push(cacheKey: "oauthCode", value: code)
+        push(cacheKey: "oauthState", value: state)
         DispatchQueue.main.async { [weak self] in
             guard let self, let wv = self.webView else { return }
             wv.evaluateJavaScript("window.__spotifyCode && window.__spotifyCode(\(jsQuote(code)),\(jsQuote(state)))", completionHandler: nil)
@@ -443,6 +566,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         pushLowPower()
         refreshDownloadsCache()
         replayPending()
+        recoverAttempts = 0
+        if let code = pendingCache["oauthCode"], !code.isEmpty {
+            let state = pendingCache["oauthState"] ?? ""
+            pendingCache.removeValue(forKey: "oauthCode")
+            pendingCache.removeValue(forKey: "oauthState")
+            webView.evaluateJavaScript("window.__spotifyCode && window.__spotifyCode(\(jsQuote(code)),\(jsQuote(state)))", completionHandler: nil)
+        }
+        flushPendingMediaCmds()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { recoverWebContent() }
@@ -453,8 +584,21 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
     private func recoverWebContent() {
         let now = Date()
-        guard now.timeIntervalSince(lastRecoverAt) > 5 else { return }
+        let delays: [TimeInterval] = [5, 15, 60, 300]
+        let delay = delays[min(recoverAttempts, delays.count - 1)]
+        if now.timeIntervalSince(lastRecoverAt) < delay {
+            if !recoverScheduled {
+                recoverScheduled = true
+                let remain = delay - now.timeIntervalSince(lastRecoverAt)
+                DispatchQueue.main.asyncAfter(deadline: .now() + remain) { [weak self] in
+                    self?.recoverScheduled = false
+                    self?.recoverWebContent()
+                }
+            }
+            return
+        }
         lastRecoverAt = now
+        recoverAttempts += 1
         loadApp(code: nil)
     }
 

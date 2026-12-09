@@ -34,7 +34,12 @@ final class NowPlayingModel: MediaSessionRepresentable {
 
     /// Preview del arte animado ya compuesta: una vez por portada y variante
     /// (el sistema la pide varias veces y la composicion extendida es pesada).
-    private static let previewCache = NSCache<NSString, NSData>()
+    nonisolated private static let previewCache: NSCache<NSString, NSData> = {
+        let c = NSCache<NSString, NSData>()
+        c.countLimit = 24
+        c.totalCostLimit = 50_000_000
+        return c
+    }()
 
     nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String) -> Data {
         let key = artID + (tall ? "|tall" : "|square")

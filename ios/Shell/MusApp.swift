@@ -33,13 +33,28 @@ struct MusApp: App {
             }
             UserDefaults.standard.set(true, forKey: "artClipsV14")
         }
+        // Barrer descargas interrumpidas (.part) de sesiones anteriores.
+        if let names = try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path) {
+            for name in names where name.contains(".part-") {
+                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
+            }
+        }
     }
     var body: some Scene {
         WindowGroup {
             WebShellView()
                 .ignoresSafeArea()
                 .onOpenURL { url in
-                    WKWebViewController.shared?.handleOAuth(url)
+                    if let shared = WKWebViewController.shared {
+                        shared.handleOAuth(url)
+                    } else {
+                        // Cold start por deep-link: guardar para el VC al crearse.
+                        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+                        if let code = comps?.queryItems?.first(where: { $0.name == "code" })?.value, !code.isEmpty {
+                            UserDefaults.standard.set(code, forKey: "mus_oauth_code")
+                            UserDefaults.standard.set(comps?.queryItems?.first(where: { $0.name == "state" })?.value ?? "", forKey: "mus_oauth_state")
+                        }
+                    }
                 }
         }
     }
