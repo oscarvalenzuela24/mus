@@ -16,7 +16,7 @@ enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-    struct Layers { let cover: CGImage; let ext: CGImage; let shade: CGImage }
+    struct Layers { let cover: CGImage }
 
     private static func normalized(_ image: UIImage) -> CGImage? {
         let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
@@ -26,50 +26,8 @@ enum ArtworkComposer {
     static func layers(for image: UIImage, size: CGSize) -> Layers? {
         // Diseno clasico (el que mejor se veia): portada a pantalla completa con
         // zoom suave. Sin pipeline de desenfoque: preview y clips salen rapido.
-        guard let cg = normalized(image), let shade = shadeImage(size: size) else { return nil }
-        let ext = size.height > size.width ? (extendedTall(cg, size: size) ?? cg) : cg
-        return Layers(cover: cg, ext: ext, shade: shade)
-    }
-
-    /// Extension tipo IA (sin ML): la caratula escalada al ancho del encuadre y sus
-    /// franjas de borde estiradas hacia arriba/abajo, para que la imagen "siga" mas
-    /// alla de sus bordes originales en vez de recortarse o dejar bandas vacias.
-    private static func extendedTall(_ cg: CGImage, size: CGSize) -> CGImage? {
-        guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
-                                  bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
-        ctx.interpolationQuality = .high
-        let scaleW = size.width / CGFloat(max(1, cg.width))
-        let scaledH = CGFloat(cg.height) * scaleW
-        if scaledH >= size.height {
-            let a = CGFloat(cg.width) / CGFloat(max(1, cg.height))
-            var w = size.width, h = size.height
-            if a > size.width / size.height { w = h * a } else { h = w / a }
-            ctx.draw(cg, in: CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h))
-            return ctx.makeImage()
-        }
-        let y0 = (size.height - scaledH) / 2
-        let stripH = CGFloat(cg.height) * 0.14
-        if let strip = cg.cropping(to: CGRect(x: 0, y: CGFloat(cg.height) - stripH, width: CGFloat(cg.width), height: stripH)) {
-            ctx.draw(strip, in: CGRect(x: 0, y: 0, width: size.width, height: y0))
-        }
-        ctx.draw(cg, in: CGRect(x: 0, y: y0, width: size.width, height: scaledH))
-        if let stripT = cg.cropping(to: CGRect(x: 0, y: 0, width: CGFloat(cg.width), height: stripH)) {
-            ctx.draw(stripT, in: CGRect(x: 0, y: y0 + scaledH, width: size.width, height: size.height - y0 - scaledH))
-        }
-        return ctx.makeImage()
-    }
-
-    /// Fundido vertical: oscurece suave hacia abajo (donde va el reproductor) y un
-    /// poco arriba (donde va el reloj): la caratula se derrite en los bordes como en
-    /// las referencias, sin bandas ni cortes bruscos.
-    private static func shadeImage(size: CGSize) -> CGImage? {
-        guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
-                                  bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo),
-              let g = CGGradient(colorSpace: srgb,
-                                 colorComponents: [0, 0, 0, 0.55, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.22],
-                                 locations: [0, 0.35, 0.88, 1], count: 4) else { return nil }
-        ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: 0), end: CGPoint(x: 0, y: size.height), options: [])
-        return ctx.makeImage()
+        guard let cg = normalized(image) else { return nil }
+        return Layers(cover: cg)
     }
 
     private static func fill(_ img: CGImage, _ size: CGSize, zoom: Double) -> CGRect {
@@ -88,12 +46,7 @@ enum ArtworkComposer {
         // 1:1 y 3:4: la portada llena el encuadre con zoom suave que vuelve (sin salto).
         // En vertical la portada llena todo el encuadre (sigue arriba y abajo sin barras);
         // en cuadrado encaja exacta. Zoom lento ida y vuelta en ambos.
-        if mode == .tall {
-            ctx.draw(L.ext, in: fill(L.ext, size, zoom: 1.06 + 0.05 * e))
-            ctx.draw(L.shade, in: CGRect(origin: .zero, size: size))
-        } else {
-            ctx.draw(L.cover, in: fill(L.cover, size, zoom: 1.0 + 0.07 * e))
-        }
+        ctx.draw(L.cover, in: fill(L.cover, size, zoom: 1.0 + 0.07 * e))
     }
 
     /// Primer fotograma (idéntico al clip): sirve de vista previa estática.
