@@ -263,8 +263,6 @@ html.lite .boot-mark { animation: none; }
 html.rich #coverbg, html.med #coverbg { display: block; }
 html.rich #coverbg.on, html.med #coverbg.on { opacity: .62; }
 html.max #coverbg.on { opacity: .7; }
-html.portrait.rich #coverbg.on, html.portrait.med #coverbg.on { opacity: .38; }
-html.portrait.max #coverbg.on { opacity: .45; }
 .card.hero { grid-column: span 2; }
 .card.hero img, .card.hero .cimg { aspect-ratio: 21/10; }
 html.rich .card:hover { transform: translateY(-3px); background: rgba(255,255,255,.11); }
@@ -469,7 +467,6 @@ html.portrait #lyr { height: 100%; padding-right: 0; }
 html.portrait #cardSlot { height: auto; max-width: none; }
 html.portrait #card { height: auto; max-width: none; }
 html.portrait #note { text-shadow: 0 2px 18px rgba(0,0,0,.6); }
-html.portrait .l { font-size: calc(34px * var(--u)); }
 
 /* La misma división que el lock: Display para lo grande, Text para lo pequeño */
 #htime, #time, #rings .vl, #stats .vl, .l, #note { font-family: var(--font-big); }
@@ -778,7 +775,7 @@ function layout(){
   document.documentElement.classList.toggle('portrait', portrait);
   rs.setProperty('--u', U.toFixed(3));
   let art, lyrw, gap;
-  if (portrait) { art = Math.min(360*U, w*.82, h*.30); lyrw = Math.max(0, w - 24); gap = 0; }
+  if (portrait) { art = Math.min(360*U, w*.88, h*.36); lyrw = Math.max(0, w - 24); gap = 0; }
   else { art = Math.min(380*U, w*.24, h*.55); lyrw = Math.min(w*.36, 700*U); gap = w*.07; }
   rs.setProperty('--art', art.toFixed(1) + 'px');
   rs.setProperty('--lyrw', lyrw.toFixed(1) + 'px');
