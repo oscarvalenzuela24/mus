@@ -392,12 +392,12 @@ enum ArtworkComposer {
         for i in 0..<stride { far[i] /= Double(topRows) }
         // Levantar el fondo lejano si es casi negro (retratos oscuros): hacia la media de la portada.
         var farLum = 0.0, farCnt = 0
-        for i in stride(from: 0, to: stride, by: 4) { farLum += 0.299 * far[i + 2] + 0.587 * far[i + 1] + 0.114 * far[i]; farCnt += 1 }
+        for i in Swift.stride(from: 0, to: stride, by: 4) { farLum += 0.299 * far[i + 2] + 0.587 * far[i + 1] + 0.114 * far[i]; farCnt += 1 }
         farLum /= Double(max(1, farCnt))
         if farLum < 46 {
             var meanRGB = [Double](repeating: 0, count: 4)
             var mCnt = 0
-            for y in stride(from: 0, to: coverH, by: 4) { for i in 0..<stride { meanRGB[i % 4] += Double(cp[y * stride + i]) }; mCnt += 1 }
+            for y in Swift.stride(from: 0, to: coverH, by: 4) { for i in 0..<stride { meanRGB[i % 4] += Double(cp[y * stride + i]) }; mCnt += 1 }
             if mCnt > 0 {
                 for c in 0..<4 { meanRGB[c] /= Double(mCnt) }
                 let alpha = min(0.7, (46 - farLum) / 46 * 0.8 + 0.15)
