@@ -59,7 +59,6 @@ final class LocalPlayer: NSObject {
     private var artFullBleed = UserDefaults.standard.bool(forKey: "musArtFullBleed")
     private var animCache: [String: AnyObject] = [:]
     private var prefetching = Set<String>()
-    private var nextLocalFile = ""
     private var nextLocalRepeatTrack = false
     private var nextLocalCtx = false
     private var nextLocalList: [MirrorTrack] = []
@@ -433,6 +432,8 @@ final class LocalPlayer: NSObject {
 
     deinit {
         for token in centerTokens { NotificationCenter.default.removeObserver(token) }
+        for token in localItemTokens { NotificationCenter.default.removeObserver(token) }
+        keepAliveOff?.cancel()
         publishTimer?.invalidate()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
     }
@@ -524,7 +525,7 @@ final class LocalPlayer: NSObject {
     func setNextLocal(file: String, repeatTrack: Bool) {
         guard let data = file.data(using: .utf8),
               let m = try? JSONDecoder().decode(QueueMirror.self, from: data) else {
-            nextLocalFile = ""; nextLocalRepeatTrack = false; nextLocalList = []; nextLocalCtx = false; nativeHist = []; mirrorIdxFile = ""
+            nextLocalRepeatTrack = false; nextLocalList = []; nextLocalCtx = false; nativeHist = []; mirrorIdxFile = ""
             return
         }
         if m.cur != currentFile, !m.cur.isEmpty { nativeHist = [] }
@@ -799,7 +800,7 @@ final class LocalPlayer: NSObject {
         interruptionActive = false
         userWantsPlaying = false
         lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil
-        nextLocalList = []; nextLocalFile = ""; nativeHist = []; nextLocalRepeatTrack = false; nextLocalCtx = false; mirrorIdxFile = ""
+        nextLocalList = []; nativeHist = []; nextLocalRepeatTrack = false; nextLocalCtx = false; mirrorIdxFile = ""
         pausedTicks = 0; waitingTicks = 0; errStreak = 0; pendingStartMs = 0
         setKeepAlive(false)
         player.pause()
@@ -855,7 +856,7 @@ final class LocalPlayer: NSObject {
             self.artworkImage = nil // una foto vieja bajo el id nuevo envenena la cache del sistema
             self.durationSec = 0 // sin reset, una pista sin meta heredaba la duracion anterior
         }
-        self.title = title; self.artist = artist; self.coverRef = cover; self.coverBase = coverBase ?? Self.canonicalCoverBase(cover)
+        self.title = title; self.artist = artist; self.coverRef = cover; self.coverBase = Self.canonicalCoverBase(coverBase ?? cover) // red: el shim puede venir viejo (URL) o nuevo (img-<id>)
         if durationMs > 0 { self.durationSec = durationMs / 1000 } // un 0 transitorio no borra la duracion buena
         if playing != isPlayingNow { markPlaying(playing) }
         webPlaying = playing && currentFile.isEmpty
@@ -983,9 +984,9 @@ final class LocalPlayer: NSObject {
             }
         }
         #endif
-        lastPrimaryTitle = ""; primaryConfirmed = false; webPlaying = false
+        lastPrimaryTitle = ""; lastWebClassicSig = ""; primaryConfirmed = false; webPlaying = false
         lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil
-        nextLocalRepeatTrack = false; nextLocalCtx = false; nextLocalList = []; nextLocalFile = ""; nativeHist = []; mirrorIdxFile = ""
+        nextLocalRepeatTrack = false; nextLocalCtx = false; nextLocalList = []; nativeHist = []; mirrorIdxFile = ""
         userWantsPlaying = false
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -1058,10 +1059,8 @@ final class LocalPlayer: NSObject {
         // transitorio (generación/regen en vuelo).
         let sq = sqDisc ?? (hashNow == lastGoodHash ? lastGoodSqURL : nil)
         let tall = tallDisc ?? (hashNow == lastGoodHash ? lastGoodTallURL : nil)
-        func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
         let fb = resolvedFullBleedNow()
         let tjURL = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hashNow))
-        let tjSig = ((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.size] as? NSNumber)?.intValue ?? 0) + Int(((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))
         // animID estable por hash+decisión (sin sigs ni ok/wait): la firma del
         // tall solo afecta a la clave interna de preview, no al id público.
         let animID = "mus-anim-\(hashNow)-\(fb ? "b" : "a")"
@@ -1075,14 +1074,12 @@ final class LocalPlayer: NSObject {
             lastGoodHash = hashNow
             if let imgNow { lastGoodArtwork = imgNow }
             lastGoodSqURL = sq; lastGoodTallURL = tall; lastGoodAnimID = animID; lastGoodTjURL = tjURL
-            _ = tjSig
         }
         Task { @MainActor in
             m.title = t; m.artist = a; m.durationSec = dur; m.elapsedSec = el; m.timestamp = tsNow
             m.isPlaying = playing; m.artworkImage = img; m.artworkID = pubArtID; m.artFullBleed = fb; m.tallJpegURL = tjURL
             m.clipSquareURL = pubSq; m.clipTallURL = pubTall; m.animatedArtworkID = pubAnimID
         }
-        _ = tjSig; _ = sig
         if !t.isEmpty { requestPrimary27() }
     }
 
@@ -1191,29 +1188,31 @@ final class LocalPlayer: NSObject {
 
     private var lastPruneAt: Date = .distantPast
     private func pruneArtworkCache(keeping hash: String) {
-        // Throttle: enumerar+stat todo art-* en cada cambio de portada es trabajo
-        // repetido; como mucho una poda por minuto (el corte de 200 MB no urge).
+        // Throttle en el caller: como mucho una poda por minuto (el corte de
+        // 200 MB no urge). El listado+stat+borrado corre en artQueue: nunca
+        // bloquea el hilo principal al cambiar de portada.
         let nowP = Date()
         guard nowP.timeIntervalSince(lastPruneAt) > 60 else { return }
         lastPruneAt = nowP
-        let dir = MusSchemeHandler.musDir
-        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
-        var total: Int64 = 0
-        var entries: [(String, Date, Int64)] = []
-        for name in names where name.hasPrefix("art-") && (name.hasSuffix(".mp4") || name.hasSuffix(".jpg")) && !name.contains(".tmp-") {
-            let p = dir.appendingPathComponent(name).path
-            guard let attrs = try? FileManager.default.attributesOfItem(atPath: p) else { continue }
-            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-            total += size
-            entries.append((name, (attrs[.modificationDate] as? Date) ?? .distantPast, size))
-        }
-        if total < 200 * 1024 * 1024 { return }
-        for (name, _, size) in entries.sorted(by: { $0.1 < $1.1 }) {
-            if total < 200 * 1024 * 1024 { break }
-            if name.contains(hash) { continue }
-            if !lastPrefetchHash.isEmpty && name.contains(lastPrefetchHash) { continue }
-            if !prevPrefetchHash.isEmpty && name.contains(prevPrefetchHash) { continue }
-            if (try? FileManager.default.removeItem(atPath: dir.appendingPathComponent(name).path)) != nil { total -= size }
+        let keep = [hash, lastPrefetchHash, prevPrefetchHash].filter { !$0.isEmpty }
+        artQueue.async {
+            let dir = MusSchemeHandler.musDir
+            guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+            var total: Int64 = 0
+            var entries: [(String, Date, Int64)] = []
+            for name in names where name.hasPrefix("art-") && (name.hasSuffix(".mp4") || name.hasSuffix(".jpg")) && !name.contains(".tmp-") {
+                let path = dir.appendingPathComponent(name).path
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { continue }
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                total += size
+                entries.append((name, (attrs[.modificationDate] as? Date) ?? .distantPast, size))
+            }
+            if total < 200 * 1024 * 1024 { return }
+            for (name, _, size) in entries.sorted(by: { $0.1 < $1.1 }) {
+                if total < 200 * 1024 * 1024 { break }
+                if keep.contains(where: { name.contains($0) }) { continue }
+                if (try? FileManager.default.removeItem(atPath: dir.appendingPathComponent(name).path)) != nil { total -= size }
+            }
         }
     }
 
@@ -1247,7 +1246,7 @@ final class LocalPlayer: NSObject {
                let img = UIImage(data: data) {
                 try? data.write(to: dest, options: .atomic)
                 await MainActor.run { [weak self] in
-                    guard let self, Self.stableHash(self.coverRef) == hash else { return }
+                    guard let self, self.artHash() == hash else { return }
                     self.artworkImage = img; self.resolveFullBleedAsync(image: img, hash: self.artHash()); self.publish(); self.ensureAnimatedClips()
                 }
             }
@@ -1467,11 +1466,18 @@ final class LocalPlayer: NSObject {
 
     // MARK: Comandos del sistema (Lock Screen / Control Center / auriculares)
 
+    private var remoteCommandsRegistered = false
+
     private func configureRemoteCommands() {
+        guard !remoteCommandsRegistered else { return }
         if #available(iOS 27.0, *), npModel != nil {
-            if let session { registerCommands(session.remoteCommandCenter) }
+            if let session {
+                registerCommands(session.remoteCommandCenter)
+                remoteCommandsRegistered = true
+            }
             return
         }
+        remoteCommandsRegistered = true
         if let session { registerCommands(session.remoteCommandCenter) } else { registerCommands(MPRemoteCommandCenter.shared()) }
     }
 
