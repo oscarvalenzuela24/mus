@@ -2156,3 +2156,32 @@ resto de álbumes), avance offline bloqueado (fin de tema → siguiente con
 título+3:4 sin parpadeo ni hueco), online (¿pinta algo el centro clásico ahora
 que se genera y se republica?), descargas YTM (candidatos y duración),
 Liked con copias locales, y letras tras purga de localStorage.
+
+## §35 Paquete crítico shim/identidad + higiene LocalPlayer (instrucciones ChatGPT verificadas)
+
+Ejecutado tal cual lo verificado en Textos 5–8 de `mus-notas-ia.md`, con
+`classicTrial = false` intacto y sin tocar Innertube/Downloads ni el tick:
+
+- **Shim**: `__musCoverBase` (WebShell.swift:36) es ahora copia literal de
+  `musCoverBaseJS` (token `img-<id>` en remoto y en `alb-*` local; escapes de
+  regex escapados para el literal Swift `"""…"""` — el primer build falló por
+  `\.`/`\/` inválidos y se corrigió).
+- **`setMediaInfo`**: `coverBase = canonicalCoverBase(coverBase ?? cover)`
+  siempre (red de seguridad idempotente).
+- **`loadArtwork`**: guarda `artHash() == hash` — la primera descarga remota
+  ya se asigna en su pasada (bug vivo desde §34, cerrado).
+- **`clearMedia`**: resetea `lastWebClassicSig`.
+- **`deinit`**: retira también `localItemTokens` y cancela `keepAliveOff`.
+- **`syncModel27`**: fuera `tjSig`/`sig()` muertos (2 stats por publish).
+  El `tjSig` de `animatedArtwork` se conserva (sí entra en el id clásico).
+- **`pruneArtworkCache`**: throttle de 60 s en el caller; listado+stat+borrado
+  en `artQueue` con las claves capturadas.
+- **Fuera `nextLocalFile`** (muerto) y guarda `remoteCommandsRegistered`
+  (solo tras registrar de verdad, para no fijar el miss de la ruta iOS 27).
+- Equivalencias respetadas: sin reset de `waitingTicks` en `.playing`, sin
+  unificar restore de mediaServices (quedan las dos ramas actuales con sus
+  resets), fallbacks sin tocar.
+
+Pendiente en dispositivo: portada remota nueva visible al primer intento;
+misma pista web tras clearMedia/pausa repuebla el Lock; online sigue sin
+pausar al bloquear; avance offline bloqueado sin hueco.
