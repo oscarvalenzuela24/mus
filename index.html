@@ -1472,7 +1472,31 @@ function onState(s){
       var startPosI = m.pos || 0, ctxI = m.ctx || '';
       (async function(){
         var qI = [synthTI], ixI = 0;
-        if (ctxI && ctxI !== DJ_URI) { try { var cti = await fetchContextTracks(ctxI); if (cti.length) { var cii = cti.findIndex(function(x){ return x.id === m.id; }); if (cii >= 0) { qI = cti; ixI = cii; } } } catch (e) {} }
+        if (ctxI && ctxI !== DJ_URI) {
+          try {
+            var cti = await fetchContextTracks(ctxI);
+            if (cti && cti.length) {
+              var cii = cti.findIndex(function(x){ return x.id === m.id; });
+              if (cii >= 0) { qI = cti; ixI = cii; }
+              else { qI = [synthTI].concat(cti); ixI = 0; }
+            }
+          } catch (e) {}
+        }
+        if (qI.length <= 1) {
+          /* Capturar la cola ANTES de convertir (Spotify sigue sonando; tras
+             playOnlineTrack se pausa y /me/player/queue ya no la refleja). */
+          try {
+            var rQ = await spotifyApi('/me/player/queue');
+            if (rQ && rQ.status === 200 && rQ.json) {
+              var seenQ = {}; var accQ = [];
+              var addQ = function(x){ var nx = x ? normalizeStreamTrack(unwrapTrack(x)) : null; if (!nx || !nx.id || seenQ[nx.id]) return; seenQ[nx.id] = 1; accQ.push(nx); };
+              addQ(synthTI);
+              if (rQ.json.currently_playing) addQ(rQ.json.currently_playing);
+              (rQ.json.queue || []).slice(0, 50).forEach(addQ);
+              if (accQ.length > 1) { qI = accQ; ixI = 0; }
+            }
+          } catch (e) {}
+        }
         if (localMode || window.__musDJ) return; /* mientras cargaba, el usuario entro en local/DJ */
         playOnlineTrack(qI[ixI], qI, ixI, ctxI, { startMs: startPosI });
       })();
@@ -2154,7 +2178,7 @@ function spotifyControl(role, v){
     else if (localAudio) { if (wantPlay && localAudio.paused) localAudio.play().then(function(){ refreshLocalBadges(); }).catch(function(){}); else if (!wantPlay && !localAudio.paused) { localAudio.pause(); refreshLocalBadges(); } }
     return true;
   }
-  if ((role === 'toggle' || role === 'togglePlay') && hasTitle && !localMode) stopLocalAudio();
+  if ((role === 'toggle' || role === 'togglePlay') && hasTitle && !localMode && (localNativeOn || localAudio)) stopLocalAudio();
   if ((role === 'toggle' || role === 'togglePlay') && localActive) activateSdk();
   if (role === 'prev' || role === 'next') {
     if (Date.now() - lastSkipAt < 700) { window.__pendingSkip = role; window.__pendingSkipAt = Date.now(); return true; } /* no descartar: se ejecuta al vencer la ventana */
@@ -2208,6 +2232,34 @@ function spotifyControl(role, v){
      Spotify registre el cambio; a los 2,5 s se confirma sin spam. */
   function confirmLater(){ try { setTimeout(function(){ pollPlayer(); }, 2500); } catch (e) {} }
   function devQ(sep){ return devIdSnap ? sep + 'device_id=' + encodeURIComponent(devIdSnap) : ''; }
+  /* Si el SDK de este equipo esta activo, controlar por su socket local (responde
+     al instante incluso con WKWebView en background); REST solo como respaldo.
+     Nunca en DJ: su sesion sigue siendo Spotify por API/SDK tal cual. */
+  if (!localMode && !window.__musDJ && localActive && typeof sdkPlayer !== 'undefined' && sdkPlayer && sdkReady && !isExternalConnectActive()) {
+    try {
+      var effWant = (wantPlay !== null && wantPlay !== undefined) ? wantPlay : !wasPlaying;
+      var sdkP = null;
+      if (role === 'seek') sdkP = sdkPlayer.seek ? sdkPlayer.seek(Math.max(0, Math.round(v * 1000))) : null;
+      else if (role === 'prev') sdkP = sdkPlayer.previousTrack ? sdkPlayer.previousTrack() : null;
+      else if (role === 'next') sdkP = sdkPlayer.nextTrack ? sdkPlayer.nextTrack() : null;
+      else if (role === 'togglePlay') sdkP = effWant ? (sdkPlayer.resume ? sdkPlayer.resume() : null) : (sdkPlayer.pause ? sdkPlayer.pause() : null);
+      else if (role === 'toggle') sdkP = sdkPlayer.togglePlay ? sdkPlayer.togglePlay() : null;
+      if (sdkP && typeof sdkP.then === 'function') {
+        sdkP.then(function(){
+          try { reassertTopSession(true); } catch (e) {}
+          pollSoon(); confirmLater();
+        }).catch(function(){
+          spotifyToken(false).then(function(){
+            if (role === 'seek') return spotifyApi('/me/player/seek?position_ms=' + Math.max(0, Math.round(v * 1000)) + devQ('&'), { method: 'PUT' });
+            if (role === 'prev' || role === 'next') return spotifyApi('/me/player/' + (role === 'prev' ? 'previous' : 'next') + devQ('?'), { method: 'POST' });
+            if (role === 'togglePlay') return spotifyApi('/me/player/' + (effWant ? 'play' : 'pause') + devQ('?'), { method: 'PUT' });
+            return spotifyApi('/me/player/' + (wasPlaying ? 'pause' : 'play') + devQ('?'), { method: 'PUT' });
+          }).then(function(){ pollSoon(); confirmLater(); }).catch(function(){});
+        });
+        return true;
+      }
+    } catch (e) {}
+  }
   (function(){
     spotifyToken(false).then(function(){
       if (role === 'seek') {
@@ -3242,6 +3294,7 @@ async function renderPlaylist(pl){
   setPanelNote(fetchStatus === 200 ? '' : (items.length ? 'Mostrando datos anteriores… (' + fetchStatus + ')' : 'No se pudieron cargar las canciones (' + fetchStatus + ').'));
   var tracks = [];
   items.forEach(function(it){ var t = unwrapTrack(it); if (t && t.id && t.type !== 'episode') tracks.push(t); });
+  window.__lastViewTracks = tracks; /* cola exacta visible para el espejo stream (§40) */
   /* Cabecera completa estilo Spotify: portada grande, titulo, dueno, conteo y duracion total */
   var head = document.createElement('div'); head.className = 'plhead';
   var cov = pickImg(pl.images, 640);
@@ -4144,7 +4197,18 @@ async function ensureStreamQueueFromContext(track, contextUri){
   window.__streamHydratePromise = (async function(){
     try {
       var tracks = [];
-      if (ctx) { try { tracks = await fetchContextTracks(ctx); } catch (e) {} }
+      if (ctx && (ctx === 'spotify:collection' || ctx === 'spotify:collection:your-library' || ctx.indexOf(':collection') >= 0)) {
+        try {
+          var lkItems = await fetchPaged('/me/tracks', 5);
+          (lkItems || []).forEach(function(it){ var trL = unwrapTrack(it); if (trL && trL.id && trL.type !== 'episode') tracks.push(normalizeStreamTrack(trL)); });
+        } catch (e) {}
+      } else if (ctx) {
+        try { tracks = await fetchContextTracks(ctx); } catch (e) {}
+      }
+      if ((!tracks || tracks.length <= 1) && Array.isArray(window.__lastViewTracks) && window.__lastViewTracks.length > 1) {
+        var inView = track.id && window.__lastViewTracks.some(function(x){ return x && x.id === track.id; });
+        if (inView) tracks = window.__lastViewTracks.map(normalizeStreamTrack);
+      }
       if (!tracks || tracks.length <= 1) {
         tracks = [];
         try {
@@ -4368,8 +4432,19 @@ async function playTrackSmart(t, contextUri){
   }
   if (t && t.name && !window.__musDJ && contextUri !== DJ_URI && isNativeOnlineEnabled() && !isExternalConnectActive()) {
     var sQueue = [normalizeStreamTrack(t)], sIdx = 0;
-    if (contextUri && contextUri !== 'spotify:collection:your-library') {
-      try { var cTracks = await fetchContextTracks(contextUri); if (cTracks.length) { var ciS = cTracks.findIndex(function(x){ return x.id && t.id && x.id === t.id; }); if (ciS >= 0) { sQueue = cTracks; sIdx = ciS; } } } catch (e) {}
+    if (Array.isArray(window.__lastViewTracks) && window.__lastViewTracks.length > 1 && t.id) {
+      var viS = window.__lastViewTracks.findIndex(function(x){ return x && x.id === t.id; });
+      if (viS >= 0) { sQueue = window.__lastViewTracks.map(normalizeStreamTrack); sIdx = viS; }
+    }
+    if (sQueue.length <= 1 && contextUri) {
+      try {
+        var cTracks = (contextUri.indexOf(':collection') >= 0) ? [] : await fetchContextTracks(contextUri);
+        if (cTracks && cTracks.length) {
+          var ciS = cTracks.findIndex(function(x){ return x.id && t.id && x.id === t.id; });
+          if (ciS >= 0) { sQueue = cTracks; sIdx = ciS; }
+          else { sQueue = [normalizeStreamTrack(t)].concat(cTracks); sIdx = 0; } /* >100 o editorial: mejor cola larga que 1 pista */
+        }
+      } catch (e) {}
     }
     if (playOnlineTrack(sQueue[sIdx], sQueue, sIdx, contextUri || '', {})) { toast('Sonando en este equipo (online)'); return; }
   }
@@ -4999,6 +5074,7 @@ async function renderLiked(){
   });
   var dlTracks2 = [];
   items.forEach(function(it){ var t = unwrapTrack(it); if (t && t.id) dlTracks2.push(t); });
+  window.__lastViewTracks = dlTracks2.filter(function(x){ return x && x.type !== 'episode'; });
   if (dlTracks2.length) body.appendChild(panelRow({ name: 'Descargar letras (offline)', sub: 'Guarda letras y carátulas de Me gusta en este equipo', onclick: function(){ downloadLyricsFor(dlTracks2); } }));
   if (dlTracks2.length && !window.__musTizen) body.appendChild(panelRow({ name: 'Descargar todo (audio + letras)', sub: 'Audio de YouTube + letra y carátula, todo en este equipo', onclick: function(){ downloadAudioFor(dlTracks2); } }));
   focusFirstRow();

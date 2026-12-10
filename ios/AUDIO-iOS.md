@@ -2363,3 +2363,34 @@ Pendiente en dispositivo (+ debugRing): playlist online desbloqueada y
 bloqueada (pause/play/next/prev/seek/fin; `cmd=next … res=false lista=39`
 nunca lista=0), doble next rápido bloqueado (N+2 sin quedarse en N+1),
 online SDK/DJ sin doble salto, regresión offline intacta.
+
+## §40 Online que sobrevive al bloqueo: bgTask al resolver, primacía reafirmada y SDK directo (Texto 17)
+
+Gemini acotó 5 causas con el paquete de d908c43; verificado con 2 agentes
+(el 2B de Gemini era redundante: pauseSpotifyFirst ya tenía race de 700 ms):
+
+- **Suspensión al saltar de pista bloqueado**: `playOnlineStream` abre una
+  `UIBackgroundTask` (25 s) para resolver+adjuntar, y el reset mantiene el
+  keepAlive sonando durante el hueco (antes: cero audio = congelación). Si la
+  resolución falla bloqueado, salta sola a la siguiente del espejo (errStreak
+  <3) en vez de morir. Al sonar de verdad (hook en el timeObserver .playing)
+  se sueltan bgTask/keepAlive y se reafirma sesión+primacía.
+- **Primacía que no se perdía**: `requestPrimary27(force)` con petición en
+  vuelo deja `pendingPrimaryForce` y se reintenta al terminar la anterior.
+- **setMediaInfo deja de pisar el stream**: en `stream:` se ignora entero (el
+  estado ya viene de playOnlineStream/playMirror) y `markPlaying` desde JS
+  solo aplica en modo web.
+- **Cola completa siempre**: Liked Songs desbloqueado en playTrackSmart,
+  listas >100 ya no se descartan (cola = pista + lista), la auto-conversión
+  captura `/me/player/queue` ANTES de pausar Spotify, la hidratación cubre
+  colección (`fetchPaged('/me/tracks')`) y la última vista
+  (`window.__lastViewTracks` desde renderPlaylist/renderLiked).
+- **Camino SDK usable bloqueado**: `spotifyControl` ya no mata el keepalive
+  si nunca hubo local, y con el SDK de este equipo activo controla directo
+  por socket (`sdkPlayer.pause/resume/nextTrack/previousTrack/seek`,
+  con wantPlay efectivo y guarda DJ), cayendo a REST solo si rechaza.
+
+Pendiente en dispositivo: playlist online (incl. Spotify/Liked) bloqueada
+con pause→play→next×2→prev y fin de tema; debugRing con los nuevos
+marcadores `stream-start lista=… bg=true`, `stream-ready`, `stream-err`,
+`cmd-dedupe` si algo falla; regresión offline.

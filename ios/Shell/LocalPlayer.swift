@@ -90,6 +90,9 @@ final class LocalPlayer: NSObject {
     private var primaryConfirmed = false
     private var lastPrimaryReqAt: Date = .distantPast
     private var primaryInFlight = false
+    private var pendingPrimaryForce = false
+    private var streamBgTask: UIBackgroundTaskIdentifier = .invalid
+    private var streamBgTimeout: DispatchWorkItem?
     private var lastKeepAliveRecreateAt: Date = .distantPast
     private var deferPublish = false
     private var remoteReassertWork: DispatchWorkItem?
@@ -250,6 +253,14 @@ final class LocalPlayer: NSObject {
                 // Solo voltear con estados firmes: .waiting (buffering/seek) no es una pausa.
                 if self.player.timeControlStatus == .playing {
                     if !self.isPlayingNow { self.markPlaying(true) }
+                    // Stream sonando de verdad: soltar bgTask/keepAlive y reafirmar primacia.
+                    if self.currentFile.hasPrefix("stream:"), self.streamBgTask != .invalid || self.keepAlivePlayer?.timeControlStatus == .playing {
+                        self.setKeepAlive(false)
+                        self.endStreamBackgroundTask()
+                        self.claimAudioSession(force: true)
+                        self.publish()
+                        self.requestPrimary27(force: true)
+                    }
                     self.pausedTicks = 0
                 } else if self.player.timeControlStatus == .paused {
                     if self.isPlayingNow {
@@ -576,8 +587,12 @@ final class LocalPlayer: NSObject {
         streamRequestID += 1
         let reqID = streamRequestID
         isResolvingStream = true
-        resetPlayerPreservingMirror()
+        beginStreamBackgroundTask()
+        // Mantener keepAlivePlayer activo durante la resolución HTTPS: en iOS, pausar
+        // todo audio en background sin transición activa congela el proceso al instante.
+        resetPlayerPreservingMirror(keepAliveDuringTransition: true)
         currentStreamQuery = trimmed
+        onDebug?("stream-start tok=\(token) lista=\(nextLocalList.count) hist=\(nativeHist.count) bg=\(UIApplication.shared.applicationState != .active)")
 
         if !self.coverRef.isEmpty, self.coverRef != cover { prevOnlineNeighborCover = self.coverRef }
         deferPublish = true
@@ -634,6 +649,7 @@ final class LocalPlayer: NSObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.streamRequestID == reqID, self.currentFile == token else { return }
                     self.isResolvingStream = false
+                    self.errStreak = 0
                     self.currentStreamURL = url
                     self.currentStreamHeaders = track.headers
                     let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": track.headers])
@@ -651,7 +667,10 @@ final class LocalPlayer: NSObject {
                     } else {
                         self.player.pause()
                         self.markPlaying(false)
+                        self.setKeepAlive(false)
+                        self.endStreamBackgroundTask()
                     }
+                    self.onDebug?("stream-ready tok=\(token)")
                     self.publish()
                     self.requestPrimary27(force: true)
                 }
@@ -660,6 +679,16 @@ final class LocalPlayer: NSObject {
                     guard let self, self.streamRequestID == reqID, self.currentFile == token else { return }
                     self.isResolvingStream = false
                     if (error as NSError).localizedDescription == "cancelled" { return }
+                    self.onDebug?("stream-err tok=\(token) msg=\(error.localizedDescription)")
+                    // Bloqueado: si falla una pista del espejo, avanzar automáticamente
+                    // en vez de congelar la cola (onError quedaría diferido hasta desbloquear).
+                    if UIApplication.shared.applicationState != .active, !self.nextLocalList.isEmpty, self.errStreak < 3 {
+                        self.errStreak += 1
+                        self.nativeNext()
+                        return
+                    }
+                    self.setKeepAlive(false)
+                    self.endStreamBackgroundTask()
                     self.failedNotified = true
                     self.markPlaying(false)
                     self.onError?(error.localizedDescription, token)
@@ -1071,13 +1100,41 @@ final class LocalPlayer: NSObject {
     }
 
     /// Reinicia el AVPlayer para cambiar de pista sin destruir el espejo de cola ni el historial.
-    private func resetPlayerPreservingMirror() {
+    private func beginStreamBackgroundTask() {
+        streamBgTimeout?.cancel(); streamBgTimeout = nil
+        if streamBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(streamBgTask)
+            streamBgTask = .invalid
+        }
+        streamBgTask = UIApplication.shared.beginBackgroundTask(withName: "mus.stream.resolve") { [weak self] in
+            DispatchQueue.main.async { self?.endStreamBackgroundTask() }
+        }
+        let work = DispatchWorkItem { [weak self] in self?.endStreamBackgroundTask() }
+        streamBgTimeout = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: work)
+    }
+
+    private func endStreamBackgroundTask() {
+        streamBgTimeout?.cancel(); streamBgTimeout = nil
+        if streamBgTask != .invalid {
+            UIApplication.shared.endBackgroundTask(streamBgTask)
+            streamBgTask = .invalid
+        }
+    }
+
+    /// Reinicia el AVPlayer para cambiar de pista sin destruir el espejo de cola ni el historial.
+    private func resetPlayerPreservingMirror(keepAliveDuringTransition: Bool = false) {
         remoteReassertWork?.cancel(); remoteReassertWork = nil
         wasPlayingBeforeInterruption = false
         interruptionActive = false
         currentStreamURL = nil; currentStreamHeaders = [:]
-        pausedTicks = 0; waitingTicks = 0; errStreak = 0; pendingStartMs = 0
-        setKeepAlive(false)
+        pausedTicks = 0; waitingTicks = 0; pendingStartMs = 0
+        if keepAliveDuringTransition {
+            ensureKeepAlivePlayer()
+            if keepAlivePlayer?.timeControlStatus != .playing { keepAlivePlayer?.play() }
+        } else {
+            setKeepAlive(false)
+        }
         player.pause()
         player.replaceCurrentItem(with: nil)
         failedNotified = false
@@ -1086,6 +1143,7 @@ final class LocalPlayer: NSObject {
     }
 
     func stop() {
+        endStreamBackgroundTask()
         isResolvingStream = false; streamRequestID += 1
         remoteReassertWork?.cancel(); remoteReassertWork = nil
         wasPlayingBeforeInterruption = false
@@ -1145,6 +1203,9 @@ final class LocalPlayer: NSObject {
     // MARK: Now Playing
 
     func setMediaInfo(title: String, artist: String, cover: String, durationMs: Double, posMs: Double, playing: Bool, coverBase: String?) {
+        // En streaming nativo Swift ya recibio titulo/artista/portada/playing en
+        // playOnlineStream/playMirror; ignorar setMediaInfo rezagados de JS.
+        if currentFile.hasPrefix("stream:"), !self.title.isEmpty { return }
         deferPublish = true
         let newBase = Self.canonicalCoverBase(coverBase ?? cover)
         let sameCover = (newBase != nil && newBase == self.coverBase)
@@ -1160,7 +1221,7 @@ final class LocalPlayer: NSObject {
         }
         self.title = title; self.artist = artist; self.coverRef = cover; self.coverBase = Self.canonicalCoverBase(coverBase ?? cover) // red: el shim puede venir viejo (URL) o nuevo (img-<id>)
         if durationMs > 0 { self.durationSec = durationMs / 1000 } // un 0 transitorio no borra la duracion buena
-        if playing != isPlayingNow { markPlaying(playing) }
+        if currentFile.isEmpty, playing != isPlayingNow { markPlaying(playing) }
         webPlaying = playing && currentFile.isEmpty
         // Anclar el progreso a la posición real que reporta el JS (SDK/local):
         // el sistema anima la barra desde elapsed+rate, no hace falta republicar posición.
@@ -1310,7 +1371,10 @@ final class LocalPlayer: NSObject {
     private func requestPrimary27(force: Bool = false) {
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), !title.isEmpty, !currentFile.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
-            if primaryInFlight { return }
+            if primaryInFlight {
+                if force { pendingPrimaryForce = true }
+                return
+            }
             let now = Date()
             if !force && now.timeIntervalSince(lastPrimaryReqAt) < 10 { return }
             primaryInFlight = true
@@ -1318,7 +1382,13 @@ final class LocalPlayer: NSObject {
             let t = title
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                defer { self.primaryInFlight = false }
+                defer {
+                    self.primaryInFlight = false
+                    if self.pendingPrimaryForce {
+                        self.pendingPrimaryForce = false
+                        self.requestPrimary27(force: true)
+                    }
+                }
                 var appOk = false, sysOk = false
                 do { try await sess.requestToBecomeApplicationPrimary(); appOk = true } catch { self.onDebug?("primaria27 app fallo: \((error as NSError).localizedDescription)") }
                 if (UIApplication.shared.applicationState == .active || force) && !self.currentFile.isEmpty {
