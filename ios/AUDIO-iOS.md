@@ -2094,3 +2094,65 @@ Adore You (sin columna de color), Sign (sin cortar cabeza), TU VAS SIN
 cajas (se conserva la convención validada del motor anterior; si una cara
 sale desplazada al lado opuesto, es ahí). Logs: `seamdec smart12 crop=…
 conf=… reason=…`.
+
+## §34 Todo lo anotado (Gemini #2 como guía) implementado con cuidado
+
+Login completo de los Textos 1–4 de `~/Descargas/mus-notas-ia.md`, adaptado a
+las firmas reales (los snippets adjuntos por los modelos no compilaban tal cual).
+
+- **Lock offline (1.1/1.2/1.3)**: `playMirror`/fallbacks reproducen ANTES de
+  `loadArtwork` (currentFile poblado al publicar; el barrido web ya no limpia
+  el modelo en avances nativos). `resolvedFullBleedNow()` ya no corre Vision
+  en main: lectura de caché + `resolveFullBleedAsync` en artQueue con
+  republicación al llegar. Nombres tall/clip con decisión explícita calculada
+  sobre SU imagen en prefetch/descarga (fuera el sufijo decidido por la pista
+  actual). `mirrorIdxFile` de instancia; fuera `mirrorIdx`.
+- **Identidad por álbum**: token de imagen común online/offline
+  (`img-<id>` desde la URL remota; `alb-<id>.jpg` compartido en descargas, con
+  skip si ya existe). Un análisis/clips por álbum, no por pista.
+- **Smart Crop bordes**: `aspectFill` con `offY` corregido (`y:-cy`, era el
+  recorte invertido en fuentes altas); importancia Hybrid con el raster
+  espejado a la rejilla lower-left (fuera la mezcla de orientaciones);
+  `unifiedTall` con fade adaptativo por detalle superior (12 px si hay letras)
+  y blur mayor en ese caso; oscurecimiento siempre (neutro solo lo topa) y
+  extendido sobre la zona fundida. OCR en `perform` separado del grupo.
+- **Preview iOS 27**: `NowPlayingModel.previewData` nunca devuelve la cuadrada
+  para 3:4 (fillPreview en background y en fallback; ruta clásica ya estaba).
+- **Rendimiento**: tall estático sin blend redundante (`soft=nil`), frame
+  rasterizado una vez y copiado por buffer a 6 fps; `layers()` con un solo
+  `analyze`; fuera ~445 líneas muertas (extendedTall/tallComposition/rampMask/
+  blurred/constantes); debugRing solo en foreground y si creció; haptic solo
+  en comando nuevo; prune con throttle de 60 s; `LocalServer.start()` en ctl
+  y chunks encadenados a cabeceras; barrido v21 (v8/v11 incluidos); `Cfg` sin
+  campos muertos y fuera ANDROID_VR.
+- **Online (experimento, sin tocar primacía)**: se retiran las guardas de
+  generación en web y la firma de publish incluye si el clip tall existe, para
+  que lo generado se publique por el centro clásico. `classicTrial` sigue
+  false por la medición §29 (pausa al bloquear): si en dispositivo el Lock
+  sigue en cuadrada, el techo es WebKit y no se fuerza nada más.
+- **YouTube**: búsqueda YouTube Music (WEB_REMIX + filtro Songs, verificado
+  HTTP 200) con respaldo a la general; scoring corregido (duración desconocida
+  penaliza 45, tope diff 30, badWords ampliados, bonus Topic, artista con
+  límite de palabra, norm Unicode `\p{L}`, core sin sufijos ` - …`, query con
+  artista principal); lista de hasta 3 candidatos probada en orden en
+  descarga agrupada y rescate; WebM filtrado dentro de `resolveAudio` (se pasa
+  al siguiente cliente); duración validada tras resolver (±20 s vs Spotify).
+- **Local-primero/persistencia**: `playLikedUris` resuelve la primera copia
+  local (helper `findLocalHit` compartido con playTrackSmart); interceptación
+  del avance automático (SDK/poll de este equipo → copia local, nunca DJ);
+  letras a fichero `.lrc` en musDir con fallback de lectura en `loadLyrics`;
+  metas con sidecar `.dlmeta.json`. `saveFile` acepta .lrc/.txt/.json con
+  topes por tipo.
+
+Diferido a propósito (documentado, no aplicado): migración async de
+`Innertube.request` (semáforo en utility, nunca bloquea main; tocarlo todo
+junto a los clientes es riesgo sin red de seguridad en dispositivo),
+`URLSessionConfiguration.background` para descargas, poda que proteja
+álbumes descargados (Swift no conoce dlmeta: haría falta puente nuevo), y
+`classicTrial`/primacía (ver arriba).
+
+Pendiente en dispositivo: matriz §11 (Starboy sin rayas ni letras diluidas,
+resto de álbumes), avance offline bloqueado (fin de tema → siguiente con
+título+3:4 sin parpadeo ni hueco), online (¿pinta algo el centro clásico ahora
+que se genera y se republica?), descargas YTM (candidatos y duración),
+Liked con copias locales, y letras tras purga de localStorage.
