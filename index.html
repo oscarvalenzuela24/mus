@@ -2306,6 +2306,7 @@ function rearmWebMediaForSdk(){
      stopLocalAudio (transferencias, relogin…); un connect() no lo seria. */
   window.__webMediaCleared = false;
   registerMediaSessionHandlers();
+  try { if (!document.hidden && M && M.playing) ensureSilentLoop(); } catch (e) {}
 }
 function registerMediaSessionHandlers(){
   if (!window.__musIOS || !navigator.mediaSession || !navigator.mediaSession.setActionHandler) return;
@@ -3616,6 +3617,7 @@ function localSyncTick(){
       if (p.length >= 3 && p[0] !== 'none') {
         var pl = p[0] === 'true';
         var nativeFile = p[3] || '';
+        if (window.__localLaunching && nativeFile === window.__localLaunching) { window.__localLaunching = null; clearTimeout(window.__localLaunchT); }
         if (nativeFile && nativeFile.indexOf('stream:m.') === 0 && localFile !== nativeFile && !window.__localLaunching) {
           /* Swift avanzo la cola stream bloqueado: adoptar el indice real sin
              volver a llamar al nativo (igual que adoptNativeFile en offline). */
@@ -4072,21 +4074,24 @@ function stopStreamQueue(msg){
   if (msg) { try { toast(msg, 3500, true); } catch (e) {} }
   syncKeepAwake(false); refreshLocalBadges();
 }
-function publishStreamMirror(){
-  /* Espejo nativo de la cola stream (40 adelante + 20 atras): next/prev y fin
-     de pista en el Lock se resuelven en Swift sin despertar WebContent (§38). */
-  try {
-    if (!(window.NativeBridge && NativeBridge.setNextLocal)) return;
-    var sq = window.__streamQueue || [];
-    var sIdx = window.__streamIndex || 0;
-    var sRep = streamRepeatMode();
-    var toMirror = function(tItem, iPos){
-      var lf = '';
-      try { lf = findLocalHit(tItem) || ''; } catch (e) {}
-      return { f: 'stream:m.' + (tItem.id || iPos), t: tItem.name || '', a: streamTrackArtists(tItem), c: streamTrackCover(tItem), d: tItem.duration_ms || 0, q: streamTrackQuery(tItem), id: tItem.id || '', lf: lf };
-    };
-    var ahead = [];
-    if (sq.length > 1) {
+function buildStreamAheadBehind(){
+  var sq = window.__streamQueue || [];
+  var sIdx = window.__streamIndex || 0;
+  var sRep = streamRepeatMode();
+  var shuf = streamShuffleOn();
+  var toMirror = function(tItem, iPos){
+    var lf = '';
+    try { lf = findLocalHit(tItem) || ''; } catch (e) {}
+    return { f: 'stream:m.' + (tItem.id || iPos), t: tItem.name || '', a: streamTrackArtists(tItem), c: streamTrackCover(tItem), d: tItem.duration_ms || 0, q: streamTrackQuery(tItem), id: tItem.id || '', lf: lf };
+  };
+  var ahead = [];
+  if (sq.length > 1) {
+    if (shuf) {
+      var pool = [];
+      for (var pp = 0; pp < sq.length; pp++) if (pp !== sIdx && sq[pp]) pool.push(pp);
+      for (var r = pool.length - 1; r > 0; r--) { var sw = Math.floor(Math.random() * (r + 1)); var tmp = pool[r]; pool[r] = pool[sw]; pool[sw] = tmp; }
+      for (var mm = 0; mm < pool.length && ahead.length < 40; mm++) ahead.push(toMirror(sq[pool[mm]], pool[mm]));
+    } else {
       for (var k = 1; k < sq.length && ahead.length < 40; k++) {
         var j = sIdx + k;
         if (j >= sq.length) { if (sRep === 'context') j = j % sq.length; else break; }
@@ -4094,12 +4099,85 @@ function publishStreamMirror(){
         if (sq[j]) ahead.push(toMirror(sq[j], j));
       }
     }
-    var behind = [];
-    var sh = window.__streamHist || [];
-    for (var h = Math.max(0, sh.length - 20); h < sh.length; h++) { var hi = sh[h]; if (sq[hi]) behind.push(toMirror(sq[hi], hi)); }
-    if (!behind.length && sIdx > 0) { for (var bb = Math.max(0, sIdx - 20); bb < sIdx; bb++) { if (sq[bb]) behind.push(toMirror(sq[bb], bb)); } }
-    NativeBridge.setNextLocal(JSON.stringify({ cur: localFile, rep: sRep === 'track' ? 1 : 0, ctx: sRep === 'context' ? 1 : 0, list: ahead, hist: behind }), sRep === 'track' ? '1' : '0');
+  }
+  var behind = [];
+  var sh = window.__streamHist || [];
+  for (var h = Math.max(0, sh.length - 20); h < sh.length; h++) { var hi = sh[h]; if (sq[hi]) behind.push(toMirror(sq[hi], hi)); }
+  if (!behind.length && sIdx > 0) { for (var bb = Math.max(0, sIdx - 20); bb < sIdx; bb++) { if (sq[bb]) behind.push(toMirror(sq[bb], bb)); } }
+  return { ahead: ahead, behind: behind, rep: sRep };
+}
+function pushStreamMirror(token){
+  /* Espejo nativo de la cola stream: next/prev y fin de pista en el Lock se
+     resuelven en Swift sin despertar WebContent (§38/§39). */
+  try {
+    if (!(window.NativeBridge && NativeBridge.setNextLocal)) return;
+    var cur = token || window.__streamCurToken || localFile || '';
+    if (!cur || cur.indexOf('stream:') !== 0) return;
+    var ab = buildStreamAheadBehind();
+    NativeBridge.setNextLocal(JSON.stringify({ cur: cur, rep: ab.rep === 'track' ? 1 : 0, ctx: ab.rep === 'context' ? 1 : 0, list: ab.ahead, hist: ab.behind }), ab.rep === 'track' ? '1' : '0');
+    var first = ab.ahead[0];
+    if (first && first.q && !first.lf && NativeBridge.prefetchOnlineStream) {
+      try { NativeBridge.prefetchOnlineStream(first.q, first.c || '', first.d || 0); } catch (e) {}
+    }
   } catch (e) {}
+}
+function publishStreamMirror(){ pushStreamMirror(); }
+async function ensureStreamQueueFromContext(track, contextUri){
+  /* Si la cola stream quedo con 1 pista (conversion onState), hidratarla desde
+     el contexto de Spotify o, sin contexto, desde la cola activa del jugador. */
+  if (!track) return false;
+  track = normalizeStreamTrack(track);
+  var curQ = window.__streamQueue || [];
+  if (curQ.length > 1 && track.id) {
+    for (var i0 = 0; i0 < curQ.length; i0++) {
+      if (curQ[i0] && curQ[i0].id === track.id) {
+        window.__streamIndex = i0;
+        pushStreamMirror(window.__streamCurToken);
+        return true;
+      }
+    }
+  }
+  var ctx = contextUri || window.__streamContext || (M && M.ctx) || '';
+  var key = ctx + '|' + (track.id || track.name || '');
+  if (window.__streamHydratingKey === key && window.__streamHydratePromise) return window.__streamHydratePromise;
+  window.__streamHydratingKey = key;
+  window.__streamHydratePromise = (async function(){
+    try {
+      var tracks = [];
+      if (ctx) { try { tracks = await fetchContextTracks(ctx); } catch (e) {} }
+      if (!tracks || tracks.length <= 1) {
+        tracks = [];
+        try {
+          var r0 = await spotifyApi('/me/player/queue');
+          if (r0 && r0.status === 200 && r0.json) {
+            var seen = {};
+            var pushIf = function(t){
+              var nt = t ? normalizeStreamTrack(unwrapTrack(t)) : null;
+              if (!nt || !nt.id || seen[nt.id]) return;
+              seen[nt.id] = 1;
+              tracks.push(nt);
+            };
+            pushIf(track);
+            if (r0.json.currently_playing) pushIf(r0.json.currently_playing);
+            var qArr = r0.json.queue || [];
+            for (var i4 = 0; i4 < qArr.length && tracks.length < 60; i4++) pushIf(qArr[i4]);
+          }
+        } catch (e) {}
+      }
+      if (tracks && tracks.length > 1) {
+        var idx = -1;
+        for (var k = 0; k < tracks.length; k++) { if (track.id && tracks[k].id === track.id) { idx = k; break; } }
+        if (idx < 0) { tracks.unshift(track); idx = 0; }
+        window.__streamQueue = tracks;
+        window.__streamIndex = idx;
+        if (ctx) window.__streamContext = ctx;
+        pushStreamMirror(window.__streamCurToken);
+        return true;
+      }
+      return false;
+    } catch (e) { return false; }
+  })();
+  return window.__streamHydratePromise;
 }
 function enterStreamMode(track, opts){
   opts = opts || {};
@@ -4136,16 +4214,26 @@ function enterStreamMode(track, opts){
   onState({ media: { title: track.name || '', artist: artistsStr, album: (track.album && track.album.name) || '', posMs: startMs, durMs: durMs || 0, playing: opts.playing !== false, id: track.id || '', coverUrl: cover, ctx: window.__streamContext || '' } });
   startLocalSync();
   startLocalSyncOnce();
-  publishStreamMirror(); /* espejo stream en Swift (§38); fuera el espejo local anterior */
   try { setPanelNote('Sonando en este equipo (online): ' + (track.name || '')); } catch (e) {}
   var qStr = streamTrackQuery(track);
+  var ctxNow = window.__streamContext || (M && M.ctx) || '';
+  if (ctxNow) window.__streamContext = ctxNow;
+  /* Launching vivo hasta que localSyncTick confirme el token (o 12 s): mientras
+     tanto el tick no adopta nada ajeno durante la resolucion Innertube. */
+  clearTimeout(window.__localLaunchT);
+  window.__localLaunchT = setTimeout(function(){
+    if (window.__localLaunching === token) window.__localLaunching = null;
+  }, 12000);
   (async function(){
     if (wasSp) await pauseSpotifyFirst(wasSp);
     if (myGen !== window.__localGen || window.__streamCurToken !== token) return; /* otra pista manda ya */
     window.__resumeSpotifyAfterLocal = false; /* el fin de la cola stream NO reanuda el SDK */
     try { if (sdkPlayer && localActive && sdkPlayer.pause) sdkPlayer.pause(); } catch (e) {}
-    if (window.__localLaunching === token) window.__localLaunching = null;
     NativeBridge.playOnlineStreamNative(qStr, track.name || '', artistsStr, cover, durMs, startMs, token);
+    pushStreamMirror(token);
+    if ((window.__streamQueue || []).length <= 1) {
+      try { await ensureStreamQueueFromContext(track, ctxNow); } catch (e) {}
+    }
   })();
   /* Precarga de la siguiente: URL resuelta y portada listas antes del salto. */
   try {
@@ -4195,6 +4283,15 @@ function playStreamAt(idx, opts){
 }
 function handleStreamTransport(role){
   var q = window.__streamQueue || [];
+  if (q.length <= 1 && role === 'next') {
+    var curTr = (window.__streamTracks && window.__streamTracks[window.__streamCurToken]) || q[0] || null;
+    if (curTr) {
+      ensureStreamQueueFromContext(curTr, window.__streamContext || (M && M.ctx) || '').then(function(ok){
+        if (ok && (window.__streamQueue || []).length > 1) handleStreamTransport('next');
+      });
+      return;
+    }
+  }
   if (!q.length) return;
   var idx = window.__streamIndex || 0;
   if (role === 'prev') {
@@ -4223,6 +4320,16 @@ function advanceAfterStreamEnded(){
   }
   var ni = peekNextStreamIndex();
   if (ni < 0) {
+    if ((window.__streamQueue || []).length <= 1 && streamRepeatMode() !== 'context') {
+      var curTrE = (window.__streamTracks && window.__streamTracks[window.__streamCurToken]) || q[0] || null;
+      if (curTrE) {
+        ensureStreamQueueFromContext(curTrE, window.__streamContext || (M && M.ctx) || '').then(function(ok){
+          if (ok && (window.__streamQueue || []).length > 1) advanceAfterStreamEnded();
+          else { if (M) { resync(Math.round(nativePos || 0), false); setPlay(); } stopStreamQueue(''); }
+        });
+        return;
+      }
+    }
     if (M) { resync(Math.round(nativePos || 0), false); setPlay(); }
     stopStreamQueue('');
     return;
@@ -4933,7 +5040,7 @@ $('homeSearchBtn').onclick = function(){ submitSearch(); };
 $('homeSearchInput').addEventListener('keydown', function(e){ if (e.key === 'Enter') { e.preventDefault(); submitSearch(); } });
 $('homeSearchInput').addEventListener('blur', function(){ closeKeyboard(); });
 $('homeShuffle').onclick = function(){
-  if (localMode && localFile && localFile.indexOf('stream:') === 0) { window.__streamShuffle = !window.__streamShuffle; window.__streamBag = null; updateHomeNow(); toast(window.__streamShuffle ? 'Aleatorio en línea: activado' : 'Aleatorio en línea: desactivado'); return; }
+  if (localMode && localFile && localFile.indexOf('stream:') === 0) { window.__streamShuffle = !window.__streamShuffle; window.__streamBag = null; pushStreamMirror(window.__streamCurToken); updateHomeNow(); toast(window.__streamShuffle ? 'Aleatorio en línea: activado' : 'Aleatorio en línea: desactivado'); return; }
   if (localMode) { localShuffle = !localShuffle; try { localStorage.setItem('sp_dlshuffle', localShuffle ? '1' : '0'); } catch (e) {} window.__dlBag = null; try { publishNextLocalMirror(); } catch (e) {} updateHomeNow(); toast(localShuffle ? 'Aleatorio en descargadas: activado' : 'Aleatorio en descargadas: desactivado'); return; }
   var next = !curShuffle, prevSh = curShuffle;
   curShuffle = next; updateHomeNow(); /* optimista: el boton responde al instante; se revierte si falla */
@@ -4947,7 +5054,7 @@ $('homeShuffle').onclick = function(){
   }).catch(function(){ curShuffle = prevSh; updateHomeNow(); toast('Sin conexión con Spotify', 3500, true); });
 };
 $('homeRepeat').onclick = function(){
-  if (localMode && localFile && localFile.indexOf('stream:') === 0) { var ordS = ['off', 'context', 'track'], ixS = ordS.indexOf(window.__streamRepeat || 'off'); if (ixS < 0) ixS = 0; window.__streamRepeat = ordS[(ixS + 1) % 3]; updateHomeNow(); toast(window.__streamRepeat === 'track' ? 'Repetir canción (online)' : window.__streamRepeat === 'context' ? 'Repetir cola (online)' : 'Sin repetir (online)'); return; }
+  if (localMode && localFile && localFile.indexOf('stream:') === 0) { var ordS = ['off', 'context', 'track'], ixS = ordS.indexOf(window.__streamRepeat || 'off'); if (ixS < 0) ixS = 0; window.__streamRepeat = ordS[(ixS + 1) % 3]; pushStreamMirror(window.__streamCurToken); updateHomeNow(); toast(window.__streamRepeat === 'track' ? 'Repetir canción (online)' : window.__streamRepeat === 'context' ? 'Repetir cola (online)' : 'Sin repetir (online)'); return; }
   if (localMode) { var ordL = ['off', 'context', 'track'], ixL = ordL.indexOf(localRep); localRep = ordL[((ixL < 0 ? 0 : ixL) + 1) % 3]; try { localStorage.setItem('sp_dlrepeat', localRep); } catch (e) {} try { publishNextLocalMirror(); } catch (e) {} updateHomeNow(); toast(localRep === 'track' ? 'Repetir canción (descargadas)' : localRep === 'context' ? 'Repetir lista (descargadas)' : 'Sin repetir (descargadas)'); return; }
   var order = ['off', 'context', 'track'], idx = order.indexOf(curRepeat);
   if (idx < 0) idx = 0;

@@ -573,13 +573,17 @@ final class LocalPlayer: NSObject {
                           durationMs: Double, startMs: Double = 0, token: String, coverBase: String? = nil) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, token.hasPrefix("stream:") else { return }
-    currentStreamQuery = trimmed
+        streamRequestID += 1
+        let reqID = streamRequestID
+        isResolvingStream = true
+        resetPlayerPreservingMirror()
+        currentStreamQuery = trimmed
 
         if !self.coverRef.isEmpty, self.coverRef != cover { prevOnlineNeighborCover = self.coverRef }
         deferPublish = true
         webPlaying = false
         let newBase = Self.canonicalCoverBase(coverBase ?? cover)
-        let sameCover = newBase != nil && newBase == self.coverBase
+        let sameCover = (newBase != nil && newBase == self.coverBase) && self.artworkImage != nil
         self.title = title
         self.artist = artist
         self.coverRef = cover
@@ -594,16 +598,18 @@ final class LocalPlayer: NSObject {
         currentFile = token
         pendingStartMs = max(0, startMs)
         baseElapsed = startMs > 0 ? startMs / 1000.0 : 0
-        startedAt = nil
+        startedAt = Date()
         userWantsPlaying = true
         pausedTicks = 0; waitingTicks = 0
         failedNotified = false
         readyNotified = false
+        markPlaying(true)
 
         for t in localItemTokens { NotificationCenter.default.removeObserver(t) }
         localItemTokens.removeAll()
         lastClaimAt = .distantPast
         claimAudioSession(force: true)
+        configureRemoteCommands()
         if !cover.isEmpty && (!sameCover || artworkImage == nil) {
             loadArtwork(cover: cover)
         } else if artworkImage != nil {
@@ -611,6 +617,7 @@ final class LocalPlayer: NSObject {
             ensureAnimatedClips()
         }
         deferPublish = false
+        pushLocalState()
         publish()
         requestPrimary27(force: true)
         preheatNeighborsInForeground()
@@ -625,7 +632,8 @@ final class LocalPlayer: NSObject {
                     throw NSError(domain: "mus", code: -2, userInfo: [NSLocalizedDescriptionKey: "URL de stream inválida"])
                 }
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.currentFile == token else { return }
+                    guard let self, self.streamRequestID == reqID, self.currentFile == token else { return }
+                    self.isResolvingStream = false
                     self.currentStreamURL = url
                     self.currentStreamHeaders = track.headers
                     let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": track.headers])
@@ -636,14 +644,21 @@ final class LocalPlayer: NSObject {
                     self.player.replaceCurrentItem(with: item)
                     if self.durationSec <= 0, track.lengthMs > 0 { self.durationSec = track.lengthMs / 1000.0 }
                     self.claimAudioSession(force: true)
-                    self.player.play()
-                    self.markPlaying(true)
+                    self.configureRemoteCommands()
+                    if self.userWantsPlaying {
+                        self.player.play()
+                        self.markPlaying(true)
+                    } else {
+                        self.player.pause()
+                        self.markPlaying(false)
+                    }
                     self.publish()
                     self.requestPrimary27(force: true)
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.currentFile == token else { return }
+                    guard let self, self.streamRequestID == reqID, self.currentFile == token else { return }
+                    self.isResolvingStream = false
                     if (error as NSError).localizedDescription == "cancelled" { return }
                     self.failedNotified = true
                     self.markPlaying(false)
@@ -977,8 +992,23 @@ final class LocalPlayer: NSObject {
     }
 
     func handleRemoteCommand(_ cmd: String) {
-        onDebug?("cmd=\(cmd) file=\(!currentFile.isEmpty) lista=\(nextLocalList.count) hist=\(nativeHist.count)")
+        let now = Date()
+        // Deduplica si el centro de la sesion y shared() entregan el mismo toque (y el toggle via handle).
+        if cmd == lastRemoteCmd, now.timeIntervalSince(lastRemoteCmdAt) < 0.18 {
+            onDebug?("cmd-dedupe=\(cmd)")
+            return
+        }
+        lastRemoteCmd = cmd
+        lastRemoteCmdAt = now
+        onDebug?("cmd=\(cmd) file=\(!currentFile.isEmpty) res=\(isResolvingStream) lista=\(nextLocalList.count) hist=\(nativeHist.count)")
         scheduleRemoteReassert()
+        if cmd == "togglePlayPause" {
+            if !currentFile.isEmpty { isPlayingNow ? pause() : resume(); return }
+            if !isPlayingNow, !title.isEmpty, keepAlivePlayer?.timeControlStatus != .playing {
+                ensureKeepAlivePlayer(); keepAlivePlayer?.play() // SDK aun pausado: reintegro seguro
+            }
+            onMediaCommand?(cmd); return
+        }
         if cmd == "play", !currentFile.isEmpty { resume(); return }
         if cmd == "pause", !currentFile.isEmpty { pause(); return }
         // Reintegro del looper en el instante del play del Lock: el SDK sigue
@@ -1014,7 +1044,11 @@ final class LocalPlayer: NSObject {
     func resume() {
         userWantsPlaying = true
         pausedTicks = 0; waitingTicks = 0
-        guard player.currentItem != nil else { markPlaying(false); return }
+        if player.currentItem == nil {
+            // Si el stream esta resolviendo URL, mantener intencion de play sin marcar pausa.
+            if isResolvingStream, currentFile.hasPrefix("stream:") { markPlaying(true); return }
+            markPlaying(false); return
+        }
         player.play(); markPlaying(true)
     }
 
@@ -1036,7 +1070,23 @@ final class LocalPlayer: NSObject {
         }
     }
 
+    /// Reinicia el AVPlayer para cambiar de pista sin destruir el espejo de cola ni el historial.
+    private func resetPlayerPreservingMirror() {
+        remoteReassertWork?.cancel(); remoteReassertWork = nil
+        wasPlayingBeforeInterruption = false
+        interruptionActive = false
+        currentStreamURL = nil; currentStreamHeaders = [:]
+        pausedTicks = 0; waitingTicks = 0; errStreak = 0; pendingStartMs = 0
+        setKeepAlive(false)
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        failedNotified = false
+        readyNotified = false
+        baseElapsed = 0
+    }
+
     func stop() {
+        isResolvingStream = false; streamRequestID += 1
         remoteReassertWork?.cancel(); remoteReassertWork = nil
         wasPlayingBeforeInterruption = false
         interruptionActive = false
@@ -1086,7 +1136,8 @@ final class LocalPlayer: NSObject {
            isPlayingNow == lastPushedPlaying, currentFile == lastPushedFile { return }
         lastPushedPlaying = isPlayingNow; lastPushedFile = currentFile
         lastLocalPushAt = Date()
-        guard let item = player.currentItem else { onLocalState?("none"); return }
+        let resolving = isResolvingStream && currentFile.hasPrefix("stream:")
+        guard player.currentItem != nil || resolving else { onLocalState?("none"); return }
         let dur = durationSec > 0 ? durationSec : 0 // sin meta.dur no se publica la del item (~2x en m4a YouTube)
         onLocalState?("\(isPlayingNow)|\(Int(elapsedNow() * 1000))|\(Int(dur * 1000))|\(currentFile)")
     }
@@ -1798,64 +1849,67 @@ final class LocalPlayer: NSObject {
 
     private var remoteCommandsRegistered = false
     private var sharedCommandsRegistered = false
+    private var lastRemoteCmd = ""
+    private var lastRemoteCmdAt: Date = .distantPast
+    private var streamRequestID: Int = 0
+    private var isResolvingStream = false
 
     private func configureRemoteCommands() {
         if #available(iOS 27.0, *), npModel != nil {
             if !remoteCommandsRegistered, let session {
-                registerCommands(session.remoteCommandCenter, webOnlyOn27: false)
+                registerCommands(session.remoteCommandCenter)
                 remoteCommandsRegistered = true
             }
-            // En modo SDK/web (currentFile=="") NowPlayingModel queda vacio y se publica por
-            // MPNowPlayingInfoCenter.default(): shared() necesita targets activos para ese camino.
+            // Tambien shared(): si iOS entrega el toque ahi (sin primacia del
+            // framework), el dedupe de handleRemoteCommand evita el doble disparo.
             let shared = MPRemoteCommandCenter.shared()
             if !sharedCommandsRegistered, session?.remoteCommandCenter !== shared {
-                registerCommands(shared, webOnlyOn27: true)
+                registerCommands(shared)
                 sharedCommandsRegistered = true
             }
             return
         }
         guard !remoteCommandsRegistered else { return }
         remoteCommandsRegistered = true
-        if let session { registerCommands(session.remoteCommandCenter, webOnlyOn27: false) }
-        else { registerCommands(MPRemoteCommandCenter.shared(), webOnlyOn27: false) }
+        if let session { registerCommands(session.remoteCommandCenter) }
+        else { registerCommands(MPRemoteCommandCenter.shared()) }
     }
 
-    private func registerCommands(_ center: MPRemoteCommandCenter, webOnlyOn27: Bool) {
-        let shouldIgnore: () -> Bool = { [weak self] in
-            guard let self else { return true }
-            // En iOS 27 con pista nativa activa, NowPlayingModel.commands ya atiende el comando.
-            return webOnlyOn27 && !self.currentFile.isEmpty
-        }
+    private func registerCommands(_ center: MPRemoteCommandCenter) {
+        center.togglePlayPauseCommand.isEnabled = true
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = true
+        center.previousTrackCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
+
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            guard let self, !shouldIgnore() else { return .success }
-            self.scheduleRemoteReassert()
-            if !self.currentFile.isEmpty { self.isPlayingNow ? self.pause() : self.resume(); return .success }
+            guard let self else { return .success }
+            if !self.currentFile.isEmpty {
+                self.handleRemoteCommand(self.isPlayingNow ? "pause" : "play")
+                return .success
+            }
             if !self.isPlayingNow, !self.title.isEmpty, self.keepAlivePlayer?.timeControlStatus != .playing {
                 self.ensureKeepAlivePlayer(); self.keepAlivePlayer?.play() // SDK aun pausado: reintegro seguro
             }
-            self.onMediaCommand?("togglePlayPause"); return .success
+            self.handleRemoteCommand("togglePlayPause")
+            return .success
         }
         center.playCommand.addTarget { [weak self] _ in
-            guard let self, !shouldIgnore() else { return .success }
-            self.handleRemoteCommand("play"); return .success
+            self?.handleRemoteCommand("play"); return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
-            guard let self, !shouldIgnore() else { return .success }
-            self.handleRemoteCommand("pause"); return .success
+            self?.handleRemoteCommand("pause"); return .success
         }
         center.nextTrackCommand.addTarget { [weak self] _ in
-            guard let self, !shouldIgnore() else { return .success }
-            self.handleRemoteCommand("next"); return .success
+            self?.handleRemoteCommand("next"); return .success
         }
         center.previousTrackCommand.addTarget { [weak self] _ in
-            guard let self, !shouldIgnore() else { return .success }
-            self.handleRemoteCommand("prev"); return .success
+            self?.handleRemoteCommand("prev"); return .success
         }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            guard let self, !shouldIgnore() else { return .success }
             if let e = event as? MPChangePlaybackPositionCommandEvent {
-                if !self.currentFile.isEmpty { self.seek(milliseconds: e.positionTime * 1000) }
-                else { self.onMediaCommand?("seek:\(Int(e.positionTime * 1000))") }
+                self?.handleRemoteCommand("seek:\(Int(e.positionTime * 1000))")
             }
             return .success
         }

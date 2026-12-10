@@ -2323,3 +2323,43 @@ Pendiente en dispositivo (+ debugRing: 5 toques carátula → Dispositivos):
 online streaming y SDK bloqueados (play/pause/next/prev/seek responden),
 avance de fin bloqueado en streaming sin despertar JS, álbum offline sin
 caídas a 1:1 (mismo álbum y salto rápido N+2), DJ/Connect intactos.
+
+## §39 Controles online: sin filtro shared, espejo que sobrevive al arranque y cola hidratada (Texto 15)
+
+Diagnóstico (5 causas acopladas, verificado con 2 agentes sobre 597f5c9):
+el filtro `webOnlyOn27` de §38 descartaba toques entregados al centro
+compartido en streaming; durante la resolución Innertube, `pushLocalState`
+emitía "none" (currentItem nil) y el item anterior seguía sonando hasta
+adjuntar el nuevo; la primacía/carga corría antes de fijar `currentFile`;
+la cola stream podía quedarse en 1 pista (conversión onState) y next/fin
+morían ahí; y al volver a SDK los handlers web podían no re-registrarse.
+
+- **Centros de comandos**: sin `shouldIgnore` — sesión del framework y
+  `shared()` registran los mismos targets con `.isEnabled = true`, todo
+  delega en `handleRemoteCommand` (el toggle se convierte a play/pause
+  nativo o `togglePlayPause` a JS) y hay dedupe Swift de 180 ms en la
+  cabeza de `handleRemoteCommand` (log `cmd-dedupe=`), además del dedupe
+  JS de §38.
+- **Arranque de stream**: `streamRequestID` descarta resoluciones obsoletas;
+  `isResolvingStream` hace que `pushLocalState` emita el token (nunca
+  "none") y que `resume()` durante la resolución mantenga la intención;
+  `resetPlayerPreservingMirror()` pausa/vacía el AVPlayer sin tocar el
+  espejo; se reclama sesión, se configuran comandos, `pushLocalState` +
+  `publish` + primacía al arrancar y `configureRemoteCommands` al adjuntar
+  el item respetando `userWantsPlaying` (pausa durante la resolución ya
+  no arranca sola). `stop()` invalida la resolución en vuelo.
+- **JS**: el espejo se publica tras `playOnlineStreamNative` (con bolsa de
+  aleatorio en `buildStreamAheadBehind`); `__localLaunching` vive hasta que
+  `localSyncTick` confirma el token (timeout 12 s); si la cola queda en
+  ≤1 pista, `ensureStreamQueueFromContext` la hidrata desde el contexto
+  (`fetchContextTracks`) o desde `/me/player/queue`, y reintenta next/fin.
+  Rearm con guardián al volver a SDK; shuffle/repeat online republican el
+  espejo al instante.
+- Sin cambio: `execMediaCommand` ya intentaba el evaluate también
+  bloqueado (verificado); no hay `localState()` síncrono en Swift (JS lee
+  la caché de push), por eso la guarda va solo en `pushLocalState`.
+
+Pendiente en dispositivo (+ debugRing): playlist online desbloqueada y
+bloqueada (pause/play/next/prev/seek/fin; `cmd=next … res=false lista=39`
+nunca lista=0), doble next rápido bloqueado (N+2 sin quedarse en N+1),
+online SDK/DJ sin doble salto, regresión offline intacta.
