@@ -125,6 +125,7 @@ enum ArtworkComposer {
             // Una sola decisión para este lienzo (antes: resolvedFullBleed + smartCrop
             // analizaban dos veces). Sin crop seguro -> canvas ambiental íntegro.
             let decision = ArtworkHybridV12.analyze(cg, targetAspect: size.width / size.height, allowVision: !isBackgrounded)
+            if fullBleed && isBackgrounded && !decision.useCrop { return nil } // no corromper el _12b con ambiental
             if decision.useCrop, let fb = aspectFill(cg, size: size, offX: decision.offX, offY: decision.offY) {
                 return Layers(cover: fb, ext: fb, extSoft: nil, fullBleed: true, anchorX: decision.anchorX, anchorY: decision.anchorY, zoomFactor: decision.zoom)
             }
@@ -253,12 +254,17 @@ enum ArtworkComposer {
         if !neutral {
             let topBand = max(1, bandH / 3)
             var Lb = 110.0
-            if let bd = ctx.data as? UnsafeMutableRawPointer {
-                let bp = bd.bindMemory(to: UInt8.self, capacity: W * H * 4)
+            // Recorte geométrico de la zona del reloj (el buffer CGContext va top-down:
+            // leer H-topBand..<H medía el borde INFERIOR de la portada, anotado §32).
+            if let snap = ctx.makeImage(),
+               let strip = snap.cropping(to: CGRect(x: 0, y: 0, width: W, height: topBand)),
+               let provider = strip.dataProvider,
+               let sd = provider.data,
+               CFDataGetLength(sd) >= strip.bytesPerRow * strip.height, strip.bytesPerRow >= strip.width * 4 {
+                let bp = CFDataGetBytePtr(sd)!
                 var sAcc = 0.0, n = 0
-                let y0L = max(0, H - topBand)
-                for yy in y0L..<H { for xx in Swift.stride(from: 0, to: W, by: 4) {
-                    let idx = yy * W * 4 + xx * 4
+                for yy in 0..<strip.height { for xx in Swift.stride(from: 0, to: strip.width, by: 4) {
+                    let idx = yy * strip.bytesPerRow + xx * 4
                     sAcc += 0.299 * Double(bp[idx + 2]) + 0.587 * Double(bp[idx + 1]) + 0.114 * Double(bp[idx]); n += 1
                 } }
                 if n > 0 { Lb = sAcc / Double(n) }
@@ -335,7 +341,13 @@ enum ArtworkComposer {
         guard let coverSmall = coverContext.makeImage() else { return nil }
         let smallCanvas = CGRect(x: 0, y: 0, width: W2, height: H2)
         let aligned = CIImage(cgImage: coverSmall).transformed(by: CGAffineTransform(translationX: 0, y: CGFloat(bottom2)))
-        let ambient = aligned.clampedToExtent().applyingGaussianBlur(sigma: topDetailU > 40 ? 26 : 18).cropped(to: smallCanvas)
+        var ambientCI = aligned.clampedToExtent()
+        if topDetailU > 40 {
+            // Disolver horizontalmente las columnas estiradas de letras/objetos del borde
+            // ANTES del gaussiano: sin esto quedan rayas de color hacia el reloj.
+            ambientCI = ambientCI.applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: 28.0, kCIInputAngleKey: 0.0])
+        }
+        let ambient = ambientCI.applyingGaussianBlur(sigma: topDetailU > 40 ? 28 : 18).cropped(to: smallCanvas)
         let bgSmall = ciCtx.createCGImage(ambient, from: smallCanvas, format: .BGRA8, colorSpace: srgb)
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
         ctx.interpolationQuality = .high

@@ -1461,6 +1461,24 @@ function onState(s){
     try { hitI = findLocalHit({ id: m.id, name: m.title, artists: m.artist ? [{ name: m.artist }] : [] }); } catch (e) {}
     if (hitI) { window.__lastInterceptId = m.id; try { playLocalFile(hitI); } catch (e) {} return; }
   }
+  /* Streaming online nativo: si ESTE equipo (SDK activo) pone una pista online
+     sin copia local, se convierte a AVPlayer nativo al instante (Lock 3:4).
+     Nunca DJ ni Connect externo; si su resolucion fallo hace poco, queda el SDK. */
+  if (m && m.title && m.id && m.playing && !localMode && !window.__musDJ && m.ctx !== DJ_URI && (m.sdkSrc || localActive) && isNativeOnlineEnabled() && !isExternalConnectActive() && window.__lastStreamInterceptId !== m.id) {
+    var failAtI = (window.__streamFailIds && window.__streamFailIds[m.id]) || 0;
+    if (!failAtI || Date.now() - failAtI > 600000) {
+      window.__lastStreamInterceptId = m.id;
+      var synthTI = { id: m.id, uri: 'spotify:track:' + m.id, name: m.title, artists: m.artist ? m.artist.split(', ').map(function(n){ return { name: n }; }) : [], duration_ms: m.dur || 0, album: { name: m.album || '', images: m.coverUrl ? [{ url: m.coverUrl }] : [] } };
+      var startPosI = m.pos || 0, ctxI = m.ctx || '';
+      (async function(){
+        var qI = [synthTI], ixI = 0;
+        if (ctxI && ctxI !== DJ_URI) { try { var cti = await fetchContextTracks(ctxI); if (cti.length) { var cii = cti.findIndex(function(x){ return x.id === m.id; }); if (cii >= 0) { qI = cti; ixI = cii; } } } catch (e) {} }
+        if (localMode || window.__musDJ) return; /* mientras cargaba, el usuario entro en local/DJ */
+        playOnlineTrack(qI[ixI], qI, ixI, ctxI, { startMs: startPosI });
+      })();
+      return;
+    }
+  }
   if (hub && !SPOTIFY_MODE) hubUpdate(s);
   if (!m || !m.title) {
     // Estado vacio transitorio (p. ej. el servidor resuelve el siguiente segmento del DJ):
@@ -1541,7 +1559,7 @@ function tickLoop() {
       if (sec !== lastSec) {
         lastSec = sec; setTxt(E.cur, fmt(t)); setTxt(E.dur, M.dur ? '-' + fmt(M.dur - t) : '–:––');
         if (sec % 3 === 0 && M.id && !localMode && !window.__musDJ) { try { localStorage.setItem('sp_resume', JSON.stringify({ id: M.id, uri: 'spotify:track:' + M.id, pos: Math.round(t), playing: !!M.playing, at: Date.now() })); } catch (e) {} }
-        if (sec % 3 === 0 && localMode && localFile && M) { try { localStorage.setItem('sp_local_resume', JSON.stringify({ file: localFile, pos: Math.round(t), playing: !!M.playing, at: Date.now() })); } catch (e) {} }
+        if (sec % 3 === 0 && localMode && localFile && localFile.indexOf('stream:') !== 0 && M) { try { localStorage.setItem('sp_local_resume', JSON.stringify({ file: localFile, pos: Math.round(t), playing: !!M.playing, at: Date.now() })); } catch (e) {} }
       }
       const f = M.dur ? Math.max(0, Math.min(1, t/M.dur)) : 0;
       if (f !== lastFill) { lastFill = f; E.fill.style.transform = 'scaleX(' + f + ')'; E.bar.setAttribute('aria-valuenow', Math.round(f*100)); }
@@ -2154,6 +2172,7 @@ function spotifyControl(role, v){
       else { localAudio.pause(); refreshLocalBadges(); }
       return true;
     }
+    if ((role === 'prev' || role === 'next') && localFile && localFile.indexOf('stream:') === 0) { handleStreamTransport(role); return true; }
     if (role === 'prev' || role === 'next') {
       refreshDownloads();
       var qNames = localQueueNames();
@@ -2982,7 +3001,7 @@ document.addEventListener('visibilitychange', function(){
     try { window.__musWasLocal = !localMode && !!(localActive && M && M.playing); } catch (e) {}
     try { if (isLogged()) { var expH = +localStorage.getItem('sp_expires') || 0; if (expH && expH - Date.now() < 300000) spotifyToken(true).catch(function(){}); } } catch (e) {}
     try { reassertTopSession(); } catch (e) {}
-    try { if (localMode && localFile && M) localStorage.setItem('sp_local_resume', JSON.stringify({ file: localFile, pos: Math.round(now()), playing: !!M.playing, at: Date.now() })); } catch (e) {}
+    try { if (localMode && localFile && localFile.indexOf('stream:') !== 0 && M) localStorage.setItem('sp_local_resume', JSON.stringify({ file: localFile, pos: Math.round(now()), playing: !!M.playing, at: Date.now() })); } catch (e) {}
     return;
   }
   /* pageCache se conserva (TTL 60 s): limpiarlo al volver obligaba a refetch de todas las listas */
@@ -3067,7 +3086,22 @@ function playBody(body){
     return false;
   }).catch(function(e){ if (e && e.message === 'no-token') toast('Spotify tardó en verificar la sesión; inténtalo otra vez en unos segundos', 4500, true); return false; });
 }
-function playContext(uri, offsetUri){ if (!uri) { toast('Falta el contexto de esa lista', 3500, true); return Promise.resolve(false); } window.__musDJ = (uri === DJ_URI); window.__ytToken = (window.__ytToken || 0) + 1; lastPollTrack = null; lastSkipAt = Date.now(); var b = { context_uri: uri }; if (offsetUri) b.offset = { uri: offsetUri }; return playBody(b); }
+function playContext(uri, offsetUri){
+  if (!uri) { toast('Falta el contexto de esa lista', 3500, true); return Promise.resolve(false); }
+  window.__musDJ = (uri === DJ_URI);
+  var b = { context_uri: uri }; if (offsetUri) b.offset = { uri: offsetUri };
+  if (uri !== DJ_URI && isNativeOnlineEnabled() && !isExternalConnectActive()) {
+    return fetchContextTracks(uri).then(function(tracks){
+      if (!tracks.length) { window.__ytToken = (window.__ytToken || 0) + 1; lastPollTrack = null; lastSkipAt = Date.now(); return playBody(b); }
+      var idx = 0;
+      if (offsetUri) { idx = tracks.findIndex(function(t){ return t.uri === offsetUri || ('spotify:track:' + (t.id || '')) === offsetUri; }); if (idx < 0) idx = 0; }
+      playOnlineTrack(tracks[idx], tracks, idx, uri, {});
+      return true;
+    }).catch(function(){ window.__ytToken = (window.__ytToken || 0) + 1; lastPollTrack = null; lastSkipAt = Date.now(); return playBody(b); });
+  }
+  window.__ytToken = (window.__ytToken || 0) + 1; lastPollTrack = null; lastSkipAt = Date.now();
+  return playBody(b);
+}
 function playUris(uris){ window.__musDJ = false; window.__ytToken = (window.__ytToken || 0) + 1; lastPollTrack = null; lastSkipAt = Date.now(); return playBody({ uris: uris }); }
 /* DJ de Spotify (contexto especial de la IA de Spotify): en el reproductor local del SDK
    la sesion continua sola segmento a segmento; por API publica no se puede listar como
@@ -3542,7 +3576,7 @@ function localSyncTick(){
       if (p.length >= 3 && p[0] !== 'none') {
         var pl = p[0] === 'true';
         var nativeFile = p[3] || '';
-        if (nativeFile && localFile && nativeFile !== localFile && !(window.__localLaunching && nativeFile !== window.__localLaunching)) {
+        if (nativeFile && nativeFile.indexOf('stream:') !== 0 && localFile && nativeFile !== localFile && !(window.__localLaunching && nativeFile !== window.__localLaunching)) {
           /* Durante el await de un playLocalFile nuevo, localState aún dice
              el fichero VIEJO: no adoptarlo (abortaría la selección nueva).
              adoptNativeFile ya publica el espejo vía enterLocalMode. */
@@ -3603,6 +3637,7 @@ function stopLocalAudio(){
   window.__localLaunching = null;
   if (localAudio) { try { localAudio.pause(); } catch (e) {} }
   try { if (window.NativeBridge && NativeBridge.stopLocalNative) NativeBridge.stopLocalNative(); } catch (e) {}
+  if (localFile && localFile.indexOf('stream:') === 0) { window.__streamCurToken = ''; window.__streamQueue = []; window.__streamIndex = -1; window.__streamHist = []; window.__lastStreamInterceptId = ''; }
   localFile = '';
   localNativeOn = false;
   localMode = false;
@@ -3626,6 +3661,7 @@ function resumeSpotifyAfterLocal(){
 }
 function playLocalFile(fname, groupName, opts){
   opts = opts || {};
+  if (fname && fname.indexOf('stream:') === 0) return; /* un token de streaming nunca es un fichero */
   if (window.__musIOS && /\.webm$/i.test(fname)) { toast('Este archivo es WebM y iOS no puede reproducirlo aqui; se usa Spotify', 4500, true); window.__dlSkipHistPush = false; return; }
   /* Historial para el «anterior» en aleatorio local: cada cambio de pista
      (manual, siguiente o fin de tema) deja la saliente en la pila. */
@@ -3860,7 +3896,7 @@ function pickNextInQueue(qNames, curName){
   var bag = ensureDlBag(qNames, curName);
   return qNames.indexOf(bag.shift());
 }
-function effRepeat(){ return localMode ? (localRep || 'off') : curRepeat; }
+function effRepeat(){ if (localFile && localFile.indexOf('stream:') === 0) return window.__streamRepeat || localRep || 'off'; return localMode ? (localRep || 'off') : curRepeat; }
 async function playLikedUris(){
   window.__ytToken = (window.__ytToken || 0) + 1;
   lastPollTrack = null; lastSkipAt = Date.now();
@@ -3870,7 +3906,8 @@ async function playLikedUris(){
   /* Local-primero: la primera favorita con copia descargada suena en local
      (playTrackSmart ya resuelve local); el avance sigue por la cola local. */
   for (var li2 = 0; li2 < tracks.length; li2++) { if (findLocalHit(tracks[li2])) { playTrackSmart(tracks[li2]); return; } }
-  if (uris.length) playBody({ uris: uris.slice(0, 100) });
+  if (uris.length && isNativeOnlineEnabled() && !isExternalConnectActive()) { playOnlineTrack(tracks[0], tracks, 0, 'spotify:collection:your-library', {}); }
+  else if (uris.length) playBody({ uris: uris.slice(0, 100) });
   else playContext('spotify:collection:your-library');
 }
 /* Copia local de un tema: primero por spid (dlmeta), luego por nombre base
@@ -3885,6 +3922,237 @@ function findLocalHit(t){
   } catch (e) {}
   return null;
 }
+/* ===== Streaming online NATIVO (iOS): la pista online suena en AVPlayer
+   (URL AAC de YouTube Music resuelta en Swift), asi el framework concede
+   primacia y el clip 3:4 se extiende en el Lock. JS manda la cola con un
+   token `stream:<gen>` en localFile (mismos caminos que un local: pausa,
+   seek y sincronia localSyncTick). Nunca en DJ ni en Connect externo. */
+function isStreamToken(s){ return !!(s && s.indexOf('stream:') === 0); }
+function isNativeOnlineEnabled(){
+  try { return !!(window.__musIOS && window.NativeBridge && typeof NativeBridge.playOnlineStreamNative === 'function' && localStorage.getItem('sp_ios_native_online') !== '0'); } catch (e) { return false; }
+}
+function isExternalConnectActive(){
+  try {
+    if (localActive || window.__preferLocal) return false;
+    var ld = window.__lastDeviceId || '';
+    if (ld && localDeviceId && ld !== localDeviceId && Date.now() - (window.__lastDeviceAt || 0) < 45000) return true;
+    return !!(currentDeviceName && localDeviceId && currentDeviceName !== localDeviceName());
+  } catch (e) { return false; }
+}
+function normalizeStreamTrack(t){
+  if (!t) return { id: '', uri: '', name: '', artists: [], duration_ms: 0, album: { name: '', images: [] } };
+  var artists = (t.artists || []).map(function(a){ return typeof a === 'string' ? { name: a } : (a && a.name ? { name: a.name } : { name: String(a || '') }); }).filter(function(a){ return a.name; });
+  var images = (t.album && t.album.images) || (t.coverUrl ? [{ url: t.coverUrl }] : []);
+  return { id: t.id || '', uri: t.uri || (t.id ? 'spotify:track:' + t.id : ''), name: t.name || t.title || '', artists: artists, duration_ms: t.duration_ms || t.durationMs || t.dur || 0, album: { name: (t.album && t.album.name) || t.albumName || '', images: images }, is_playable: t.is_playable };
+}
+function streamTrackArtists(t){ return ((t && t.artists) || []).map(function(a){ return a.name || ''; }).filter(Boolean).join(', '); }
+function streamTrackCover(t){
+  if (!t) return '';
+  var imgs = t.album && t.album.images;
+  var u = pickImg(imgs, 640);
+  if (u) return u;
+  return (imgs && imgs[0] && imgs[0].url) || t.coverUrl || '';
+}
+function streamTrackQuery(t){
+  var q = ((t && t.name) || '') + ' ' + streamTrackArtists(t);
+  return q.replace(/\s+/g, ' ').trim();
+}
+async function fetchContextTracks(uri){
+  if (!uri) return [];
+  var m = /^spotify:(playlist|album):([A-Za-z0-9]+)$/.exec(uri);
+  if (!m) return [];
+  var ep = m[1] === 'playlist' ? '/playlists/' + m[2] + '/items' : '/albums/' + m[2] + '/tracks';
+  var albumCover = '';
+  if (m[1] === 'album') { try { var ar0 = await spotifyApi('/albums/' + m[2]); if (ar0.status === 200 && ar0.json) albumCover = pickImg(ar0.json.images, 640) || ''; } catch (e) {} }
+  var items = await fetchPaged(ep, 5);
+  var out = [];
+  (items || []).forEach(function(it){
+    var t = unwrapTrack(it);
+    if (t && t.type !== 'episode' && (t.uri || t.id)) {
+      var nt = normalizeStreamTrack(t);
+      if (albumCover && !streamTrackCover(nt)) nt.album.images = [{ url: albumCover }];
+      out.push(nt);
+    }
+  });
+  return out;
+}
+function streamShuffleOn(){ return !!window.__streamShuffle; }
+function streamRepeatMode(){ return window.__streamRepeat || localRep || 'off'; }
+function ensureStreamBag(){
+  var q = window.__streamQueue || [];
+  if (!window.__streamBag) window.__streamBag = [];
+  window.__streamBag = window.__streamBag.filter(function(i){ return i >= 0 && i < q.length && i !== window.__streamIndex; });
+  if (!window.__streamBag.length && q.length > 1) {
+    var arr = [];
+    for (var i = 0; i < q.length; i++) if (i !== window.__streamIndex) arr.push(i);
+    for (var j = arr.length - 1; j > 0; j--) { var k = Math.floor(Math.random() * (j + 1)); var tmp = arr[j]; arr[j] = arr[k]; arr[k] = tmp; }
+    window.__streamBag = arr;
+  }
+  return window.__streamBag;
+}
+function peekNextStreamIndex(){
+  var q = window.__streamQueue || [];
+  if (!q.length) return -1;
+  var idx = window.__streamIndex || 0;
+  if (streamShuffleOn()) { var bag = ensureStreamBag(); return bag.length ? bag[0] : -1; }
+  var ni = idx + 1;
+  if (ni >= q.length && streamRepeatMode() === 'context' && q.length > 1) ni = 0;
+  return ni < q.length ? ni : -1;
+}
+function consumeStreamBag(idx){ if (window.__streamBag) window.__streamBag = window.__streamBag.filter(function(i){ return i !== idx; }); }
+function stopStreamQueue(msg){
+  window.__streamQueue = []; window.__streamIndex = -1; window.__streamHist = []; window.__lastStreamInterceptId = '';
+  window.__resumeSpotifyAfterLocal = false;
+  stopLocalAudio();
+  if (msg) { try { toast(msg, 3500, true); } catch (e) {} }
+  syncKeepAwake(false); refreshLocalBadges();
+}
+function enterStreamMode(track, opts){
+  opts = opts || {};
+  track = normalizeStreamTrack(track);
+  if (!(window.NativeBridge && NativeBridge.playOnlineStreamNative)) { toast('El streaming nativo no está disponible aquí', 3500, true); return false; }
+  window.__streamGen = (window.__streamGen || 0) + 1;
+  var token = 'stream:' + window.__streamGen + '.' + Date.now().toString(36);
+  var myGen = (window.__localGen = (window.__localGen || 0) + 1);
+  window.__streamCurToken = token;
+  window.__streamTracks = window.__streamTracks || {};
+  window.__streamTracks[token] = track;
+  window.__localLaunching = token;
+  window.__localEndFired = 0;
+  expectTrack = null; lastPollTrack = null;
+  window.__musDJ = false;
+  window.__ytToken = (window.__ytToken || 0) + 1;
+  try { if (window.__streamFailIds && track.id) delete window.__streamFailIds[track.id]; } catch (e) {}
+  try { var saS = window.__silentLoopEl; if (saS && !saS.paused) saS.pause(); } catch (e) {}
+  var wasSp = !!(M && M.playing && !localMode);
+  var startMs = opts.startMs || 0;
+  if (startMs) window.__seekToApplyOnReady = startMs;
+  var artistsStr = streamTrackArtists(track);
+  var cover = streamTrackCover(track);
+  var durMs = track.duration_ms || 0;
+  /* Mismos caminos que enterLocalMode (localMode/localNativeOn/localFile):
+     spotifyControl, localSyncTick y pushMedia ya gobiernan este estado. */
+  localFile = token;
+  localMode = true;
+  localNativeOn = true;
+  nativePaused = opts.playing === false;
+  nativePos = startMs;
+  setPanelOpen(false);
+  if (homeOpen) closeHome();
+  onState({ media: { title: track.name || '', artist: artistsStr, album: (track.album && track.album.name) || '', posMs: startMs, durMs: durMs || 0, playing: opts.playing !== false, id: track.id || '', coverUrl: cover, ctx: window.__streamContext || '' } });
+  startLocalSync();
+  startLocalSyncOnce();
+  try { NativeBridge.setNextLocal(JSON.stringify({ cur: token, rep: 0, ctx: 0, list: [] }), '0'); } catch (e) {} /* espejo de la cola local anterior: fuera */
+  try { setPanelNote('Sonando en este equipo (online): ' + (track.name || '')); } catch (e) {}
+  var qStr = streamTrackQuery(track);
+  (async function(){
+    if (wasSp) await pauseSpotifyFirst(wasSp);
+    if (myGen !== window.__localGen || window.__streamCurToken !== token) return; /* otra pista manda ya */
+    window.__resumeSpotifyAfterLocal = false; /* el fin de la cola stream NO reanuda el SDK */
+    try { if (sdkPlayer && localActive && sdkPlayer.pause) sdkPlayer.pause(); } catch (e) {}
+    if (window.__localLaunching === token) window.__localLaunching = null;
+    NativeBridge.playOnlineStreamNative(qStr, track.name || '', artistsStr, cover, durMs, startMs, token);
+  })();
+  /* Precarga de la siguiente: URL resuelta y portada listas antes del salto. */
+  try {
+    var ni = peekNextStreamIndex();
+    var qt = window.__streamQueue || [];
+    if (ni >= 0 && ni < qt.length && ni !== (window.__streamIndex || 0)) {
+      var nt = qt[ni];
+      if (nt) NativeBridge.prefetchOnlineStream(streamTrackQuery(nt), streamTrackCover(nt), nt.duration_ms || 0);
+    }
+  } catch (e) {}
+  return true;
+}
+function playOnlineTrack(track, queue, index, contextUri, opts){
+  opts = opts || {};
+  queue = (queue && queue.length ? queue : [track]).map(normalizeStreamTrack);
+  index = (typeof index === 'number' && index >= 0 && index < queue.length) ? index : 0;
+  window.__streamQueue = queue;
+  window.__streamIndex = index;
+  window.__streamContext = contextUri || '';
+  window.__streamShuffle = typeof opts.shuffle === 'boolean' ? opts.shuffle : ((typeof curShuffle !== 'undefined' && curShuffle) || localShuffle);
+  window.__streamRepeat = opts.repeat || (typeof curRepeat !== 'undefined' && curRepeat && curRepeat !== 'off' ? curRepeat : (localRep || 'off'));
+  window.__streamHist = [];
+  window.__streamBag = null;
+  window.__streamErrSkips = 0;
+  window.__transportGen = (window.__transportGen || 0) + 1;
+  lastSkipAt = Date.now();
+  return enterStreamMode(queue[index], { startMs: opts.startMs || 0 });
+}
+function playStreamAt(idx, opts){
+  opts = opts || {};
+  var q = window.__streamQueue || [];
+  if (idx < 0 || idx >= q.length) return false;
+  var t = q[idx];
+  /* Local-primero tambien al avanzar: si la siguiente tiene copia, suena la copia. */
+  if (!opts.noLocalCheck && !window.__musDJ) {
+    var hit = null;
+    try { hit = findLocalHit(t); } catch (e) {}
+    if (hit && !(window.__musIOS && /\.webm$/i.test(hit))) {
+      window.__streamQueue = []; window.__streamIndex = -1; window.__streamCurToken = '';
+      playLocalFile(hit, undefined, { forceRestart: true });
+      return true;
+    }
+  }
+  window.__streamIndex = idx;
+  consumeStreamBag(idx);
+  return enterStreamMode(t, { startMs: opts.startMs || 0 });
+}
+function handleStreamTransport(role){
+  var q = window.__streamQueue || [];
+  if (!q.length) return;
+  var idx = window.__streamIndex || 0;
+  if (role === 'prev') {
+    var curPos = nativePos || 0;
+    if (curPos > 3000 && M && M.dur) { try { NativeBridge.seekLocalNative(0); } catch (e) {} resync(0, true); return; }
+    var target = -1;
+    if (streamShuffleOn() && window.__streamHist && window.__streamHist.length) target = window.__streamHist.pop();
+    else { target = idx - 1; if (target < 0 && streamRepeatMode() === 'context' && q.length > 1) target = q.length - 1; }
+    if (target >= 0 && target < q.length && target !== idx) playStreamAt(target, {});
+    else { try { NativeBridge.seekLocalNative(0); } catch (e) {} resync(0, true); }
+    return;
+  }
+  var ni = peekNextStreamIndex();
+  if (ni < 0) { stopStreamQueue('Fin de la cola'); return; }
+  window.__streamHist = window.__streamHist || [];
+  window.__streamHist.push(idx);
+  if (window.__streamHist.length > 100) window.__streamHist.shift();
+  playStreamAt(ni, {});
+}
+function advanceAfterStreamEnded(){
+  var q = window.__streamQueue || [];
+  var idx = window.__streamIndex || 0;
+  if (streamRepeatMode() === 'track') {
+    var t0 = q[idx];
+    if (t0) { enterStreamMode(t0, { startMs: 0 }); return; }
+  }
+  var ni = peekNextStreamIndex();
+  if (ni < 0) {
+    if (M) { resync(Math.round(nativePos || 0), false); setPlay(); }
+    stopStreamQueue('');
+    return;
+  }
+  window.__streamHist = window.__streamHist || [];
+  window.__streamHist.push(idx);
+  if (window.__streamHist.length > 100) window.__streamHist.shift();
+  playStreamAt(ni, {});
+}
+function handleStreamError(failedToken){
+  var q = window.__streamQueue || [];
+  var idx = window.__streamIndex || 0;
+  var t = q[idx];
+  window.__streamFailIds = window.__streamFailIds || {};
+  if (t && t.id) window.__streamFailIds[t.id] = Date.now();
+  window.__streamErrSkips = (window.__streamErrSkips || 0) + 1;
+  try { toast('No se pudo reproducir en streaming; salto al siguiente…', 4000, true); } catch (e) {}
+  syncKeepAwake(false);
+  if (window.__streamErrSkips <= 3) {
+    var ni = peekNextStreamIndex();
+    if (ni >= 0) { playStreamAt(ni, { noLocalCheck: true }); return; }
+  }
+  stopStreamQueue('Sin streaming disponible para esta cola');
+}
 async function playTrackSmart(t, contextUri){
   try { busy(); } catch (e) {}
   try { toast('Reproduciendo\u2026', 2500); } catch (e) {}
@@ -3896,6 +4164,13 @@ async function playTrackSmart(t, contextUri){
   if (t && t.id && !window.__musDJ && contextUri !== DJ_URI) {
     var hit = findLocalHit(t);
     if (hit && !(window.__musIOS && /\.webm$/i.test(hit))) { expectTrack = null; lastPollTrack = null; playLocalFile(hit); toast('Sonando copia local'); return; }
+  }
+  if (t && t.name && !window.__musDJ && contextUri !== DJ_URI && isNativeOnlineEnabled() && !isExternalConnectActive()) {
+    var sQueue = [normalizeStreamTrack(t)], sIdx = 0;
+    if (contextUri && contextUri !== 'spotify:collection:your-library') {
+      try { var cTracks = await fetchContextTracks(contextUri); if (cTracks.length) { var ciS = cTracks.findIndex(function(x){ return x.id && t.id && x.id === t.id; }); if (ciS >= 0) { sQueue = cTracks; sIdx = ciS; } } } catch (e) {}
+    }
+    if (playOnlineTrack(sQueue[sIdx], sQueue, sIdx, contextUri || '', {})) { toast('Sonando en este equipo (online)'); return; }
   }
   if (t && t.is_playable === false) { playYouTubeInstead(t); return; }
   if (t && t.id && fbIds[t.id]) { playYouTubeInstead(t); return; }
@@ -3971,6 +4246,7 @@ async function playYouTubeInstead(track, learn){
 /* Notificación multimedia del sistema (carátula + controles en bloqueo) */
 window.__localNativeReady = function(durMs, file){
   window.__localErrSkips = 0;
+  if (file && file.indexOf('stream:') === 0) window.__streamErrSkips = 0; /* el stream arranco: contador de rescate a cero */
   if (file && localFile && file !== localFile) return;
   var ps = window.__seekToApplyOnReady || window.__pendingLocalSeek || 0;
   if (ps) { window.__seekToApplyOnReady = 0; window.__pendingLocalSeek = 0; try { if (localNativeOn && NativeBridge.seekLocalNative) NativeBridge.seekLocalNative(Math.round(ps)); else if (localAudio) localAudio.currentTime = ps / 1000; } catch (e) {} }
@@ -3981,7 +4257,7 @@ window.__localNativeReady = function(durMs, file){
    publicar: pickNextInQueue consume al pedir). */
 function publishNextLocalMirror(){
   try {
-    if (!localFile || !(window.NativeBridge && NativeBridge.setNextLocal)) return;
+    if (!localFile || localFile.indexOf('stream:') === 0 || !(window.NativeBridge && NativeBridge.setNextLocal)) return; /* streams: sin espejo (avanza JS) */
     /* Espejo por LECTURA (peek): construirlo no consume la bolsa de JS.
        Antes se llamaba a pickNextInQueue hasta 500 veces y el orden al
        volver a JS quedaba destruido (y una cola sin repetición, infinita). */
@@ -4027,6 +4303,7 @@ function adoptNativeFile(fname, pl, posMs, durMs){
      entra al historial y la entrante sale de la bolsa (prev en shuffle y
      sin-repetición coherentes tras un avance con la pantalla bloqueada). */
   try {
+    if (!fname || fname.indexOf('stream:') === 0) return; /* adopcion solo de ficheros locales */
     if (fname && fname !== localFile) {
       pending = null;
       if (localFile) {
@@ -4048,6 +4325,7 @@ function advanceAfterLocalEnded(endedFile){
   if (window.__nativeAdoptedFile && window.__nativeAdoptedFile === localFile && Date.now() - (window.__nativeAdoptedAt || 0) < 15000) { window.__nativeAdoptedFile = ''; return; }
   if (window.__localEndFired) return;
   window.__localEndFired = 1;
+  if (localFile && localFile.indexOf('stream:') === 0) { advanceAfterStreamEnded(); return; }
   if (localRep === 'track') {
     if (localNativeOn) { try { NativeBridge.playLocalFileNative(localFile); publishNextLocalMirror(); } catch (e) {} nativePaused = false; window.__localEndFired = 0; }
     else if (localAudio) { try { localAudio.currentTime = 0; localAudio.play().catch(function(){}); window.__localEndFired = 0; } catch (e) {} }
@@ -4086,6 +4364,7 @@ function advanceAfterLocalError(failedName){
 window.__localNativeError = function(msg, failedFile){
   var failedName = failedFile || localFile;
   if (failedFile && failedFile !== localFile) return; /* error de otra pista (cambio posterior o tras stop): no cortar lo que suena */
+  if (failedName && failedName.indexOf('stream:') === 0) { handleStreamError(failedName); return; }
   toast('No se pudo reproducir el archivo (' + msg + '); salto al siguiente…', 4000, true);
   syncKeepAwake(false);
   var keepResumeX = window.__resumeSpotifyAfterLocal;
@@ -4248,6 +4527,7 @@ async function renderDevices(){
     diagLine('MediaSession web', (navigator.mediaSession && navigator.mediaSession.metadata && navigator.mediaSession.metadata.title) || '—');
     diagLine('Now Playing iOS', (window.NativeBridge && NativeBridge.debugNowPlaying) ? (NativeBridge.debugNowPlaying() || '—') : '—');
     if (window.NativeBridge && NativeBridge.debugRing) { var ring = NativeBridge.debugRing(); if (ring) diagLine('Log depuración (cmds/pausas)', ring.split('\n').slice(-12).join(' · ')); }
+    body.appendChild(panelRow({ name: 'Portada extendida online', sub: (function(){ try { return localStorage.getItem('sp_ios_native_online') !== '0' ? 'Activada: el online suena en el reproductor nativo (Lock 3:4)' : 'Desactivada: el online suena por Spotify en la web'; } catch (e) { return ''; } })(), badge: (function(){ try { return localStorage.getItem('sp_ios_native_online') !== '0' ? 'ON' : ''; } catch (e) { return ''; } })(), onclick: function(){ try { var on0 = localStorage.getItem('sp_ios_native_online') !== '0'; localStorage.setItem('sp_ios_native_online', on0 ? '0' : '1'); toast(on0 ? 'Portada extendida online: desactivada' : 'Portada extendida online: activada', 3000); } catch (e) {} renderDevices(); } }));
   }
   diagLine('Gráficos', GPU ? GPU.slice(0, 44) : '—');
   diagLine('Modo visual', (document.documentElement.classList.contains('max') ? 'máximo' : (document.documentElement.classList.contains('rich') ? 'rico' : (document.documentElement.classList.contains('lite') ? 'ligero' : 'medio'))) + (qualityPref !== 'auto' ? ' (' + qualityPref + ')' : ''));
@@ -4524,7 +4804,7 @@ function updateHomeNow(){
   var h = (has && M.playing) ? PAUSE : PLAY;
   if (h !== homeLastPlayHtml) { homeLastPlayHtml = h; $('homePlay').innerHTML = h; }
   $('homeFav').classList.toggle('on', !!(key && favOf(key)));
-  $('homeShuffle').classList.toggle('on', localMode ? localShuffle : curShuffle);
+  $('homeShuffle').classList.toggle('on', localMode ? ((localFile && localFile.indexOf('stream:') === 0) ? !!window.__streamShuffle : localShuffle) : curShuffle);
   var effR = effRepeat();
   $('homeRepeat').classList.toggle('on', effR !== 'off');
   $('homeRepeat').setAttribute('aria-label', effR === 'track' ? 'Repetir canción activa' : 'Repetir');
@@ -4547,6 +4827,7 @@ $('homeSearchBtn').onclick = function(){ submitSearch(); };
 $('homeSearchInput').addEventListener('keydown', function(e){ if (e.key === 'Enter') { e.preventDefault(); submitSearch(); } });
 $('homeSearchInput').addEventListener('blur', function(){ closeKeyboard(); });
 $('homeShuffle').onclick = function(){
+  if (localMode && localFile && localFile.indexOf('stream:') === 0) { window.__streamShuffle = !window.__streamShuffle; window.__streamBag = null; updateHomeNow(); toast(window.__streamShuffle ? 'Aleatorio en línea: activado' : 'Aleatorio en línea: desactivado'); return; }
   if (localMode) { localShuffle = !localShuffle; try { localStorage.setItem('sp_dlshuffle', localShuffle ? '1' : '0'); } catch (e) {} window.__dlBag = null; try { publishNextLocalMirror(); } catch (e) {} updateHomeNow(); toast(localShuffle ? 'Aleatorio en descargadas: activado' : 'Aleatorio en descargadas: desactivado'); return; }
   var next = !curShuffle, prevSh = curShuffle;
   curShuffle = next; updateHomeNow(); /* optimista: el boton responde al instante; se revierte si falla */
@@ -4560,6 +4841,7 @@ $('homeShuffle').onclick = function(){
   }).catch(function(){ curShuffle = prevSh; updateHomeNow(); toast('Sin conexión con Spotify', 3500, true); });
 };
 $('homeRepeat').onclick = function(){
+  if (localMode && localFile && localFile.indexOf('stream:') === 0) { var ordS = ['off', 'context', 'track'], ixS = ordS.indexOf(window.__streamRepeat || 'off'); if (ixS < 0) ixS = 0; window.__streamRepeat = ordS[(ixS + 1) % 3]; updateHomeNow(); toast(window.__streamRepeat === 'track' ? 'Repetir canción (online)' : window.__streamRepeat === 'context' ? 'Repetir cola (online)' : 'Sin repetir (online)'); return; }
   if (localMode) { var ordL = ['off', 'context', 'track'], ixL = ordL.indexOf(localRep); localRep = ordL[((ixL < 0 ? 0 : ixL) + 1) % 3]; try { localStorage.setItem('sp_dlrepeat', localRep); } catch (e) {} try { publishNextLocalMirror(); } catch (e) {} updateHomeNow(); toast(localRep === 'track' ? 'Repetir canción (descargadas)' : localRep === 'context' ? 'Repetir lista (descargadas)' : 'Sin repetir (descargadas)'); return; }
   var order = ['off', 'context', 'track'], idx = order.indexOf(curRepeat);
   if (idx < 0) idx = 0;
@@ -4646,7 +4928,7 @@ $('spLogout').onclick = function(){ logoutSpotify(); };
   try {
     var lr0 = JSON.parse(localStorage.getItem('sp_local_resume') || 'null');
     var sr0 = null; try { sr0 = JSON.parse(localStorage.getItem('sp_resume') || 'null'); } catch (e) {}
-    if (lr0 && lr0.file && lr0.playing && Date.now() - (lr0.at || 0) < 1800000 && !localMode && (!sr0 || (sr0.at || 0) <= (lr0.at || 0))) {
+    if (lr0 && lr0.file && !(typeof lr0.file === 'string' && lr0.file.indexOf('stream:') === 0) && lr0.playing && Date.now() - (lr0.at || 0) < 1800000 && !localMode && (!sr0 || (sr0.at || 0) <= (lr0.at || 0))) {
       window.__pendingLocalSeek = lr0.pos || 0;
       playLocalFile(lr0.file);
     }

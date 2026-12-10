@@ -111,9 +111,12 @@ final class LocalServer {
             headers[line[..<c].lowercased()] = line[line.index(after: c)...].trimmingCharacters(in: .whitespaces)
         }
         // Anti DNS-rebinding: solo atender el Host propio (otras webs en Safari no deben leer ficheros locales).
-        if let host = headers["host"]?.lowercased(),
-           !(host == "127.0.0.1:\(Self.port)" || host == "localhost:\(Self.port)" || host == "127.0.0.1" || host == "localhost") {
+        guard let host = headers["host"]?.lowercased(),
+              host == "127.0.0.1:\(Self.port)" || host == "localhost:\(Self.port)" || host == "127.0.0.1" || host == "localhost" else {
             send(conn, status: "403 Forbidden", headers: ["Content-Type": "text/plain"], body: Data()); return
+        }
+        if path.hasSuffix("/favicon.ico") {
+            send(conn, status: "204 No Content", headers: ["Content-Type": "image/x-icon"], body: Data()); return
         }
         if path == "/" || path.hasSuffix("/index.html") {
             guard let url = Bundle.main.url(forResource: "index", withExtension: "html"),
@@ -129,7 +132,7 @@ final class LocalServer {
                   let file = try? FileHandle(forReadingFrom: MusSchemeHandler.musDir.appendingPathComponent(name)) else {
                 send(conn, status: "404 Not Found", headers: ["Content-Type": "text/plain"], body: Data()); return
             }
-            let total = (try? file.seekToEndOfFile()) ?? 0
+            let total = (try? file.seekToEnd()) ?? 0 // throwing: sin NSException si el fichero desaparece en vuelo
             var start: UInt64 = 0, end: UInt64 = total > 0 ? total - 1 : 0
             var status = "200 OK"
             var extra: [String: String] = [:]

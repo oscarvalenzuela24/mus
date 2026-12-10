@@ -53,6 +53,8 @@ if (!window.NativeBridge) {
     ytSearchAsync: function(q){ var id = ++__seq; call('ytSearchAsync', [q, id]); return id; },
     ytSearchResult: function(id){ return __cache['search:' + id] || ''; },
     ytDownload: function(v, b, d){ var id = ++__seq; call('ytDownload', [v, b, id, d || 0]); return id; },
+    playOnlineStreamNative: function(q, t, a, c, d, s2, tk){ var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {} call('playOnlineStreamNative', [q, t, a, c, d || 0, s2 || 0, tk || '', cb]); },
+    prefetchOnlineStream: function(q, c, d){ call('prefetchOnlineStream', [q, c || '', d || 0]); },
     downloadStatus: function(id){ return __cache['dl:' + id] || 'working'; },
     deleteDownload: function(f){ call('deleteDownload', [f]); },
     playLocalFileNative: function(f, s, d){ call('playLocalFileNative', [f, s || 0, d || 0]); },
@@ -136,7 +138,7 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
     static func safeName(_ raw: String) -> String? {
         let dec = raw.removingPercentEncoding ?? raw
         let last = (dec as NSString).lastPathComponent
-        if last.isEmpty || last == "." || last == ".." || last.contains("/") || last.contains("\\") { return nil }
+        if last.isEmpty || last == "." || last == ".." || last.hasPrefix(".") || last.contains("/") || last.contains("\\") { return nil }
         return last
     }
 
@@ -269,7 +271,7 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         defer { try? handle.close() }
-        let total = (try? handle.seekToEndOfFile()) ?? 0
+        let total = (try? handle.seekToEnd()) ?? 0 // throwing: sin NSException si el fichero desaparece
         let mime = Self.mime(for: name)
         var start: UInt64 = 0
         var end: UInt64 = total > 0 ? total - 1 : 0
@@ -343,6 +345,15 @@ struct WebShellView: UIViewControllerRepresentable {
     }
 }
 
+/// Proxy débil: sin esto WKUserContentController retiene al VC (ciclo hasta teardown).
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var target: WKScriptMessageHandler?
+    init(_ target: WKScriptMessageHandler) { self.target = target }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        target?.userContentController(userContentController, didReceive: message)
+    }
+}
+
 final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNavigationDelegate {
     private var webView: WKWebView!
     private let scheme = MusSchemeHandler()
@@ -364,7 +375,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // aun así, construir el Player en un gesto del usuario (ver README).
         config.userContentController.addUserScript(
             WKUserScript(source: bridgeShim, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        config.userContentController.add(self, name: "musBridge")
+        config.userContentController.add(WeakScriptMessageHandler(self), name: "musBridge")
 
         // Al volver a primer plano, avisar al JS: puede haber perdido el
         // dispositivo Connect (404) y necesita reconectar/reanudar.
@@ -401,6 +412,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             }
         })
         webView = WKWebView(frame: view.bounds, configuration: config)
+        view.backgroundColor = .black
+        webView.isOpaque = false
+        webView.backgroundColor = .black
+        webView.scrollView.backgroundColor = .black
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.allowsBackForwardNavigationGestures = false
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
         view.addSubview(webView)
@@ -637,7 +654,10 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         push(cacheKey: "lowPower", value: low ? "1" : "0")
     }
 
+    private let fsQueue = DispatchQueue(label: "mus.fs.cache", qos: .utility)
+
     private func refreshDownloadsCache() {
+        fsQueue.async { [weak self] in
         let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
         // Solo canciones descargadas: fuera clips de arte (art-*.mp4), portadas cacheadas (art-*.jpg) y keepalive.
         let audio = names.filter {
@@ -649,7 +669,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             return ["name": name, "size": size]
         }
         let json = (try? JSONSerialization.data(withJSONObject: objs)) ?? Data("[]".utf8)
-        push(cacheKey: "downloads", value: String(data: json, encoding: .utf8) ?? "[]")
+        self?.push(cacheKey: "downloads", value: String(data: json, encoding: .utf8) ?? "[]")
+        }
     }
 
     // MARK: Login Spotify (ASWebAuthenticationSession, callback mus://)
@@ -734,6 +755,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "saveFile": downloader.saveFile(name: s(0), base64: s(1))
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
         case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)), expectedMs: n(3))
+        case "playOnlineStreamNative":
+            pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
+            pendingMediaCmds.removeAll()
+            player.playOnlineStream(query: s(0), title: s(1), artist: s(2), cover: s(3),
+                                     durationMs: n(4), startMs: n(5), token: s(6),
+                                     coverBase: s(7).isEmpty ? nil : s(7))
+        case "prefetchOnlineStream":
+            player.prefetchOnlineStream(query: s(0), coverUrl: s(1), expectedMs: n(2))
         case "deleteDownload":
             if let safe = MusSchemeHandler.safeName(s(0)) {
                 try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(safe))

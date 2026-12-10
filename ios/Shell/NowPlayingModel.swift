@@ -47,7 +47,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
         let key = artID + (tall ? "|tall" : "|square")
         if let hit = previewCache.object(forKey: key as NSString) { return hit as Data }
         if tall, let u = tallJpegURL, let data = try? Data(contentsOf: u), !data.isEmpty {
-            previewCache.setObject(data as NSData, forKey: key as NSString)
+            previewCache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
             return data
         }
         let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
@@ -63,14 +63,14 @@ final class NowPlayingModel: MediaSessionRepresentable {
         if let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fullBleed),
            let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square),
            let d = f.jpegData(compressionQuality: 0.90) {
-            previewCache.setObject(d as NSData, forKey: key as NSString)
+            previewCache.setObject(d as NSData, forKey: key as NSString, cost: d.count)
             return d
         }
         // Sin capas: para tall, fillPreview con el ratio correcto (nunca la
         // cuadrada original); para square, la imagen tal cual.
         let fbImg2 = tall ? ArtworkComposer.fillPreview(img, size: size) : img
         if let d = fbImg2.jpegData(compressionQuality: 0.85) {
-            if !tall { previewCache.setObject(d as NSData, forKey: key as NSString) }
+            if !tall { previewCache.setObject(d as NSData, forKey: key as NSString, cost: d.count) }
             return d
         }
         return transparentPNG
@@ -93,7 +93,12 @@ final class NowPlayingModel: MediaSessionRepresentable {
             type: .audio,
             duration: .finite(max(0, durationSec)),
             artwork: Artwork(id: artID) { _ in
+                let baseKey = "\(artID)|base" as NSString
+                if let hit = Self.previewCache.object(forKey: baseKey) {
+                    return try ArtworkRepresentation(data: hit as Data)
+                }
                 if let img, let d = img.jpegData(compressionQuality: 0.85) {
+                    Self.previewCache.setObject(d as NSData, forKey: baseKey, cost: d.count)
                     return try ArtworkRepresentation(data: d)
                 }
                 // Sin imagen todavia: error en vez de PNG transparente (el sistema
@@ -104,10 +109,10 @@ final class NowPlayingModel: MediaSessionRepresentable {
                 id: animID,
                 supportedAspectRatios: ((tall != nil) ? [.tall] as [AnimatedArtwork.AspectRatio] : []) + ((sq != nil) ? [.square] : []),
                 preview: { _, ratio in
-                    if let img {
-                        return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall, artID: animID, fullBleed: fb, tallJpegURL: tj))
+                    guard let img else {
+                        throw NSError(domain: "mus", code: 3, userInfo: [NSLocalizedDescriptionKey: "preview aun no disponible"])
                     }
-                    return try ArtworkRepresentation(data: Self.transparentPNG)
+                    return try ArtworkRepresentation(data: Self.previewData(img, tall: ratio == .tall, artID: animID, fullBleed: fb, tallJpegURL: tj))
                 },
                 video: { _, ratio in
                     let u = ratio == .tall ? tall : sq

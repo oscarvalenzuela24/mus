@@ -2185,3 +2185,62 @@ Ejecutado tal cual lo verificado en Textos 5–8 de `mus-notas-ia.md`, con
 Pendiente en dispositivo: portada remota nueva visible al primer intento;
 misma pista web tras clearMedia/pausa repuebla el Lock; online sigue sin
 pausar al bloquear; avance offline bloqueado sin hueco.
+
+## §36 Streaming online nativo (AVPlayer) + micro-arreglos Gemini (Texto 10)
+
+El online deja de depender del SDK para sonar en este equipo: la pista se
+resuelve a AAC de YouTube Music (Innertube) y suena en AVPlayer, con lo que
+iOS 27 concede primacía al framework y el clip 3:4 (`_3x4v12a/b`) se expande
+en el Lock también online. Orden expresa del usuario (texto Gemini #3).
+DJ y Connect externo quedan fuera siempre; la copia local descargada sigue
+mandando sobre el streaming. Preferencia en Dispositivos
+(`sp_ios_native_online`, ON por defecto; OFF vuelve al SDK).
+
+- **Swift `playOnlineStream`** (LocalPlayer): token `stream:<gen>` generado
+  por JS en `currentFile`; resuelve con `resolveBestOnlineAudio` (YTM primero
+  con cabeceras de navegador, hasta 3 candidatos, duración ±25 s contra
+  Spotify, caché de URL 45 min), `AVURLAsset` con cabeceras, observers
+  reutilizados, reconstrucción tras media-services con URL+headers guardados.
+  Sin espejo JSON para streams (la cola la lleva JS; `advanceNativeIfNeeded`
+  y next/prev nativos de stream vuelven a JS). `prefetchOnlineStream` precarga
+  la siguiente (URL cacheada + portada).
+- **JS**: `playTrackSmart` (tras local-primero), `playContext` y Liked entran
+  en streaming capturando la cola del contexto (`fetchContextTracks`:
+  playlist `/items`, álbum `/tracks` + portada del álbum). `onState`
+  convierte a streaming al instante cualquier pista que el SDK de ESTE equipo
+  ponga en marcha (una vez por pista, con memoria de fallos de 10 min). Cola
+  JS con bolsa de aleatorio + historial para prev, repeat propio
+  (`__streamRepeat`), avance al fin y salto al error (máx. 3, luego para;
+  sin reanudar el SDK). Guards: tokens nunca se guardan como
+  `sp_local_resume`, nunca se adoptan como fichero, nunca publican espejo y
+  `playLocalFile` los rechaza.
+- **Descargas**: colas acotadas search(4)/download(3),
+  `parseDurationMs` robusto (approxDurationMs → lengthSeconds → videoDetails),
+  cabeceras YTM reales en `searchMusic`.
+- **Hybrid v12**: Vision fuera del `analysisLock` global (solo caché);
+  salientObject pesa 0.4 en la puerta de cobertura cuando hay críticas
+  (el literal 0.72 de Gemini no existía: pesos reales 1.55·conf/1.10·conf).
+- **ArtworkVideo**: `layers()` no escribe ambiental dentro de un `_12b` si se
+  bloquea a mitad (devuelve nil); `unifiedTall` disuelve con motion blur
+  horizontal las columnas de letras con detalle superior; `ambientTall` mide
+  la luminancia del recorte superior real (antes leía el borde inferior).
+- **NowPlayingModel**: preview sin imagen lanza error (no PNG transparente);
+  portada base cacheada por id; `cost:` en setObject.
+- **WebShell**: proxy débil de mensajes (sin ciclo), fondo negro + sin gestos
+  hacia atrás, `refreshDownloadsCache` fuera de main, `seekToEnd()` throwing
+  y `safeName` sin ocultos.
+- **LocalServer**: Host obligatorio (adiós bypass HTTP/1.0), 204 a favicon,
+  `seekToEnd()` throwing.
+- **MusApp**: los 8 barridos históricos → uno consolidado v22 en utility
+  (+ limpieza de `mus-chunk-*.tmp`).
+- **LocalPlayer B1/B2/B3/B5**: `resolvedFullBleedNow` con chequeo O(1) en
+  disco del `_b`; `setMediaInfo` conserva imagen/decisión si es el mismo
+  álbum; `failedNotified` en fallo inmediato de `play()`; el timer de 2 s ya
+  no reinicia el servidor local en background (la republicación se conserva).
+
+Pendiente en dispositivo: online bloqueado 3–5 min con 3:4 (el objetivo),
+avance fin→siguiente en streaming, next/prev/seek de Lock en streaming,
+pausa al bloquear sin corte, DJ intacto (sigue SDK), Connect externo intacto,
+caída a SDK con el toggle OFF. Limitación conocida: si el WebContent está
+dormido al terminar un tema stream, el avance depende del callback de fin
+(sin espejo nativo); al volver a primer plano se reconcilia por localState.

@@ -28,6 +28,11 @@ final class LocalPlayer: NSObject {
     private var readyNotified = false
     private var publishTimer: Timer?
     private var currentFile = ""
+    private var currentStreamURL: URL?
+    private var currentStreamHeaders: [String: String] = [:]
+    private let streamQueue: OperationQueue = {
+        let q = OperationQueue(); q.name = "mus.onlinestream"; q.qualityOfService = .userInitiated; q.maxConcurrentOperationCount = 2; return q
+    }()
 
     private let player = AVPlayer()
     private var timeObserver: Any?
@@ -116,6 +121,15 @@ final class LocalPlayer: NSObject {
     func resolvedFullBleedNow() -> Bool {
         let h = artHash()
         if let c = resolvedCache, c.hash == h, c.pref == artFullBleed { return c.value }
+        // Antes de que llegue la decision async, el disco ya dice la verdad:
+        // si el _b de esta portada existe, los nombres _a serian los erroneos.
+        if !h.isEmpty {
+            let dir = MusSchemeHandler.musDir
+            if FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_3x4v12b.mp4").path)
+                || FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_tall12b.jpg").path) {
+                return true
+            }
+        }
         return false
     }
 
@@ -268,8 +282,9 @@ final class LocalPlayer: NSObject {
                 self.ensureKeepAlivePlayer()
                 if self.keepAlivePlayer?.timeControlStatus != .playing { self.setKeepAlive(true) }
             }
+            let isActive = UIApplication.shared.applicationState == .active
             if self.artworkImage != nil, !ArtworkComposer.isBackgrounded { self.ensureAnimatedClips() }
-            LocalServer.shared.ensureRunning()
+            if isActive { LocalServer.shared.ensureRunning() }
             if !self.title.isEmpty { self.publish() }
         }
         RunLoop.main.add(publishT, forMode: .common)
@@ -385,7 +400,12 @@ final class LocalPlayer: NSObject {
                 self.readyNotified = false
                 for token in self.localItemTokens { NotificationCenter.default.removeObserver(token) }
                 self.localItemTokens.removeAll()
-                let newItem = AVPlayerItem(url: url)
+                let newItem: AVPlayerItem
+                if self.currentFile.hasPrefix("stream:"), let surl = self.currentStreamURL {
+                    newItem = AVPlayerItem(asset: AVURLAsset(url: surl, options: [AVURLAssetHTTPHeaderFieldsKey: self.currentStreamHeaders]))
+                } else {
+                    newItem = AVPlayerItem(url: url)
+                }
                 self.player.replaceCurrentItem(with: newItem)
                 self.registerLocalItemObservers(newItem)
                 self.player.seek(to: snapSec, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -410,7 +430,12 @@ final class LocalPlayer: NSObject {
                 self.readyNotified = false
                 for token in self.localItemTokens { NotificationCenter.default.removeObserver(token) }
                 self.localItemTokens.removeAll()
-                let newItem = AVPlayerItem(url: url)
+                let newItem: AVPlayerItem
+                if self.currentFile.hasPrefix("stream:"), let surl = self.currentStreamURL {
+                    newItem = AVPlayerItem(asset: AVURLAsset(url: surl, options: [AVURLAssetHTTPHeaderFieldsKey: self.currentStreamHeaders]))
+                } else {
+                    newItem = AVPlayerItem(url: url)
+                }
                 self.player.replaceCurrentItem(with: newItem)
                 self.registerLocalItemObservers(newItem)
                 self.player.seek(to: snapSec, toleranceBefore: .zero, toleranceAfter: .zero)
@@ -495,6 +520,7 @@ final class LocalPlayer: NSObject {
         if fileName != currentFile { durationSec = max(0, durationMs) / 1000 } // solo duración verificada (dlmeta); sin ella, desconocida: no la anterior
         else if durationSec <= 0, durationMs > 0 { durationSec = durationMs / 1000 }
         webPlaying = false
+        currentStreamURL = nil; currentStreamHeaders = [:]
         currentFile = fileName
         lastClaimAt = .distantPast
         claimAudioSession() // ya con la fuente local marcada: activa la sesion para esta pista
@@ -509,10 +535,105 @@ final class LocalPlayer: NSObject {
         player.play()
         markPlaying(true)
         if item.status == .failed {
+            failedNotified = true
             markPlaying(false)
             onError?(item.error?.localizedDescription ?? "no se pudo reproducir el archivo", fileName)
         }
         // La portada/pista se anuncia desde setMediaInfo (JS conoce título y artista).
+    }
+
+    /// Streaming online NATIVO (AVPlayer + URL AAC de YouTube Music): al sonar
+    /// en nuestro player, iOS 27 concede primacía al framework y el clip 3:4 se
+    /// expande en el Lock. El token `stream:<gen>` lo genera JS (único por play):
+    /// currentFile lo lleva, los observers lo reportan y JS avanza la cola.
+    /// JS NUNCA publica espejo para streams (nextLocalList queda vacío a propósito).
+    func playOnlineStream(query: String, title: String, artist: String, cover: String,
+                          durationMs: Double, startMs: Double = 0, token: String, coverBase: String? = nil) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, token.hasPrefix("stream:") else { return }
+
+        webPlaying = false
+        let newBase = Self.canonicalCoverBase(coverBase ?? cover)
+        let sameCover = newBase != nil && newBase == self.coverBase
+        self.title = title
+        self.artist = artist
+        self.coverRef = cover
+        self.coverBase = newBase
+        self.durationSec = durationMs > 0 ? durationMs / 1000.0 : 0
+        if !sameCover {
+            self.artworkImage = nil
+            self.resolvedCache = nil
+        }
+
+        currentStreamURL = nil; currentStreamHeaders = [:]
+        currentFile = token
+        pendingStartMs = max(0, startMs)
+        baseElapsed = startMs > 0 ? startMs / 1000.0 : 0
+        startedAt = nil
+        userWantsPlaying = true
+        pausedTicks = 0; waitingTicks = 0
+        failedNotified = false
+        readyNotified = false
+
+        for t in localItemTokens { NotificationCenter.default.removeObserver(t) }
+        localItemTokens.removeAll()
+        lastClaimAt = .distantPast
+        claimAudioSession(force: true)
+        if !cover.isEmpty && (!sameCover || artworkImage == nil) {
+            loadArtwork(cover: cover)
+        } else if artworkImage != nil {
+            ensureTallJpeg()
+            ensureAnimatedClips()
+        }
+        publish()
+        requestPrimary27(force: true)
+
+        streamQueue.addOperation { [weak self] in
+            guard let self else { return }
+            do {
+                let track = try Innertube.resolveBestOnlineAudio(query: trimmed, expectedMs: durationMs, shouldCancel: { [weak self] in
+                    self?.currentFile != token
+                })
+                guard let url = URL(string: track.url) else {
+                    throw NSError(domain: "mus", code: -2, userInfo: [NSLocalizedDescriptionKey: "URL de stream inválida"])
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentFile == token else { return }
+                    self.currentStreamURL = url
+                    self.currentStreamHeaders = track.headers
+                    let asset = AVURLAsset(url: url, options: [AVURLAssetHTTPHeaderFieldsKey: track.headers])
+                    let item = AVPlayerItem(asset: asset)
+                    item.preferredForwardBufferDuration = 15
+                    self.player.automaticallyWaitsToMinimizeStalling = true
+                    self.registerLocalItemObservers(item)
+                    self.player.replaceCurrentItem(with: item)
+                    if self.durationSec <= 0, track.lengthMs > 0 { self.durationSec = track.lengthMs / 1000.0 }
+                    self.claimAudioSession(force: true)
+                    self.player.play()
+                    self.markPlaying(true)
+                    self.publish()
+                    self.requestPrimary27(force: true)
+                }
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.currentFile == token else { return }
+                    if (error as NSError).localizedDescription == "cancelled" { return }
+                    self.failedNotified = true
+                    self.markPlaying(false)
+                    self.onError?(error.localizedDescription, token)
+                }
+            }
+        }
+    }
+
+    /// Precarga URL+portada de la siguiente pista online (resolución cacheada 45 min).
+    func prefetchOnlineStream(query: String, coverUrl: String, expectedMs: Double) {
+        if !coverUrl.isEmpty { prefetchCover(urlString: coverUrl) }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        streamQueue.addOperation {
+            _ = try? Innertube.resolveBestOnlineAudio(query: q, expectedMs: expectedMs)
+        }
     }
 
     /// Espejo JS→Swift de la cola (publicado en cada play local): si el
@@ -591,6 +712,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func advanceNativeIfNeeded(endedFile: String) {
+        if endedFile.hasPrefix("stream:") { return } // el avance de streams lo lleva JS (cola online)
         if nextLocalRepeatTrack, !endedFile.isEmpty {
             let dKeepMs = durationSec * 1000
             play(fileName: endedFile, durationMs: dKeepMs) // repite sin tocar el espejo (sigue siendo el mismo)
@@ -759,6 +881,7 @@ final class LocalPlayer: NSObject {
         }
         // Con fichero local (o espejo), next/prev se resuelven SIEMPRE en
         // nativo (espejo -> directorio como fallback): nunca mueren en JS dormido.
+        if (cmd == "next" || cmd == "prev"), currentFile.hasPrefix("stream:") { onMediaCommand?(cmd); return }
         if cmd == "next", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty) {
             if !nextLocalList.isEmpty { nativeNext() }
             else if mirrorIdxFile.isEmpty { fallbackNextByDir() }
@@ -801,6 +924,7 @@ final class LocalPlayer: NSObject {
         userWantsPlaying = false
         lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil
         nextLocalList = []; nativeHist = []; nextLocalRepeatTrack = false; nextLocalCtx = false; mirrorIdxFile = ""
+        currentStreamURL = nil; currentStreamHeaders = [:]
         pausedTicks = 0; waitingTicks = 0; errStreak = 0; pendingStartMs = 0
         setKeepAlive(false)
         player.pause()
@@ -851,10 +975,17 @@ final class LocalPlayer: NSObject {
     // MARK: Now Playing
 
     func setMediaInfo(title: String, artist: String, cover: String, durationMs: Double, posMs: Double, playing: Bool, coverBase: String?) {
-        let changed = title != self.title || artist != self.artist || cover != self.coverRef
+        let newBase = Self.canonicalCoverBase(coverBase ?? cover)
+        let sameCover = (newBase != nil && newBase == self.coverBase)
+            || (cover == self.coverRef && !cover.isEmpty)
+            || (cover.isEmpty && self.coverRef.isEmpty)
+        let changed = title != self.title || artist != self.artist || !sameCover
         if changed {
-            self.artworkImage = nil // una foto vieja bajo el id nuevo envenena la cache del sistema
             self.durationSec = 0 // sin reset, una pista sin meta heredaba la duracion anterior
+            if !sameCover {
+                self.artworkImage = nil // una foto vieja bajo el id nuevo envenena la cache del sistema
+                self.resolvedCache = nil
+            }
         }
         self.title = title; self.artist = artist; self.coverRef = cover; self.coverBase = Self.canonicalCoverBase(coverBase ?? cover) // red: el shim puede venir viejo (URL) o nuevo (img-<id>)
         if durationMs > 0 { self.durationSec = durationMs / 1000 } // un 0 transitorio no borra la duracion buena
@@ -991,7 +1122,7 @@ final class LocalPlayer: NSObject {
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         title = ""; artist = ""; coverRef = ""; coverBase = nil; artworkImage = nil; durationSec = 0
-        currentFile = ""; durationSec = 0; baseElapsed = 0; startedAt = nil
+        currentFile = ""; currentStreamURL = nil; currentStreamHeaders = [:]; durationSec = 0; baseElapsed = 0; startedAt = nil
         isPlayingNow = false
     }
 

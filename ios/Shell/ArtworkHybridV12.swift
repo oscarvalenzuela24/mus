@@ -163,13 +163,10 @@ enum ArtworkHybridV12 {
             return cached.value
         }
 
-        analysisLock.lock()
-        defer { analysisLock.unlock() }
-        // Re-check after acquiring the lock: another renderer may have completed
-        // the exact same cover while this caller was waiting.
-        if let cached = decisionCache.object(forKey: cacheKey as NSString) {
-            return cached.value
-        }
+        // Vision corre FUERA del lock (una descarga en background ya no bloquea el
+        // encuadre de la pista actual); el lock solo protege leer/escribir la caché.
+        // Dos hilos pueden analizar la misma portada a la vez (trabajo redundante
+        // acotado por la caché, sin serializar portadas distintas).
 
         guard let vision = runVision(image, mapWidth: mapWidth, mapHeight: mapHeight) else {
             return Decision(
@@ -190,7 +187,7 @@ enum ArtworkHybridV12 {
                 anchorX: 0.5, anchorY: 0.5, zoom: 1,
                 confidence: vision.confidence, reason: "low-information-map"
             )
-            decisionCache.setObject(DecisionBox(rejected), forKey: cacheKey as NSString, cost: 128)
+            analysisLock.lock(); decisionCache.setObject(DecisionBox(rejected), forKey: cacheKey as NSString, cost: 128); analysisLock.unlock()
             return rejected
         }
 
@@ -212,6 +209,7 @@ enum ArtworkHybridV12 {
 
         let integral = summedArea(importance, width: mapWidth, height: mapHeight)
         let allRegions = vision.regions
+        let hasCriticalRegion = allRegions.contains { $0.kind.isCritical }
         var best: (x: Int, y: Int, score: Float, loss: Float, coverage: Float, critical: Float)?
 
         // Search the complete 2D window. The prior implementation optimized each axis
@@ -236,8 +234,12 @@ enum ArtworkHybridV12 {
                 var hardMiss = false
                 for region in allRegions {
                     let coverage = regionCoverage(region.rect, in: cropRect)
-                    regionWeight += region.weight
-                    retainedRegionWeight += region.weight * Float(coverage)
+                    // Los salientObject son señal blanda: con caras/texto presentes
+                    // pesan 0.4 en la puerta de cobertura (no vetan un retrato limpio
+                    // por un objeto secundario pegado al borde opuesto).
+                    let effW = (region.kind == .salientObject && hasCriticalRegion) ? region.weight * 0.4 : region.weight
+                    regionWeight += effW
+                    retainedRegionWeight += effW * Float(coverage)
                     if region.kind.isCritical {
                         worstCritical = min(worstCritical, Float(coverage))
                         // A text line wider than the crop is still a critical
@@ -300,7 +302,7 @@ enum ArtworkHybridV12 {
                 confidence: vision.confidence,
                 reason: reason
             )
-            decisionCache.setObject(DecisionBox(rejected), forKey: cacheKey as NSString, cost: 128)
+            analysisLock.lock(); decisionCache.setObject(DecisionBox(rejected), forKey: cacheKey as NSString, cost: 128); analysisLock.unlock()
             return rejected
         }
 
@@ -322,7 +324,7 @@ enum ArtworkHybridV12 {
             confidence: min(1, max(0, vision.confidence * chosen.coverage * (1 - chosen.loss))),
             reason: "safe-joint-window"
         )
-        decisionCache.setObject(DecisionBox(result), forKey: cacheKey as NSString, cost: 128)
+        analysisLock.lock(); decisionCache.setObject(DecisionBox(result), forKey: cacheKey as NSString, cost: 128); analysisLock.unlock()
         return result
     }
 
