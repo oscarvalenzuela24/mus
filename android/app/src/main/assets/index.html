@@ -3844,6 +3844,8 @@ function publishNextLocalMirror(){
     var qN = localQueueNames(), li2 = qN.indexOf(localFile), list = [];
     if (li2 < 0 && downloadsCache && downloadsCache.length) { qN = downloadsCache.map(function(f){ return f.name; }); li2 = qN.indexOf(localFile); }
     if (li2 >= 0) {
+      /* Con repeat-track la lista SÍ se llena (next manual debe saltar;
+         el repeat solo gobierna el fin natural, ya resuelto en Swift). */
       var ahead = [];
       if (localShuffle) { var cur2 = localFile; for (var k2 = 0; k2 < 500; k2++) { var ni2 = pickNextInQueue(qN, cur2); if (ni2 < 0 || ni2 >= qN.length) break; cur2 = qN[ni2]; ahead.push(cur2); if (cur2 === localFile) break; } }
       else { ahead = qN.slice(li2 + 1); if (repCtx) ahead = ahead.concat(qN.slice(0, li2 + 1)); }
@@ -3954,13 +3956,10 @@ function pushMedia(){
           title: M.title, artist: M.artist || '', album: '',
           artwork: (function(){
             var arts = [];
-            /* Experimento honesto (scoring WebKit: gana el declarado, no el orden):
-               tall con sizes 720x960 PRIMERO y cuadrada SIN sizes (score -1).
-               Si iOS 27 elige el tall, la extension aparece online; si no, la
-               foto del Lock con la linea de diagnostico lo zanja. */
-            var tallOkNow = !!(M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl]);
-            if (tallOkNow) arts.push({ src: ORIGIN + '/local/art-' + musDjb2(musCoverBaseJS(M.coverUrl)) + '_tall' + ((window.__tallSuf && window.__tallSuf[M.coverUrl]) || tallSuffix()) + '.jpg?v=' + (window.__tallVer || 0), sizes: '720x960', type: 'image/jpeg' });
-            if (M.coverUrl) arts.push({ src: M.coverUrl, type: 'image/jpeg' });
+            /* Online el tall estático se presenta recuadrado 1:1 (fill/fit) y
+               nunca gana a la cuadrada honesta; se ofrece CUADRADA con sizes
+               como única red (el tall queda para local/framework animado). */
+            if (M.coverUrl) arts.push({ src: M.coverUrl, sizes: '512x512', type: 'image/jpeg' });
             return arts;
           })()
         });

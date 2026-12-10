@@ -1314,6 +1314,44 @@ Verificado en código (los agentes leyeron el árbol actual). Aplicado:
   quita, y si no pinta, tema cerrado. Foto que lo zanja: online
   bloqueado tocando la portada (expandida).
 
+## 28. Seis agentes (segunda ronda): rescate que cuenta, gate clásico, online honesto
+
+Verificado en código (los agentes leyeron el árbol actual):
+el rescate supervisado de §27 **nunca disparaba en frío** (el
+primer tick hacía `markPlaying(false)` y la rama exigía
+`isPlayingNow==true` para seguir contando: contador clavado en 1).
+Aplicado:
+
+- **Rescate que cuenta**: ticks `.paused` consecutivos sin exigir
+  `isPlayingNow` (exigen `userWantsPlaying` + item listo + sin
+  interrupción); reset de contadores en play/resume/pause/seek/
+  stop/fin; guardia anti-altavoz (`routeIsSpeakerOnly` aborta y
+  apaga la intención); claim FORZADO antes de rescatar y watchdog
+  `.waiting` (>4 s → claim + play). Snapshot de
+  mediaServices con `isPlayingNow || userWantsPlaying`.
+- **Hueco clásico**: `classicNowPlayingInfo` usa `lastGoodArtwork`
+  cuando `artworkImage==nil` (ya no borra la portada clásica en
+  el hueco mientras el framework conserva la buena). `lastGood*`
+  se resetea en stop/clearMedia.
+- **Espejo con repeat**: la lista se llena también con
+  repeat-track (next manual siempre salta; el repeat solo manda
+  al fin natural, ya resuelto en Swift).
+- **Online honesto**: el tall estático se presenta recuadrado 1:1
+  (fill mutila / fit empequeñece: en ambos casos ≤ cuadrada).
+  Se revierte la oferta online a **cuadrada con sizes** como única
+  red; el tall animado queda para local (framework/clásico). El
+  ensayo `classicTrial` (becomeActive sin tocar sesión) queda
+  apagado y documentado como equivalente a ApplicationPrimary
+  medido: si no desplaza no pinta; si desplaza, clase SystemPrimary
+  medida (pausa al bloquear). No se recomienda encenderlo.
+- **Nota**: `seamdec` en hit ya no loguea (sin spam del anillo);
+  el nombre de clip/preview por imagen generada y el fallback por
+  directorio ya estaban en §26/§27.
+
+**Fotos que cierran lo pendiente**: Nokia/Adore You/Sign online
+bloqueado + tocando la portada (expandida) para confirmar el techo
+1:1; y una línea `pausa?` + `rescate` del panel si vuelve el mudo.
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

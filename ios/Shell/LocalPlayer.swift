@@ -36,8 +36,13 @@ final class LocalPlayer: NSObject {
     private var isPlayingNow = false
     private var userWantsPlaying = false // solo lo cambian comandos del usuario (play/pause/resume nativos)
     private var pausedTicks = 0
+    private var waitingTicks = 0
     private var lastRescueAt: Date = .distantPast
     private var errStreak = 0 // errores consecutivos en avance nativo (tope 3)
+    private func routeIsSpeakerOnly() -> Bool {
+        let outs = AVAudioSession.sharedInstance().currentRoute.outputs
+        return !outs.isEmpty && outs.allSatisfy { $0.portType == .builtInSpeaker }
+    }
     /// Ensayo aislado (logico, sin tocar AVAudioSession): activar la sesion
     /// clasica para fuente web. APAGADO por defecto; encender solo para
     /// probar si pinta el 3:4 expandido sin cortar el audio al bloquear.
@@ -171,19 +176,40 @@ final class LocalPlayer: NSObject {
             }
             if self.readyNotified, !self.currentFile.isEmpty, !self.interruptionActive, let item = self.player.currentItem, item.status == .readyToPlay {
                 // Solo voltear con estados firmes: .waiting (buffering/seek) no es una pausa.
-                if self.player.timeControlStatus == .playing, !self.isPlayingNow { self.markPlaying(true); self.userWantsPlaying = true; self.pausedTicks = 0 }
-                else if self.player.timeControlStatus == .paused, self.isPlayingNow {
-                    // Pausa NO pedida por el usuario (sistema): diagnosticar quien pauso.
-                    self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) reason=\(String(describing: self.player.reasonForWaitingToPlay)) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
-                    self.markPlaying(false)
-                    // Rescate supervisado: si el usuario lo pidio y esto es pausa
-                    // del SISTEMA (no interrupcion activa), reanudar acotado.
-                    // Nunca tras pause()/ruta/interrupcion (userWantsPlaying=false ahi).
+                if self.player.timeControlStatus == .playing {
+                    if !self.isPlayingNow { self.markPlaying(true) }
+                    self.pausedTicks = 0
+                } else if self.player.timeControlStatus == .paused {
+                    if self.isPlayingNow {
+                        // Pausa NO pedida por el usuario (sistema): diagnosticar quien pauso.
+                        self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) reason=\(String(describing: self.player.reasonForWaitingToPlay)) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
+                        self.markPlaying(false)
+                    }
+                    // Rescate supervisado que CUENTA DE VERDAD: ticks .paused
+                    // consecutivos sin exigir isPlayingNow (ese flip dejaba el
+                    // contador en 1 para siempre). Nunca si el usuario pauso
+                    // (userWantsPlaying=false lo garantizan pause()/ruta/interrupcion).
                     self.pausedTicks += 1
                     if self.userWantsPlaying, self.pausedTicks >= 4, Date().timeIntervalSince(self.lastRescueAt) > 5 {
                         self.lastRescueAt = Date()
-                        self.onDebug?("rescate play (pausedTicks=\(self.pausedTicks))")
-                        self.player.play(); self.markPlaying(true)
+                        if self.routeIsSpeakerOnly() {
+                            self.userWantsPlaying = false
+                            self.onDebug?("rescate abortado: solo altavoz")
+                        } else {
+                            self.onDebug?("rescate play (pausedTicks=\(self.pausedTicks))")
+                            self.claimAudioSession(force: true)
+                            self.player.play(); self.markPlaying(true)
+                        }
+                    }
+                } else if self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate, self.userWantsPlaying, !self.currentFile.isEmpty {
+                    // .waiting eterno (sesion inactiva): claim forzado + play
+                    self.waitingTicks += 1
+                    if self.waitingTicks >= 8, Date().timeIntervalSince(self.lastRescueAt) > 5 {
+                        self.waitingTicks = 0
+                        self.lastRescueAt = Date()
+                        self.onDebug?("rescate waiting (sesion?)")
+                        self.claimAudioSession(force: true)
+                        self.player.play()
                     }
                 }
             }
@@ -308,7 +334,7 @@ final class LocalPlayer: NSObject {
         observe(AVAudioSession.mediaServicesWereLostNotification) { [weak self] _ in
             guard let self else { return }
             if !self.currentFile.isEmpty {
-                let wasPlaying = self.isPlayingNow
+                let wasPlaying = self.isPlayingNow || self.userWantsPlaying
                 let ct = self.player.currentTime()
                 let snapSec = self.elapsedNow() > 0 ? CMTime(seconds: self.elapsedNow(), preferredTimescale: 600) : ct
                 let url = MusSchemeHandler.musDir.appendingPathComponent(self.currentFile)
@@ -320,6 +346,7 @@ final class LocalPlayer: NSObject {
                 self.player.replaceCurrentItem(with: newItem)
                 self.registerLocalItemObservers(newItem)
                 self.player.seek(to: snapSec, toleranceBefore: .zero, toleranceAfter: .zero)
+                try? AVAudioSession.sharedInstance().setActive(true)
                 if wasPlaying { self.player.play() }
             }
             if self.webPlaying {
@@ -333,7 +360,7 @@ final class LocalPlayer: NSObject {
             if !self.currentFile.isEmpty {
                 self.lastClaimAt = .distantPast
                 self.interruptionActive = false
-                let wasPlaying = self.isPlayingNow
+                let wasPlaying = self.isPlayingNow || self.userWantsPlaying
                 let snapSec = CMTime(seconds: self.elapsedNow(), preferredTimescale: 600) // ANTES de reemplazar el item
                 let url = MusSchemeHandler.musDir.appendingPathComponent(self.currentFile)
                 self.failedNotified = false
@@ -376,11 +403,11 @@ final class LocalPlayer: NSObject {
     /// WebKit puede volver a agarrar la categoría, por eso se re-afirma (throttle 10 s)
     /// en cada publicación. NUNCA tocar `playbackState` por KVC: en dispositivo altera
     /// la elección de la app.
-    private func claimAudioSession() {
+    private func claimAudioSession(force: Bool = false) {
         if currentFile.isEmpty && !title.isEmpty { return } // fuente web (suene o pausada): la sesion es de WebKit; no tocarla
         if interruptionActive { return }
         let now = Date()
-        guard now.timeIntervalSince(lastClaimAt) > 10 else { return }
+        guard force || now.timeIntervalSince(lastClaimAt) > 10 else { return }
         let s = AVAudioSession.sharedInstance()
         if s.category == .playback {
             // Cualquier .playback sirve (WebKit puede usar modo/opciones propios):
@@ -663,6 +690,7 @@ final class LocalPlayer: NSObject {
         wasPlayingBeforeInterruption = false
         interruptionActive = false
         userWantsPlaying = false
+        lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil
         nextLocalList = []; nextLocalFile = ""; nativeHist = []; nextLocalRepeatTrack = false; nextLocalCtx = false; Self.mirrorIdxFile = ""
         setKeepAlive(false)
         player.pause()
@@ -843,6 +871,7 @@ final class LocalPlayer: NSObject {
         }
         #endif
         lastPrimaryTitle = ""; primaryConfirmed = false; webPlaying = false
+        lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil
         nextLocalRepeatTrack = false; nextLocalCtx = false; nextLocalList = []; nextLocalFile = ""; nativeHist = []; Self.mirrorIdxFile = ""
         userWantsPlaying = false
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
@@ -956,8 +985,11 @@ final class LocalPlayer: NSObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlayingNow ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
         ]
-        if let artworkImage {
-            let img = artworkImage
+        // Sin gate en clasico: en el hueco de carga se publica la ULTIMA foto
+        // buena (si la hay) en vez de un dict sin artwork que borra la clasica.
+        let classicImg = artworkImage ?? lastGoodArtwork
+        if let classicImg {
+            let img = classicImg
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
             if #available(iOS 26.0, *) {
                 let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
