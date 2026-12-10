@@ -1064,3 +1064,70 @@ en CI macOS simulador por **modo de decisión**, nunca píxel a píxel.
 8. Press-id + TTL-por-tipo en la cola de comandos (toca ambas
    rutas; probar matriz de bloqueo/desbloqueo).
 9. Fase 2 (opcional): next/prev y fin de tema nativos offline.
+
+## 15. Aplicado: todo lo seguro de §14 (esta build)
+
+Aplicado en orden, sin tocar propiedad de sesiones ni primacía web.
+**Pendiente de la prueba del usuario**: la matriz §13 (detección) y la
+de bloqueo/desbloqueo (cola/nativo). La propuesta de detectar
+`document.hidden` en `onState` se descartó: el poll ya cadencia a
+12 s oculto y el propio comentario del código advierte que el JS
+queda suspendido en Lock; no se añadió lógica que solo correría con
+la pantalla despierta.
+
+- **Fin de tema local (verificado)**: `startLocalSync` ya no pone
+  `__localEndFired` antes de llamar; `advanceAfterLocalEnded(f)`
+  ignora ended de otra pista y `__localNativeEnded(file)` por
+  identidad; `WebShell` entrega ended/error **antes** que comandos
+  al volver y limpia ended/error/next/prev al reproducir a mano.
+  Error con reintentos espejo (2/6/15 s) y guarda por fichero.
+- **Cola de comandos**: TTL 300 s para intenciones (los seeks siguen
+  coalesciendo), colapso también de `togglePlayPause` duplicado.
+- **Confirmación tardía** tras comandos (poll a ~2,5 s) y
+  play/pause absolutos sin foto rancia (`togglePlay`): endpoints
+  directos y rama local absoluta. Seek/play con 404 reintentan una
+  vez vía `on404Retry` (pausa no, a propósito). El 2.º salto dentro
+  de la ventana de 700 ms se guarda y ejecuta al vencer.
+- **`__musDJ` sin parpadeo**: solo baja con ctx presente ≠DJ; reset
+  en estado vacío sostenido. Rama local exenta del gate `isLogged`.
+- **Aleatorio/grupo**: prev-en-shuffle ya no oscila (flag de un solo
+  uso), `__localGroup` no se anula sin grupo, historial/bolsa se
+  limpian al togglear shuffle. `__pendingLocalSeek` se aplica al
+  primer tick local.
+- **Duración**: sin `meta.dur` se publica 0 en todos los fallbacks
+  Swift/JS (nunca el `item.duration` ~2×); un 0 transitorio de JS no
+  borra la duración buena en `setMediaInfo`.
+- **Detección (F1/F2/F3/F4/F5/F6/F7 de §14)**: JPEG tall B pasa a
+  **B7** con marcador `.nv` si se generó sin Vision (background al
+  entrar o al salir) y se regenera al foreground si sigue la
+  pista; barrido `artClipsV19` borra B6/clips v6 una vez. Puerta de
+  retención con ancho de caja topado a la ventana + simetría Y +
+  umbral 0,75; suelo `vw` 0,3 con cajas; `pen` normalizado por nº
+  de cajas; salientObjects (conf ≥0,5) solo en `pen`; memoización
+  consistente (`bgAtEntry` + `visionOk`); clave de caché más fina.
+- **Composición**: marco superior detectado (varianza + escalón) y
+  extensión construida desde el inicio del contenido; tendencia por
+  regresión sobre el 10 % superior (cap ±2/px, τ=80, hasta 160 px);
+  gate de texto por fracción caliente >2 % además de la media;
+  levantado continuo hacia media local (sin salto en 46);
+  oscurecido adaptativo `clamp(1−42/Lb,0,0.75)` con rampa ~t^0.7 y
+  paleta 0,08–0,24 por luminancia de banda; bandas blur en px
+  desde la costura; sliver `bandH<48` con offset por importancia;
+  `bot=8` usa la fila −4 si difiere >25; pluma σ-base en ambas
+  variantes (sin pulso de respiro).
+- **Pipeline**: hash canónico de portada vía `coverBase`
+  (`musCoverBase` en el shim: misma portada online/offline = mismo
+  hash); poda protege dos prefetches; `Layers` memoizado por
+  hash+modo+size (single-flight) para no recomponer 3 veces;
+  `generateClipsDetached` publica si la pista sigue; JPEG tall a
+  prioridad `.medium`.
+- **Con prueba pendiente**: en el dedupe de `sdkWatch` ahora sí se
+  refrescan `__sdkStateAt`/`localActive` (antes caducaba el gate de
+  12 s con el SDK sano). Es lo contrario de la decisión §11
+  anti-supresión-deslizante: validar que un skip hecho desde otro
+  dispositivo con SDK local en reposo sigue reflejándose (el
+  `sdkWatch` ve el cambio en ≤3 s, así que debería). Si en la
+  prueba el poll pisa mal, revertir solo esas dos líneas.
+  La cadencia de poll solo se unificó a 12 s en oculto. Fase 2
+  nativa (next/prev y fin de tema sin JS) queda para cuando esta
+  capa esté probada.

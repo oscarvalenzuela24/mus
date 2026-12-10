@@ -19,6 +19,28 @@ enum ArtworkComposer {
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
     struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage?; let fullBleed: Bool; let anchorX: CGFloat; let anchorY: CGFloat; let zoomFactor: CGFloat }
+    /// Memo de Layers por hash+modo+size (JPEG/clip/preview ya no recomponen 3 veces).
+    private static let layersCache: NSCache<NSString, AnyObject> = {
+        let c = NSCache<NSString, AnyObject>()
+        c.countLimit = 8
+        return c
+    }()
+    private static let layersLock = NSLock()
+    private static var layersInFlight: [String: Layers] = [:]
+    static func memoizedLayers(for image: UIImage, size: CGSize, soft: Bool, fullBleed: Bool, hash: String) -> Layers? {
+        let key = "\(hash)|\(Int(size.width))x\(Int(size.height))|\(soft ? "s" : "h")|\(fullBleed ? "b" : "a")"
+        if let hit = layersCache.object(forKey: key as NSString) as? _LayersBox { return hit.v }
+        layersLock.lock()
+        if let hit = layersInFlight[key] { layersLock.unlock(); return hit }
+        layersLock.unlock()
+        guard let L = layers(for: image, size: size, soft: soft, fullBleed: fullBleed) else { return nil }
+        layersLock.lock()
+        layersInFlight[key] = L
+        layersCache.setObject(_LayersBox(L), forKey: key as NSString)
+        layersLock.unlock()
+        return L
+    }
+    private final class _LayersBox: NSObject { let v: Layers; init(_ v: Layers) { self.v = v } }
     private static let ci = CIContext()
     private static let ciSoft = CIContext(options: [.useSoftwareRenderer: true])
     /// Flag de ciclo de vida para no generar en segundo plano (GPU revocada mataria la app).
@@ -34,7 +56,9 @@ enum ArtworkComposer {
         return c
     }()
     private static let blurSigmas: [Double] = [10, 24, 48, 72]
-    private static let blurBands: [(CGFloat, CGFloat)] = [(0.0, 0.36), (0.20, 0.56), (0.44, 0.82), (0.68, 1.0)]
+    /// Bandas ancladas en px desde la costura (no % de bandH): en 16:9 la sigma
+    /// suave deja de ocupar ~200 px de fantasma nitido. (inicioPx, finPx)
+    private static let blurBandsPx: [(CGFloat, CGFloat)] = [(0, 90), (60, 180), (150, 320), (280, 10_000)]
 
     private static func normalized(_ image: UIImage) -> CGImage? {
         let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
@@ -118,7 +142,7 @@ enum ArtworkComposer {
     /// objectness 0.3, buferes 64/68px remuestreados a la rejilla), cajas
     /// salientes como suelo y caras como suelo alto con su union en X.
     /// nil si Vision falla: el llamador sigue con el mapa de gradiente.
-    private static func visionMaps(_ cg: CGImage, tw: Int, th: Int) -> (grid: [Float], boxesX: [CGRect], heatMax: Float)? {
+    private static func visionMaps(_ cg: CGImage, tw: Int, th: Int) -> (grid: [Float], boxesX: [CGRect], salBoxes: [CGRect], heatMax: Float)? {
         let src: CGImage
         let longest = max(CGFloat(max(1, cg.width)), CGFloat(max(1, cg.height)))
         if longest > 768 {
@@ -158,9 +182,13 @@ enum ArtworkComposer {
             guard x1 > x0, y1 > y0 else { return }
             for gy in y0..<y1 { for gx in x0..<x1 { let i = gy * tw + gx; if value > grid[i] { grid[i] = value } } }
         }
+        var salBoxes: [CGRect] = []
         for box in ao.salientObjects ?? [] { rasterize(box.boundingBox, 0.8 * Float(box.confidence)) }
         if let oo = obj.results?.first as? VNSaliencyImageObservation {
-            for box in oo.salientObjects ?? [] { rasterize(box.boundingBox, 0.8 * Float(box.confidence)) }
+            for box in oo.salientObjects ?? [] {
+                rasterize(box.boundingBox, 0.8 * Float(box.confidence))
+                if box.confidence >= 0.5 { salBoxes.append(box.boundingBox) }
+            }
         }
         var boxes: [CGRect] = []
         for f in face.results ?? [] {
@@ -185,7 +213,7 @@ enum ArtworkComposer {
             rasterize(e, 0.80)
             boxes.append(b)
         }
-        return (grid, boxes, heatMax)
+        return (grid, boxes, salBoxes, heatMax)
     }
 
     private static func heatGrid(_ pb: CVPixelBuffer, tw: Int, th: Int) -> [Float]? {
@@ -234,7 +262,7 @@ enum ArtworkComposer {
         } }
         mean /= Float(TW * TH)
         var cropKeyStr = "\(TW)x\(TH)|\(Int(targetAspect * 1000))|"
-        for i in stride(from: 0, to: ys.count, by: 16) { cropKeyStr += String(min(15, Int(ys[i] * 16)), radix: 16) }
+        for i in stride(from: 0, to: ys.count, by: 4) { cropKeyStr += String(min(15, Int(ys[i] * 16)), radix: 16) }
         let cropKey = cropKeyStr as NSString
         if let hit = cropCache.object(forKey: cropKey) {
             let p = String(hit).split(separator: ",")
@@ -258,11 +286,19 @@ enum ArtworkComposer {
         var bl = [Float](repeating: 0, count: imp.count)
         for y in 0..<TH { for x in 0..<TW { var s: Float = 0; for d in -2...2 { s += tmp[min(TH - 1, max(0, y + d)) * TW + x] }; bl[y * TW + x] = s / 5 } }
         imp = bl
+        let bgAtEntry = isBackgrounded
         var prioBoxesX: [CGRect] = []
-        if !isBackgrounded, let vm = visionMaps(cg, tw: TW, th: TH), let vMax = vm.grid.max(), vMax > 0, let gMax = imp.max(), gMax > 0 {
-            let vw: Float = vm.heatMax < 0.08 ? 0 : 0.65 * min(1, vm.heatMax / 0.3)
+        var salPenBoxes: [CGRect] = []
+        var visionOk = false
+        if !bgAtEntry, let vm = visionMaps(cg, tw: TW, th: TH), let vMax = vm.grid.max(), vMax > 0, let gMax = imp.max(), gMax > 0 {
+            // Suelo 0.3 cuando Vision encontro cajas: sus suelos (caras/texto/
+            // cuerpos, detectores independientes) conservan peso aunque el
+            // heatmap de saliency sea plano (retratos oscuros).
+            let vw: Float = vm.heatMax < 0.08 ? (vm.boxesX.isEmpty ? 0 : 0.3) : max(0.3, 0.65 * min(1, vm.heatMax / 0.3))
             for i in imp.indices { imp[i] = vw * (vm.grid[i] / vMax) + (1 - vw) * (imp[i] / gMax) }
             prioBoxesX = vm.boxesX
+            salPenBoxes = vm.salBoxes
+            visionOk = true
         }
         let totalAll = imp.reduce(0, +)
         guard totalAll > 0.001 else { return centerDec }
@@ -288,6 +324,7 @@ enum ArtworkComposer {
                         let vis = max(0, min(Float(cand + win), bx.max) - max(Float(cand), bx.min))
                         pen += 1 - vis / max(1, bx.max - bx.min)
                     }
+                    pen /= Float(max(1, boxes.count)) // media por caja: el termino no monopoliza con grupos
                     let j = lostAt(cand) + 0.05 * boundary + 0.03 * cd * cd + pen
                     if j < bestJ { bestJ = j; best = cand }
                 }
@@ -301,27 +338,41 @@ enum ArtworkComposer {
         let srcAspect = scw / sch
         let winW = targetAspect < srcAspect ? min(TW, max(8, Int((CGFloat(TH) * targetAspect).rounded()))) : TW
         let winH = targetAspect > srcAspect ? min(TH, max(8, Int((CGFloat(TW) / targetAspect).rounded()))) : TH
-        let axr = pickAxis(colSums, TW, winW, boxes: prioBoxesX.map { (min: Float(CGFloat($0.minX) * CGFloat(TW)), max: Float(CGFloat($0.maxX) * CGFloat(TW))) })
-        let ayr = pickAxis(rowSums, TH, winH, boxes: prioBoxesX.map { (min: Float(CGFloat($0.minY) * CGFloat(TH)), max: Float(CGFloat($0.maxY) * CGFloat(TH))) })
+        // Cajas de puerta (caras/texto/cuerpos) + salientObjects SOLO-penalización
+        // (señal de primer plano para ilustrados/anime sin cara detectada).
+        let penBoxesAll = prioBoxesX + salPenBoxes
+        let axr = pickAxis(colSums, TW, winW, boxes: penBoxesAll.map { (min: Float(CGFloat($0.minX) * CGFloat(TW)), max: Float(CGFloat($0.maxX) * CGFloat(TW))) })
+        let ayr = pickAxis(rowSums, TH, winH, boxes: penBoxesAll.map { (min: Float(CGFloat($0.minY) * CGFloat(TH)), max: Float(CGFloat($0.maxY) * CGFloat(TH))) })
         let lostBest = max(axr.lost, ayr.lost)
         let lostCenter = max(axr.lostCenter, ayr.lostCenter)
         let bothRich = (axr.stripL > 0.08 && axr.stripR > 0.08) || (ayr.stripL > 0.08 && ayr.stripR > 0.08)
-        var retainedX: CGFloat = 1
-        if !prioBoxesX.isEmpty, winW > 0 {
+        // Retencion sana: ancho de caja efectivo topado a la ventana (un titulo
+        // ancho ya no hace la puerta imposible) + simetria Y.
+        func retention(_ boxes: [CGRect], _ off: Int, _ win: Int, _ n: Int) -> CGFloat {
+            guard !boxes.isEmpty, win > 0, win < n else { return 1 }
+            let winFrac = CGFloat(win) / CGFloat(n)
             var totW: CGFloat = 0, visW: CGFloat = 0
-            let loN = CGFloat(axr.off) / CGFloat(TW), hiN = CGFloat(axr.off + winW) / CGFloat(TW)
-            for b in prioBoxesX {
-                let bw = max(0.001, b.maxX - b.minX)
+            let loN = CGFloat(off) / CGFloat(n), hiN = CGFloat(off + win) / CGFloat(n)
+            for b in boxes {
+                let bw0 = max(0.001, b.maxX - b.minX)
+                let bwEff = min(bw0, winFrac)
                 let vis = max(0, min(hiN, b.maxX) - max(loN, b.minX))
-                totW += bw; visW += vis
+                totW += bwEff
+                visW += vis * (bw0 > 0 ? bwEff / bw0 : 1)
             }
-            if totW > 0 { retainedX = visW / totW }
+            return totW > 0 ? visW / totW : 1
         }
-        let useFull = !(lostBest > 0.20 || (bothRich && lostBest > 0.12) || (lostCenter > 0.15 && lostBest > lostCenter - 0.02)) && retainedX >= 0.85
+        let retainedX = retention(prioBoxesX, axr.off, winW, TW)
+        var retainedY: CGFloat = 1
+        if winH < TH {
+            let yBoxes = prioBoxesX.map { CGRect(x: $0.minY, y: 0, width: $0.maxY - $0.minY, height: 1) }
+            retainedY = retention(yBoxes, ayr.off, winH, TH)
+        }
+        let useFull = !(lostBest > 0.20 || (bothRich && lostBest > 0.12) || (lostCenter > 0.15 && lostBest > lostCenter - 0.02)) && min(retainedX, retainedY) >= 0.75
         guard useFull else {
-            // En background no hubo Vision: no memoizar (la decision quedaria
-            // envenenada para el primer plano, que si puede analizar).
-            if !isBackgrounded { cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0" as NSString, forKey: cropKey) }
+            // Sin Vision (background al entrar o fallo en primer plano) no
+            // memoizar: la decision quedaria envenenada para el primer plano.
+            if !bgAtEntry && visionOk { cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0" as NSString, forKey: cropKey) }
             return (centerDec.offX, centerDec.offY, 0.5, 0.5, 1, false)
         }
         var axv: CGFloat = 0.5
@@ -359,7 +410,7 @@ enum ArtworkComposer {
         if winW < TW { zoomF = min(zoomF, axisZoom(colSums, axr.off, winW)) }
         if winH < TH { zoomF = min(zoomF, axisZoom(rowSums, ayr.off, winH)) }
         let result = (offX: CGFloat(axr.off) / CGFloat(TW) * scw, offY: CGFloat(ayr.off) / CGFloat(TH) * sch, ax: axv, ay: ayv, zoom: zoomF, useFull: true)
-        if !isBackgrounded { cropCache.setObject("\(result.offX),\(result.offY),\(result.ax),\(result.ay),\(result.zoom),1" as NSString, forKey: cropKey) }
+        if !bgAtEntry && visionOk { cropCache.setObject("\(result.offX),\(result.offY),\(result.ax),\(result.ay),\(result.zoom),1" as NSString, forKey: cropKey) }
         return result
     }
 
@@ -377,6 +428,37 @@ enum ArtworkComposer {
         let W = Int(size.width), H = Int(size.height)
         let coverH = Int((CGFloat(cg.height) * size.width / CGFloat(max(1, cg.width))).rounded())
         guard coverH >= 2 else { return nil }
+        let _bandHPre = Int(size.height) - coverH - 8
+        if _bandHPre < 48 { // sliver: aspect-fill con offset Y por importancia (no centrado ciego)
+            let tmpCtx = CGContext(data: nil, width: 96, height: max(16, Int(96.0 * CGFloat(cg.height) / CGFloat(max(1, cg.width)))), bitsPerComponent: 8, bytesPerRow: 96 * 4, space: srgb, bitmapInfo: bitmapInfo)
+            if let tctx = tmpCtx, let td = tctx.data {
+                tctx.interpolationQuality = .medium
+                tctx.draw(cg, in: CGRect(x: 0, y: 0, width: 96, height: tctx.height))
+                let tp = td.bindMemory(to: UInt8.self, capacity: 96 * tctx.height * 4)
+                var rowImp = [Float](repeating: 0, count: tctx.height)
+                for yy in 0..<tctx.height { for xx in 0..<96 {
+                    let i = (yy * 96 + xx) * 4
+                    let l = (0.299 * Float(tp[i + 2]) + 0.587 * Float(tp[i + 1]) + 0.114 * Float(tp[i])) / 255
+                    let xm = max(0, xx - 1), xp = min(95, xx + 1)
+                    let g = abs(l - (0.299 * Float(tp[(yy * 96 + xp) * 4 + 2]) + 0.587 * Float(tp[(yy * 96 + xp) * 4 + 1]) + 0.114 * Float(tp[(yy * 96 + xp) * 4])))
+                    rowImp[yy] += g * g; _ = xm
+                } }
+                let visH = min(CGFloat(tctx.height), 96.0 * CGFloat(H) / CGFloat(W))
+                var bestY = 0, bestV = Float.greatestFiniteMagnitude
+                var pref = [Float](repeating: 0, count: tctx.height + 1)
+                for i in 0..<tctx.height { pref[i + 1] = pref[i] + rowImp[i] }
+                let win = max(1, Int(visH.rounded()))
+                if win < tctx.height {
+                    for cand in 0...(tctx.height - win) {
+                        let lost = 1 - (pref[cand + win] - pref[cand]) / max(1e-6, pref[tctx.height])
+                        if lost < bestV { bestV = lost; bestY = cand }
+                    }
+                }
+                let offY = CGFloat(bestY) / CGFloat(tctx.height) * CGFloat(cg.height)
+                if let af = aspectFill(cg, size: CGSize(width: CGFloat(W), height: CGFloat(H)), offY: offY) { return (af, af) }
+            }
+            return nil
+        }
         if coverH >= H - 8 { // con 1..8 px de margen bandH <= 0 y se caia al fallback estirado
             guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
                                       space: srgb, bitmapInfo: bitmapInfo) else { return nil }
@@ -405,20 +487,56 @@ enum ArtworkComposer {
         //    filas concretas ni espejar formas. Ventana deslizante: O(W) por fila.
         let L = max(8.0, 0.07 * Double(coverH))
         let topRows = min(coverH, max(2, Int(Double(coverH) * 0.20)))
+        // Marco solido superior (letterbox/borde): si las primeras filas son
+        // casi uniformes y difieren mucho del contenido al 8% de profundidad,
+        // la extension se construye desde el inicio del contenido (y0), no
+        // desde el marco. Sin deteccion fiable, y0=0 (como antes).
+        func rowLumVar(_ y: Int) -> (mean: Double, varr: Double) {
+            var m = 0.0
+            for i in Swift.stride(from: 0, to: stride, by: 4) { m += 0.299 * Double(cp[y * stride + i + 2]) + 0.587 * Double(cp[y * stride + i + 1]) + 0.114 * Double(cp[y * stride + i]) }
+            m /= Double(max(1, stride / 4))
+            var v = 0.0
+            for i in Swift.stride(from: 0, to: stride, by: 4) {
+                let l = 0.299 * Double(cp[y * stride + i + 2]) + 0.587 * Double(cp[y * stride + i + 1]) + 0.114 * Double(cp[y * stride + i])
+                v += (l - m) * (l - m)
+            }
+            return (m, v / Double(max(1, stride / 4)))
+        }
+        var frameY0 = 0
+        if coverH >= 24 {
+            let (m0, v0) = rowLumVar(0)
+            let y8d = min(coverH - 1, max(2, Int(Double(coverH) * 0.08)))
+            let (m8, _) = rowLumVar(y8d)
+            let sd0 = sqrt(max(0, v0))
+            if sd0 < 12, abs(m8 - m0) > 30 {
+                var y = 1
+                while y < coverH * 15 / 100 {
+                    let (my, vy) = rowLumVar(y)
+                    if sqrt(max(0, vy)) >= 12 || abs(my - m0) > 18 { break }
+                    y += 1
+                }
+                if y > 1 && y < coverH * 15 / 100 { frameY0 = y }
+            }
+        }
         var far = [Double](repeating: 0, count: stride)
-        for y in 0..<topRows { for i in 0..<stride { far[i] += Double(cp[y * stride + i]) } }
-        for i in 0..<stride { far[i] /= Double(topRows) }
+        let farEnd = min(coverH, frameY0 + topRows)
+        let farRows = max(1, farEnd - frameY0)
+        for y in frameY0..<farEnd { for i in 0..<stride { far[i] += Double(cp[y * stride + i]) } }
+        for i in 0..<stride { far[i] /= Double(farRows) }
         // Levantar el fondo lejano si es casi negro (retratos oscuros): hacia la media de la portada.
         var farLum = 0.0, farCnt = 0
         for i in Swift.stride(from: 0, to: stride, by: 4) { farLum += 0.299 * far[i + 2] + 0.587 * far[i + 1] + 0.114 * far[i]; farCnt += 1 }
         farLum /= Double(max(1, farCnt))
-        if farLum < 46 {
+        if farLum < 50 {
+            // Levantado continuo hacia la media LOCAL (filas 20-60%), sin salto en el umbral.
             var meanRGB = [Double](repeating: 0, count: 4)
             var mCnt = 0
-            for y in Swift.stride(from: 0, to: coverH, by: 4) { for i in 0..<stride { meanRGB[i % 4] += Double(cp[y * stride + i]) }; mCnt += 1 }
+            let yA = min(coverH - 1, max(frameY0, Int(Double(coverH) * 0.20)))
+            let yB = min(coverH - 1, max(yA + 1, Int(Double(coverH) * 0.60)))
+            for y in Swift.stride(from: yA, through: yB, by: 4) { for i in 0..<stride { meanRGB[i % 4] += Double(cp[y * stride + i]) }; mCnt += 1 }
             if mCnt > 0 {
                 for c in 0..<4 { meanRGB[c] /= Double(mCnt) }
-                let alpha = min(0.7, (46 - farLum) / 46 * 0.8 + 0.15)
+                let alpha = min(0.55, max(0, (50 - farLum) / 50) * 0.55)
                 for i in 0..<stride where i % 4 != 3 { far[i] = far[i] * (1 - alpha) + meanRGB[i % 4] * alpha }
             }
         }
@@ -438,14 +556,37 @@ enum ArtworkComposer {
         var topV = [Double](repeating: 0, count: stride)
         var slopeV = [Double](repeating: 0, count: stride)
         if smoothTop {
-            let y8 = min(coverH - 1, 8)
+            // Pendiente por REGRESION sobre el 10% superior (min. 32 filas) con
+            // suavizado horizontal: 2 filas solas amplificaban ruido JPEG.
+            let regN = max(32, min(coverH - frameY0, Int(Double(coverH) * 0.10)))
+            let y0r = frameY0
+            let y1r = min(coverH - 1, frameY0 + regN - 1)
+            let ym = Double(y0r + y1r) / 2
+            var sxx = 0.0
+            for y in y0r...y1r { let d = Double(y) - ym; sxx += d * d }
+            var rawSlope = [Double](repeating: 0, count: stride)
+            var rawBase = [Double](repeating: 0, count: stride)
             for i in 0..<stride {
-                topV[i] = Double(cp[i])
-                slopeV[i] = max(-4, min(4, (Double(cp[y8 * stride + i]) - Double(cp[i])) / Double(max(1, y8))))
+                topV[i] = Double(cp[(frameY0) * stride + i])
+                var sxy = 0.0, sy = 0.0
+                for y in y0r...y1r { let v = Double(cp[y * stride + i]); sy += v; sxy += (Double(y) - ym) * v }
+                rawBase[i] = sy / Double(y1r - y0r + 1)
+                rawSlope[i] = sxx > 0 ? sxy / sxx : 0
+            }
+            for x in 0..<W {
+                let xm = max(0, x - 1) * 4, xp = min(W - 1, x + 1) * 4, x0 = x * 4
+                for c in 0..<3 {
+                    let sAvg = (rawSlope[xm + c] + rawSlope[x0 + c] + rawSlope[xp + c]) / 3
+                    slopeV[x0 + c] = max(-2, min(2, sAvg))
+                }
+                slopeV[x0 + 3] = 0
             }
             for i in 0..<stride where i % 4 != 3 {
-                let asym = topV[i] - slopeV[i] * 55.0 * (1.0 - exp(-Double(bandH) / 55.0))
+                // Valor en la costura (y=frameY0) desde la recta de regresion.
+                let atSeam = rawBase[i] + slopeV[i] * (Double(frameY0) - ym)
+                let asym = atSeam - slopeV[i] * 80.0 * (1.0 - exp(-Double(bandH) / 80.0))
                 far[i] = max(0, min(255, asym))
+                topV[i] = atSeam
             }
         }
         guard let sctx = CGContext(data: nil, width: W, height: bandH, bitsPerComponent: 8, bytesPerRow: stride,
@@ -459,19 +600,19 @@ enum ArtworkComposer {
             let k = Double(bandH - 1 - y)                           // distancia a la costura
             let wdt = min(maxW, 1 + Int(k * k / (2 * L)))
             while curW < wdt {
-                let rowOff = curW * stride
+                let rowOff = (frameY0 + curW) * stride
                 for i in 0..<stride { sums[i] += Float(cp[rowOff + i]) }
                 curW += 1
             }
             let scale = Float(1.0 / Double(wdt))
             let x = min(max((k - 0.8 * L) / (2.2 * L), 0), 1), wf = x * x * (3 - 2 * x)
             let tk = Double(k)
-            let trendW: Double = smoothTop ? { let u = min(max((tk - 40) / 80, 0), 1); let s = u * u * (3 - 2 * u); return 1 - s }() : 0
+            let trendW: Double = smoothTop ? { let u = min(max((tk - 40) / 120, 0), 1); let s = u * u * (3 - 2 * u); return 1 - s }() : 0
             for i in 0..<stride {
                 let avg = Double(sums[i] * scale)
                 var v = avg * (1 - wf) + far[i] * wf
                 if smoothTop, trendW > 0 {
-                    let trendV = topV[i] - slopeV[i] * 55.0 * (1.0 - exp(-tk / 55.0))
+                    let trendV = topV[i] - slopeV[i] * 80.0 * (1.0 - exp(-tk / 80.0))
                     v = trendV * trendW + v * (1 - trendW)
                 }
                 sp[y * stride + i] = UInt8(max(0, min(255, v)))
@@ -483,15 +624,20 @@ enum ArtworkComposer {
         // en horizontal para que el titulo no se duplique en fantasma.
         var edgeEnergy = 0.0
         var edgeCnt = 0
-        for y in 0..<topRows {
+        var hotCnt = 0
+        for y in frameY0..<min(coverH, frameY0 + topRows) {
             for x in 0..<(W - 1) {
                 let i0 = y * stride + x * 4, i1 = i0 + 4
                 let l0 = 0.299 * Double(cp[i0 + 2]) + 0.587 * Double(cp[i0 + 1]) + 0.114 * Double(cp[i0])
                 let l1 = 0.299 * Double(cp[i1 + 2]) + 0.587 * Double(cp[i1 + 1]) + 0.114 * Double(cp[i1])
-                edgeEnergy += abs(l1 - l0); edgeCnt += 1
+                let d = abs(l1 - l0)
+                edgeEnergy += d; edgeCnt += 1
+                if d > 40 { hotCnt += 1 }
             }
         }
-        if edgeCnt > 0, edgeEnergy / Double(edgeCnt) > 16 {
+        // Fraccion caliente (titulo disperso sobre cielo): la media no lo ve.
+        let hotFrac = edgeCnt > 0 ? Double(hotCnt) / Double(edgeCnt) : 0
+        if hotFrac > 0.02 || (edgeCnt > 0 && edgeEnergy / Double(edgeCnt) > 16) {
             let sw = max(1, W / 4)
             if let sctx2 = CGContext(data: nil, width: sw, height: bandH, bitsPerComponent: 8, bytesPerRow: sw * 4, space: srgb, bitmapInfo: bitmapInfo) {
                 sctx2.interpolationQuality = .high
@@ -509,7 +655,9 @@ enum ArtworkComposer {
         guard let normal = tallComposition(cg, stretched: stretched, sigmas: blurSigmas,
                                            W: W, H: H, coverH: coverH, bot: bot, bandH: bandH, neutral: neutral) else { return nil }
         if !soft { return (normal, nil) }
-        let softImg = tallComposition(cg, stretched: stretched, sigmas: blurSigmas.map { $0 * 1.6 },
+        // La pluma usa SIEMPRE levels[0] (sigma 10 base): misma imagen en
+        // ambas variantes para que el respiro no pulse la portada.
+        let softImg = tallComposition(cg, stretched: stretched, sigmas: blurSigmas.map { $0 * 1.6 }, featherSigmaBase: true,
                                       W: W, H: H, coverH: coverH, bot: bot, bandH: bandH, neutral: neutral)
         return (normal, softImg)
     }
@@ -517,7 +665,7 @@ enum ArtworkComposer {
     /// Compone la portada pegada abajo + extension con los niveles de desenfoque
     /// dados, paleta y sombra. La portada se dibuja igual en ambas variantes.
     private static func tallComposition(_ cg: CGImage, stretched: CGImage, sigmas: [Double],
-                                        W: Int, H: Int, coverH: Int, bot: Int, bandH: Int, neutral: Bool = false) -> CGImage? {
+                                        W: Int, H: Int, coverH: Int, bot: Int, bandH: Int, neutral: Bool = false, featherSigmaBase: Bool = false) -> CGImage? {
         let ciCtx = isBackgrounded ? ciSoft : ci
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0,
                                   space: srgb, bitmapInfo: bitmapInfo) else { return nil }
@@ -543,46 +691,86 @@ enum ArtworkComposer {
         }
         ctx.draw(stretched, in: bandRect)
         for (i, lv) in levels.enumerated() {
-            let (a, b) = blurBands[i]
-            if let m = rampMask(width: W, height: bandH, from: a, to: b) {
+            let (aPx, bPx) = blurBandsPx[i]
+            let a = CGFloat(aPx) / CGFloat(max(1, bandH)), b = min(1, CGFloat(bPx) / CGFloat(max(1, bandH)))
+            if b > a, let m = rampMask(width: W, height: bandH, from: a, to: b) {
                 ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.draw(lv, in: bandRect); ctx.restoreGState()
             }
         }
         if !neutral {
-        // paleta global de la portada al 18 % (colores armónicos hacia arriba),
-        // calculada en miniatura: con sigma 60 el detalle fino no existe.
+        // Luminancia de la banda ya construida (cuarto superior): paleta y
+        // oscurecido ADAPTATIVOS (en cielo claro el 0.40 fijo dejaba ~3:1).
+        var Lb = 110.0
+        if let bd = stretched.dataProvider?.data as CFData?, CFDataGetLength(bd) == stretched.width * stretched.height * 4 {
+            let bp = CFDataGetBytePtr(bd)!
+            let qTop = max(1, stretched.height / 4)
+            var s = 0.0, n = 0
+            for yy in 0..<qTop { for xx in Swift.stride(from: 0, to: stretched.width, by: 4) {
+                let idx = yy * stretched.bytesPerRow + xx * 4
+                s += 0.299 * Double(bp[idx + 2]) + 0.587 * Double(bp[idx + 1]) + 0.114 * Double(bp[idx]); n += 1
+            } }
+            if n > 0 { Lb = s / Double(n) }
+        }
+        let palAlpha: CGFloat = Lb >= 160 ? 0.08 : Lb >= 90 ? 0.12 : Lb >= 50 ? 0.18 : 0.24
+        let alphaT = CGFloat(max(0, min(0.75, 1 - 42 / max(Lb, 1))))
+        // paleta global de la portada (miniatura aplastada), calculada con sigma 60
         let pw = max(8, W / 8), ph = max(8, bandH / 8)
         var amb = CIImage(cgImage: cg).transformed(by: CGAffineTransform(scaleX: CGFloat(pw) / CGFloat(cg.width),
                                                                          y: CGFloat(ph) / CGFloat(cg.height)))
         amb = amb.clampedToExtent().applyingGaussianBlur(sigma: 7.5).cropped(to: CGRect(x: 0, y: 0, width: pw, height: ph))
         if let ambCG = ciCtx.createCGImage(amb, from: CGRect(x: 0, y: 0, width: pw, height: ph), format: .BGRA8, colorSpace: srgb),
            let m = rampMask(width: W, height: bandH, from: 0, to: 1) {
-            ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.setAlpha(0.18)
+            ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.setAlpha(palAlpha)
             ctx.draw(ambCG, in: bandRect); ctx.restoreGState()
         }
-        // oscurecer hacia arriba (reloj legible)
+        // oscurecer hacia arriba (reloj legible): rampa ~t^0.7 con tope adaptativo
         ctx.saveGState(); ctx.clip(to: bandRect)
         if let g = CGGradient(colorsSpace: srgb,
                              colors: [UIColor.black.withAlphaComponent(0).cgColor,
-                                      UIColor.black.withAlphaComponent(0.40).cgColor] as CFArray,
-                             locations: [0, 1]) {
+                                      UIColor.black.withAlphaComponent(alphaT * 0.38).cgColor,
+                                      UIColor.black.withAlphaComponent(alphaT * 0.62).cgColor,
+                                      UIColor.black.withAlphaComponent(alphaT * 0.82).cgColor,
+                                      UIColor.black.withAlphaComponent(alphaT).cgColor] as CFArray,
+                             locations: [0, 0.25, 0.5, 0.75, 1]) {
             ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: CGFloat(coverH + bot)), end: CGPoint(x: 0, y: CGFloat(H)), options: [])
         }
         ctx.restoreGState()
         }
-        // borde inferior (8 px con la última fila) y portada
-        if let last = cg.cropping(to: CGRect(x: 0, y: cg.height - 1, width: cg.width, height: 1)) {
+        // borde inferior (8 px): media de las ultimas 4 filas si la ultima
+        // difiere mucho (marco/esquina): evita la franja solida de 1 fila.
+        var botRowY = max(0, cg.height - 1)
+        if cg.height >= 4, let probe = cg.cropping(to: CGRect(x: 0, y: cg.height - 4, width: cg.width, height: 4)),
+           let pd = probe.dataProvider?.data as CFData?, CFDataGetLength(pd) == probe.width * probe.height * 4 {
+            let pp = CFDataGetBytePtr(pd)!
+            let rowLum: (Int) -> Double = { r in
+                var s = 0.0
+                for xx in Swift.stride(from: 0, to: probe.width, by: 8) {
+                    let idx = r * probe.bytesPerRow + xx * 4
+                    s += 0.299 * Double(pp[idx + 2]) + 0.587 * Double(pp[idx + 1]) + 0.114 * Double(pp[idx])
+                }
+                return s / Double(max(1, probe.width / 8))
+            }
+            if abs(rowLum(3) - rowLum(0)) > 25 { botRowY = cg.height - 4 } // la crop abajo usa 1 fila: la de arriba de las 4
+        }
+        if let last = cg.cropping(to: CGRect(x: 0, y: botRowY, width: cg.width, height: 1)) {
             ctx.draw(last, in: CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(bot)))
         }
         ctx.draw(cg, in: CGRect(x: 0, y: CGFloat(bot), width: CGFloat(W), height: CGFloat(coverH)))
         // Pluma (modo A): la extension difuminada se solapa sobre el borde
         // superior de la portada con rampa alfa suave para disolver la costura.
         let featherH = min(bandH, Int(CGFloat(coverH) * 0.12))
-        if featherH > 2, !levels.isEmpty, let m = rampMask(width: W, height: featherH, from: 0, to: 1) {
+        // En la variante soft, la pluma usa el blur BASE (sigma 10): la portada
+        // queda identica entre variantes y el respiro no la pulsa.
+        var featherImg: CGImage? = levels.first
+        if featherSigmaBase, let baseCI = Optional(CIImage(cgImage: stretched)) {
+            let b = baseCI.clampedToExtent().applyingGaussianBlur(sigma: 10).cropped(to: rect)
+            featherImg = ciCtx.createCGImage(b, from: rect, format: .BGRA8, colorSpace: srgb)
+        }
+        if featherH > 2, let fimg = featherImg, let m = rampMask(width: W, height: featherH, from: 0, to: 1) {
             let strip = CGRect(x: 0, y: CGFloat(bot + coverH - featherH), width: CGFloat(W), height: CGFloat(featherH))
             ctx.saveGState(); ctx.clip(to: strip, mask: m)
-            let esc = CGFloat(levels[0].width) / CGFloat(max(1, W))
-            if let stripImg = levels[0].cropping(to: CGRect(x: 0, y: CGFloat(bandH - featherH) * esc, width: CGFloat(levels[0].width), height: CGFloat(featherH) * esc)) {
+            let esc = CGFloat(fimg.width) / CGFloat(max(1, W))
+            if let stripImg = fimg.cropping(to: CGRect(x: 0, y: CGFloat(bandH - featherH) * esc, width: CGFloat(fimg.width), height: CGFloat(featherH) * esc)) {
                 ctx.draw(stripImg, in: strip)
             }
             ctx.restoreGState()

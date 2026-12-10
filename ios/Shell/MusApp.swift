@@ -58,6 +58,15 @@ struct MusApp: App {
             }
             UserDefaults.standard.set(true, forKey: "artClipsV18")
         }
+        // v7: deteccion saneada (puerta de retencion por ventana, suelo de saliency)
+        // y tall B7 (sin fijar recortes sin Vision); barrer tall B6 y clips v6.
+        if !UserDefaults.standard.bool(forKey: "artClipsV19") {
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
+            for name in names where name.hasSuffix("_tallB6.jpg") || name.hasSuffix("_3x4v6a.mp4") || name.hasSuffix("_3x4v6b.mp4") || name.hasSuffix(".nv") {
+                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
+            }
+            UserDefaults.standard.set(true, forKey: "artClipsV19")
+        }
         // Barrer descargas interrumpidas (.part) de sesiones anteriores.
         if let names = try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path) {
             for name in names where name.contains(".part-") {

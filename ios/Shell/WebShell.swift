@@ -57,8 +57,12 @@ if (!window.NativeBridge) {
     seekLocalNative: function(ms){ call('seekLocalNative', [ms]); },
     stopLocalNative: function(){ call('stopLocalNative'); },
     localState: function(){ return __cache.localState || 'none'; },
+    // Base canonic de portada para el hash nativo (misma forma venga de donde venga):
+    // URL remota 640 => la URL; fichero local => solo el nombre. Sin esto, la misma
+    // portada online/offline generaba dos hashes y duplicaba caches.
+    musCoverBase: function(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) return decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (u.indexOf('musapp://') === 0) return u.split('/').pop(); return u; } catch (e) { return ''; } },
     debugNowPlaying: function(){ return __cache.nowPlayingDebug || ''; },
-    setMediaInfo: function(t, a, c, d, p, n, e){ call('setMediaInfo', [t, a, c, d, p, n, e]); },
+    setMediaInfo: function(t, a, c, d, p, n, e){ call('setMediaInfo', [t, a, c, d, p, n, e, musCoverBase(c)]); },
     clearMedia: function(){ call('clearMedia'); },
     prefetchCover: function(u){ call('prefetchCover', [u]); },
     prepareArtwork: function(u){ call('prepareArtwork', [u]); },
@@ -361,11 +365,20 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             // iOS cierra los sockets de escucha al suspender la app: revivir el servidor local.
             LocalServer.shared.ensureRunning()
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
+            // El fin de tema pendiente va ANTES que los comandos encolados: un next
+            // previo en Lock no debe ejecutarse contra la pista ya terminada.
+            if let self, self.pendingLocalEnded {
+                self.pendingLocalEnded = false
+                let f = self.pendingEndedFile; self.pendingEndedFile = ""
+                self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(f)))", completionHandler: nil)
+            }
+            if let self, let err = self.pendingLocalError {
+                self.pendingLocalError = nil
+                self.webView?.evaluateJavaScript("window.__localNativeError && window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1)))", completionHandler: nil)
+            }
             self?.flushPendingMediaCmds()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                guard let self else { return }
-                if self.pendingLocalEnded { self.pendingLocalEnded = false; self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()", completionHandler: nil) }
-                self.flushPendingMediaCmds()
+                self?.flushPendingMediaCmds()
             }
         })
         webView = WKWebView(frame: view.bounds, configuration: config)
@@ -377,28 +390,43 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         shellTokens.append(NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoPowerStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() })
         shellTokens.append(NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoThermalStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() })
         pushLowPower()
-        player.onEnded = { [weak self] in
+        player.onEnded = { [weak self] endedFile in
             guard let self else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.webView.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()") { [weak self] _, error in
+                self.webView.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(endedFile)))") { [weak self] _, error in
                     guard let self, error != nil else { return }
+                    self.pendingEndedFile = endedFile
                     self.pendingLocalEnded = true
                     for d in [2.0, 6.0, 15.0] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
                             guard let self, self.pendingLocalEnded else { return }
-                            self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded()") { [weak self] _, e2 in
-                                if e2 == nil { self?.pendingLocalEnded = false }
+                            self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(endedFile)))") { [weak self] _, e2 in
+                                if e2 == nil { self?.pendingLocalEnded = false; self?.pendingEndedFile = "" }
                             }
                         }
                     }
                 }
             }
         }
-        player.onError = { [weak self] msg in
+        player.onError = { [weak self] msg, failedFile in
             guard let self else { return }
-            let js = "window.__localNativeError && window.__localNativeError(\(jsQuote(msg)))"
-            DispatchQueue.main.async { self.webView.evaluateJavaScript(js, completionHandler: nil) }
+            let js = "window.__localNativeError && window.__localNativeError(\(jsQuote(msg)), \(jsQuote(failedFile)))"
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.webView.evaluateJavaScript(js) { [weak self] _, error in
+                    guard let self, error != nil else { return }
+                    self.pendingLocalError = (msg, failedFile)
+                    for d in [2.0, 6.0, 15.0] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
+                            guard let self, let err = self.pendingLocalError, err.1 == failedFile else { return }
+                            self.webView?.evaluateJavaScript("window.__localNativeError && window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1)))") { [weak self] _, e2 in
+                                if e2 == nil, self?.pendingLocalError?.1 == failedFile { self?.pendingLocalError = nil }
+                            }
+                        }
+                    }
+                }
+            }
         }
         player.onLocalState = { [weak self] s in self?.push(cacheKey: "localState", value: s) }
         player.onDebug = { [weak self] s in self?.push(cacheKey: "nowPlayingDebug", value: s) }
@@ -473,6 +501,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var pendingCache: [String: String] = [:]
     private var pendingMediaCmds: [(String, Date)] = []
     private var pendingLocalEnded = false
+    private var pendingEndedFile = ""
+    private var pendingLocalError: (String, String)?
     private var shellTokens: [NSObjectProtocol] = []
     private var lastRecoverAt: Date = .distantPast
     private var recoverAttempts = 0
@@ -507,11 +537,13 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
     private func flushPendingMediaCmds() {
         let now = Date()
-        let fresh = pendingMediaCmds.filter { now.timeIntervalSince($0.1) < 15 }
+        // TTL por tipo: intenciones (play/pause/next/prev/toggle/seek) no caducan a los 15 s;
+        // los seeks ya se coalescen en enqueue. Se conserva un tope amplio por seguridad.
+        let fresh = pendingMediaCmds.filter { now.timeIntervalSince($0.1) < 300 }
         pendingMediaCmds = []
         var last: String? = nil
         for (cmd, _) in fresh {
-            if (cmd == "play" || cmd == "pause"), cmd == last { continue }
+            if (cmd == "play" || cmd == "pause" || cmd == "togglePlayPause"), cmd == last { continue }
             last = cmd
             execMediaCommand(cmd)
         }
@@ -646,14 +678,18 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             }
             refreshDownloadsCache()
         case "playLocalFileNative":
-            if let safe = MusSchemeHandler.safeName(s(0)) { player.play(fileName: safe) }
+            if let safe = MusSchemeHandler.safeName(s(0)) {
+                pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
+                pendingMediaCmds.removeAll { $0.0 == "next" || $0.0 == "prev" || $0.0 == "togglePlayPause" }
+                player.play(fileName: safe)
+            }
         case "pauseLocalNative": player.pause()
         case "resumeLocalNative": player.resume()
         case "seekLocalNative": player.seek(milliseconds: n(0))
         case "stopLocalNative": player.stop()
         case "setMediaInfo":
             player.setMediaInfo(title: s(0), artist: s(1), cover: s(2),
-                                durationMs: n(3), posMs: n(5), playing: n(4) > 0, coverBase: nil)
+                                durationMs: n(3), posMs: n(5), playing: n(4) > 0, coverBase: s(7).isEmpty ? nil : s(7))
         case "clearMedia": player.clearMedia()
         case "prefetchCover": player.prefetchCover(urlString: s(0))
         case "prepareArtwork": player.prepareArtwork(cover: s(0))
