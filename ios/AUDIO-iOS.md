@@ -1199,3 +1199,147 @@ la pantalla despierta.
   La cadencia de poll solo se unificó a 12 s en oculto. Fase 2
   nativa (next/prev y fin de tema sin JS) queda para cuando esta
   capa esté probada.
+
+
+## 17. Auditoría offline extensa (5 agentes, HEAD `c110870`)
+
+Foto completa del modo offline + regresiones de `341afc9`/`c110870`.
+**Nada aplicado aún**: primero la prueba del usuario de la IPA
+`8613a1b2…` (online ya lleva el arreglo del puente); aplicar ahora
+mezclaría ambas pruebas. Hallazgos verificados por lectura directa:
+`prepareArtwork` hashea el string completo de la URL local
+(`LocalPlayer.swift:918`, huérfano frente a `artHash`) y
+`__localErrSkips` solo se resetea en el huérfano
+`__localNativeReady` (`index.html:3794` vs `:3836`).
+
+### Reproducción y fin de tema
+
+- **Hueco de fin en Lock sin cota**: al acabar bloqueado, el observer
+  deja `currentFile=""`/item nil; si `evaluateJavaScript` falla
+  (WebContent dormido), el avance espera al desbloqueo (minutos/
+  horas de silencio). El reintento de foreground pierde el fin si
+  el WebView aún no está listo (limpia el pending **antes** de
+  evaluar, sin completion). Fix de fondo: avance nativo mínimo con
+  espejo de siguiente-pista publicado por JS al reproducir (roba la
+  semántica del ACK de identidad, ya añadida).
+- **Doble salto al desbloquear**: el ended se entrega primero PERO
+  el flush de comandos corre en el mismo tick; el `next` encolado
+  se ejecuta contra la pista nueva (el `playLocalFile` espera
+  ≤700 ms a `pauseSpotifyFirst`). Fix barato: si había ended/error
+  pendiente, descartar next/prev/toggle encolados antes del flush.
+- **`__localErrSkips` nunca se resetea en iOS** (huérfano): tras 3
+  errores en la vida de la página, el auto-avance por error muere.
+  Fix: resetear tras cursar play con éxito.
+- **Retry de ended sin guarda de identidad** (el de error sí la
+  tiene): un retry viejo puede borrar el pending de un fin nuevo.
+  `failedNotified` no se marca en la notificación de fallo → doble
+  `onError` posible (2 skips por 1 fallo).
+- **Reanudación en frío siempre en 0 en nativo**: `startLocalSyncOnce`
+  consume `__pendingLocalSeek` en `enterLocalMode`, antes de que
+  exista el item (el seek cae en vacío). Y la posición guardada al
+  bloquear no compensa el tiempo bloqueado (at en el guardado).
+  Fix: pasar el seek como argumento al play nativo o aplicarlo al
+  `readyToPlay`; persistir posición desde `onLocalState` en Swift.
+- **700 ms muertos** en cada cambio local→local (`pauseSpotifyFirst`
+  se llama aunque no suene Spotify). Fix: saltarlo si `!wasSp`.
+- **`mediaServicesWereReset`** captura la posición DESPUÉS de
+  reemplazar el item → seek a 0 siempre (Lost sí lo hace antes).
+- Grupo rancio: tap en suelto/playTrackSmart conserva el grupo de
+  otra playlist → next/fin recorren la cola equivocada; sin grupo
+  válido, fallback silencioso a toda la lista. Cola de 1: transporte
+  pausa en vez de repetir/no-op. `curRepeat` compartida online/local
+  (repeat-track online se hereda en local).
+
+### Verdad del Lock (campos)
+
+- **Duración**: con `meta.dur` llega antes del primer publish (bien).
+  Sin meta: hereda la de la pista anterior TODA la pista (la guarda
+  `durationMs>0` nunca resetea al cambiar; el echo JS es circular:
+  `localState` devuelve la misma `durationSec` nativa). La
+  corrección por sync nunca adopta porque exige `M.dur` truthy.
+  Fix: resetear `durationSec` al cambiar de identidad (título/
+  fichero) antes de aplicar el `>0` de la misma pista.
+- **Carátula anterior bajo id nuevo**: en `setMediaInfo`, el publish
+  temprano de `markPlaying` va ANTES de `loadArtwork` (que pone
+  `artworkImage=nil`): título nuevo + foto vieja bajo
+  `mus-art-<hashNuevo>-ok` (envenena el id). Fix: nil antes.
+- **Dos centros divergen tras el fin**: framework queda pausado@fin,
+  clásico a 0; el publish de la rama sin-fichero no limpia si el
+  título coincide. Fix: republicar tras limpiar en el observer.
+- **Preview fijada**: ni `animID` ni el id clásico incluyen la firma
+  del JPEG tall → regenerar el tall no invalida la preview que el
+  sistema cacheó (plana o pobre). Fix: incluir tamaño+mtime.
+- Pareja elapsed/timestamp desacoplada en `syncModel27` (elapsed
+  capturado fuera, `Date()` dentro del Task): con MainActor ocupado
+  la barra va rezagada y salta. Fix: capturar ambos juntos.
+- `refreshElapsed` 0,5 s solo toca el clásico; la suavidad del
+  framework depende de la interpolación (suficiente en steady-state,
+  salta en stalls/seek).
+
+### Controles y cola
+
+- Hueco post-ended: play/seek/prev caen en vacío o se aplican a la
+  pista siguiente; pause en el hueco nunca cancela el avance (se
+  pierde la intención). Toggle encolado se aplica al estado del
+  flush (inversión posible); doble toggle encolado colapsa a uno.
+- TTL 300 s con refresco al reencolar: intenciones de hace minutos
+  ejecutan al desbloquear (incl. seek cruzado de pista). Fix: fecha
+  original + tope por tipo + sello de fichero al encolar.
+- La purga de `playLocalFileNative` llega tarde para lo ya
+  despachado y no cubre play/pause/seek encolados.
+- Sombra `nativePaused` rancia en play/pause absolutos (≤500 ms y
+  congelada tras `"none"`). Fix: refresco síncrono desde
+  `localState()` antes de decidir.
+- `__pendingSkip` puede disparar contra la pista siguiente si esta
+  avanzó por fin natural en la ventana; flag `__dlSkipHistPush`
+  se fuga vía el guard WebM. Prev-shuffle destruye historial al
+  cambiar de grupo (pop destructivo). Firma de bolsa por ORDEN:
+  reordenar borra historial.
+- Guardián JS: `reassertTopSession(true)` en foreground no respeta
+  `localMode` (revive el guardián contra AVPlayer, query mudo).
+  DJ: `goLocalDJ` no sube `__ytToken` ni para el local en éxito →
+  un fallback YouTube tardío puede secuestrar la sesión DJ.
+
+### Arte offline (hash huérfano y preview A vieja)
+
+- **`prepareArtwork` usa el hash de la URL completa** (confirmado
+  `:918`): los clips/tall generados al descargar son invisibles
+  para la reproducción (`artHash` = hash del nombre). Se regenera
+  todo al primer play; doble trabajo si ambas colas coinciden.
+  El tall que ve JS offline tampoco casa (`musDjb2(cu)` completo
+  vs `artHash` nombre). Fix: canónico único en Swift
+  (`stableHash(name)`) y en JS para covers `/local/` (sondeo y
+  `__tallReady`); online no cambia.
+- **Preview A del algoritmo anterior**: el barrido V19 no borra
+  `_tallA6.jpg` → póster y vídeo no coinciden. Fix: bump A7 +
+  barrido (como B7).
+- Detección: puerta 0,75 reabre B cortando extremos (texto 0,92 →
+  0,815 pasa cortando ~9 %/lado; grupo puede excluir a la persona
+  débil si `lostBest≤0,20`). Marco: degradado vertical puede dar
+  falso positivo (fila uniforme + escalón acumulado). Tendencia:
+  el endpoint de regresión en la costura puede crear línea si el
+  horizonte es curvo; `far` sobrescrito anula el levantado oscuro.
+  Oscurecido adaptativo con `Lb` de la banda ya extrapolada puede
+  disparar 0,75 sobre cielos medios. Bandas px: en 1:1 σ72 nunca
+  llega (manda σ48). Sliver sin prior de centro.
+- `memoizedLayers`: `layersInFlight` nunca se limpia (fuga) y la
+  captura `wasBg` al entrar no cubre bloqueo a mitad de cálculo.
+
+### Plan ordenado (cuando el usuario pruebe la IPA actual)
+
+1. **Una línea**: resetear `durationSec` al cambiar de pista +
+   `artworkImage=nil` antes del publish temprano + reset
+   `__localErrSkips` al cursar play + `pauseSpotifyFirst` solo si
+   `wasSp` + consumir `__dlSkipHistPush` antes del guard WebM +
+   guarda `localMode` en el ciclo de `reassertTopSession`.
+2. **Cola**: descartar next/prev/toggle si había ended pendiente;
+   fecha original al reencolar + tope por tipo; purga total al
+   reproducir; `failedNotified` en la notificación; identidad en
+   el retry de ended.
+3. **Reinicio en frío**: seek aplicado tras ready (argumento al
+   play nativo) + posición persistida desde Swift.
+4. **Hash canónico offline** (prepareArtwork + JS) y **A7** con
+   barrido; firma de tall en IDs de preview.
+5. **Avance nativo mínimo** al fin de tema (espejo de siguiente).
+6. Detección: veto por caja individual si la matriz lo pide;
+   marco exige escalón entre filas consecutivas.
