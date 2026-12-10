@@ -1494,6 +1494,7 @@ function onState(s){
   }
   setTxt(E.title, m.title); setTxt(E.artist, [m.artist, m.album].filter(Boolean).join(' — ')); setPlay();
   if (!same) {
+    try { pushMedia(); } catch (e) {}
     if (mode !== 'lyr') setMode('lyr');
     const meta = $('meta'); meta.classList.remove('fade'); void meta.offsetWidth; meta.classList.add('fade');
     E.fill.style.transition = 'none'; E.fill.style.transform = 'scaleX(0)'; void E.fill.offsetWidth; E.fill.style.transition = '';
@@ -2264,6 +2265,7 @@ function ensureSilentLoop(){
    (re-admision) y republicacion forzada de metadata. */
 function reassertTopSession(cycle){
   try {
+    if (localMode) { registerMediaSessionHandlers(); return; } /* en local el guardian JS pelea con AVPlayer: ni ciclo ni push */
     if (cycle) {
       if (!window.__silentLoopEl) ensureSilentLoop(); /* ciclo sobre null era no-op: el guardian podia no existir nunca */
       var a = window.__silentLoopEl;
@@ -3891,6 +3893,7 @@ window.__localNativeError = function(msg, failedFile){
   toast('No se pudo reproducir el archivo (' + msg + '); salto al siguiente…', 4000, true);
   syncKeepAwake(false);
   try { stopLocalAudio(); } catch (e) {}
+  localFile = failedName;
   window.__localErrSkips = (window.__localErrSkips || 0) + 1;
   if (window.__localErrSkips <= 2) { try { advanceAfterLocalError(failedName); } catch (e) { resumeSpotifyAfterLocal(); } }
   else resumeSpotifyAfterLocal();
@@ -3902,7 +3905,7 @@ function pushMedia(){
     /* A2: el elemento de silencio es el guardian del WebContent; si algo lo pauso, re-armarlo antes del dedupe. */
     if (has) { try { clearTimeout(window.__silentOffT); if (M.playing && !window.__silentLoopEl && !document.hidden) ensureSilentLoop(); else if (M.playing && window.__silentLoopEl && window.__silentLoopEl.paused && !document.hidden) ensureSilentLoop(); probeTallArt(M.coverUrl); } catch (e) {} }
     var key = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + (M.playing ? '1' : '0') + '|' + mediaEpoch + '|' + Math.round((M.dur || 0) / 1000)) : '';
-    var metaKey = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + tallSuffix() + '|' + (window.__tallVer || 0) + '|' + (M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl] ? 'T' : 'S')) : '';
+    var metaKey = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + tallSuffix() + '|' + (window.__tallVer || 0)) : '';
     var metaChanged = metaKey !== (window.__lastMetaKey || '');
     if (key === lastMediaKey && !metaChanged) return;
     lastMediaKey = key;

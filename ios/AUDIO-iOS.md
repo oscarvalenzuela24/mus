@@ -1022,6 +1022,60 @@ Del mismo mensaje, verificado sin cambio necesario:
 - Handlers `mediaSession` JS sin press-id: otro camino, aceptado
   (el dedupe de skips de 700 ms cubre el rebote habitual ahí).
 
+## 22. Capturas del usuario + revisión de Claude (tercera) verificadas
+
+Fotos del Lock (modo A): duraciones correctas; Out of Time limpia
+(fondo negro); Sign of the Times / Desenfocao' / STARBOY con LÍNEA
+DURA en la costura y RAYAS verticales (letras/pelo) en la extensión;
+Adore You con columna rosa desde el círculo. Causa en código
+(`tallComposition`): la pluma dibuja la tira SIN voltear (la fila
+visible en la costura es la de `bandH-featherH`, no la pegada) y
+cerca de la costura solo hay σ10 (σ72 empezaba en 280px > bandH 232:
+nunca se usaba en 1:1). Verificado en `ArtworkVideo.swift`.
+
+Aplicado (esta build):
+- **Pluma volteada** (`translate+scale` antes de dibujar la tira):
+  la fila pegada a la costura es la última de la extensión.
+- **Sigmas [28,40,56,72]** y bandas px `(0,70)(40,130)(100,200)(160,∞)`:
+  el tope SÍ llega en 1:1 (160 < 232).
+- **Desenfoque horizontal previo** (CIMotionBlur 30px, ángulo 0)
+  sobre `stretched` antes de niveles: disuelve las rayas de
+  columnas (letras/pelo) en origen; se dibuja la base suavizada.
+- **Mezcla hacia la media de esquinas superiores** creciendo con la
+  altura (mask rampa 0,55→1): la columna rosa de Adore You se funde
+  hacia el fondo oscuro de las esquinas (nunca toca la costura).
+- Bump de clips: los ficheros v6 existentes no se regeneran solos;
+  el barrido los borra una vez (artClipsV19 ya corría; se añade
+  `_tallA7/_tallB7` no: el cambio es de composición — se sube la
+  versión de clip a v7 en el mismo barrido para forzar rehecho).
+
+Offline (pausa al bloquear/desbloquear; puntos = sin audio):
+- **`localMode` en `reassertTopSession`**: si hay local, solo se
+  registran handlers y se retorna (ni ciclo ni pushMedia: el
+  guardián JS ya no pelea con AVPlayer al desbloquear).
+- **`userWantsPlaying`**: solo lo cambian comandos del usuario
+  (play/pause/resume nativos y el flip a playing del observer);
+  `willEnterForeground` reanuda si el usuario lo pidió aunque el
+  observer haya volteado `isPlayingNow` a false. Log `pausa?` en
+  el panel cuando el observer ve pausa no pedida (rate/tcs/want/bg).
+- **`requestPrimary27` sin force** si ya está confirmada para el
+  mismo título (willResignActive/didBecomeActive/foreground).
+- Error: `localFile` se restaura al fallido antes de avanzar
+  (sin eso, `advanceAfterLocalError` buscaba índice -1).
+
+Online (info tarda):
+- **Fuera `__tallArtOk` de `metaKey`**: el éxito del sondeo del tall
+  ya no reconstruye la metadata (no reinicia la carga de la
+  cuadrada). El artwork tall sigue ofreciéndose en la lista.
+- **`pushMedia()` temprano** al inicio del bloque `!same` en
+  `onState` (antes de lyrics/paleta): título/carátula junto al
+  cambio de pista, no al siguiente tick.
+
+**Sin aplicar**: experimento «solo tall» online (espera tu foto:
+si con la build anterior la cuadrada llegaba y el tall no, es la
+selección de WebKit — §14c). Auto-descarga de siguientes pistas
+online para pasar a local: opción grande, no sin tu OK explícito.
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

@@ -62,7 +62,7 @@ struct MusApp: App {
         // y tall B7 (sin fijar recortes sin Vision); barrer tall B6/A6 y clips v6.
         if !UserDefaults.standard.bool(forKey: "artClipsV19") {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
-            for name in names where name.hasSuffix("_tallB6.jpg") || name.hasSuffix("_tallA6.jpg") || name.hasSuffix("_3x4v6a.mp4") || name.hasSuffix("_3x4v6b.mp4") || name.hasSuffix(".nv") {
+            for name in names where name.hasSuffix("_tallB6.jpg") || name.hasSuffix("_tallA6.jpg") || name.hasSuffix("_3x4v6a.mp4") || name.hasSuffix("_3x4v6b.mp4") || name.hasSuffix("_3x4v7a.mp4") || name.hasSuffix("_3x4v7b.mp4") || name.hasSuffix(".nv") {
                 try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
             }
             UserDefaults.standard.set(true, forKey: "artClipsV19")

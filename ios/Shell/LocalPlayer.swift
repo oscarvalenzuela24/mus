@@ -34,6 +34,7 @@ final class LocalPlayer: NSObject {
     private var startedAt: Date?
     private var baseElapsed: TimeInterval = 0
     private var isPlayingNow = false
+    private var userWantsPlaying = false // solo lo cambian comandos del usuario (play/pause/resume nativos)
 
     private var title = "", artist = "", coverRef = "", coverBase: String?
     private var durationSec: TimeInterval = 0
@@ -138,8 +139,12 @@ final class LocalPlayer: NSObject {
             }
             if self.readyNotified, !self.currentFile.isEmpty, !self.interruptionActive, let item = self.player.currentItem, item.status == .readyToPlay {
                 // Solo voltear con estados firmes: .waiting (buffering/seek) no es una pausa.
-                if self.player.timeControlStatus == .playing, !self.isPlayingNow { self.markPlaying(true) }
-                else if self.player.timeControlStatus == .paused, self.isPlayingNow { self.markPlaying(false) }
+                if self.player.timeControlStatus == .playing, !self.isPlayingNow { self.markPlaying(true); self.userWantsPlaying = true }
+                else if self.player.timeControlStatus == .paused, self.isPlayingNow {
+                    // Pausa NO pedida por el usuario (sistema): diagnosticar quien pauso.
+                    self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
+                    self.markPlaying(false)
+                }
             }
             self.pushLocalState()
             self.refreshElapsed()
@@ -166,7 +171,7 @@ final class LocalPlayer: NSObject {
             // Al bloquear: primacia + keepAlive ya en marcha. Nada de tocar la
             // categoria/sesion compartida con WebKit en este momento (la pausa).
             self.publish()
-            self.requestPrimary27(force: true)
+            self.requestPrimary27(force: !(self.primaryConfirmed && self.lastPrimaryTitle == self.title))
             if self.webPlaying { self.ensureKeepAlivePlayer(); self.setKeepAlive(true) }
         }
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
@@ -192,16 +197,18 @@ final class LocalPlayer: NSObject {
                     if let img = self.artworkImage { self.ensureTallJpeg(image: img, hash: h) }
                 }
             }
-            if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
+            if self.userWantsPlaying, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
+                self.player.play(); self.markPlaying(true)
+            } else if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
                 self.player.play()
             }
-            self.requestPrimary27(force: true)
+            self.requestPrimary27(force: !(self.primaryConfirmed && self.lastPrimaryTitle == self.title))
             self.publish()
         })
         // didBecomeActive: WebKit ya reasento su sesion; repetir el reclamo (idempotente).
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self, !self.title.isEmpty else { return }
-            self.requestPrimary27(force: true)
+            self.requestPrimary27(force: !(self.primaryConfirmed && self.lastPrimaryTitle == self.title))
             if self.webPlaying { self.setKeepAlive(true) }
             self.publish()
         })
@@ -484,7 +491,7 @@ final class LocalPlayer: NSObject {
         localItemTokens.append(failedToken)
     }
 
-    func pause() { wasPlayingBeforeInterruption = false; interruptionActive = false; player.pause(); markPlaying(false) }
+    func pause() { wasPlayingBeforeInterruption = false; interruptionActive = false; userWantsPlaying = false; player.pause(); markPlaying(false) }
 
     /// Comandos del sistema: con fichero local se resuelven en nativo (el JS
     /// puede estar suspendido con la pantalla bloqueada); el resto va al JS.
@@ -506,6 +513,7 @@ final class LocalPlayer: NSObject {
         onMediaCommand?(cmd)
     }
     func resume() {
+        userWantsPlaying = true
         guard player.currentItem != nil else { markPlaying(false); return }
         player.play(); markPlaying(true)
     }
@@ -920,7 +928,7 @@ final class LocalPlayer: NSObject {
         }
     }
 
-    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v6\(artFullBleed ? "b" : "a").mp4" }
+    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v7\(artFullBleed ? "b" : "a").mp4" }
 
     /// Modo de portada elegido en la app (A entera / B pantalla completa):
     /// regenera tall/clips del tema actual en el nuevo modo.

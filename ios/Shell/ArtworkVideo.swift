@@ -61,10 +61,11 @@ enum ArtworkComposer {
         c.countLimit = 64
         return c
     }()
-    private static let blurSigmas: [Double] = [10, 24, 48, 72]
-    /// Bandas ancladas en px desde la costura (no % de bandH): en 16:9 la sigma
-    /// suave deja de ocupar ~200 px de fantasma nitido. (inicioPx, finPx)
-    private static let blurBandsPx: [(CGFloat, CGFloat)] = [(0, 90), (60, 180), (150, 320), (280, 10_000)]
+    private static let blurSigmas: [Double] = [28, 40, 56, 72]
+    /// Bandas ancladas en px desde la costura (no % de bandH). La sigma mas
+    /// fuerte empieza MUCHO antes (160px) para que en 1:1 (bandH=232) el
+    /// tope SI se alcance; antes (280px) nunca llegaba en 1:1.
+    private static let blurBandsPx: [(CGFloat, CGFloat)] = [(0, 70), (40, 130), (100, 200), (160, 10_000)]
 
     private static func normalized(_ image: UIImage) -> CGImage? {
         let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
@@ -682,7 +683,20 @@ enum ArtworkComposer {
         ctx.interpolationQuality = .high
         let rect = CGRect(x: 0, y: 0, width: CGFloat(W), height: CGFloat(bandH))
         let bandRect = CGRect(x: 0, y: CGFloat(coverH + bot), width: CGFloat(W), height: CGFloat(bandH))
-        let base = CIImage(cgImage: stretched)
+        // Desenfoque HORIZONTAL fuerte previo: las rayas verticales (letras,
+        // pelo) vienen de la extension columna a columna; sin esto, las
+        // bandas gaussianas (isotropas, sigma 10 cerca de la costura) no las
+        // disuelven. Con motion blur horizontal 30px las columnas se funden
+        // antes de los niveles y la base ya nace sin rayas.
+        let stretchedSmooth: CGImage
+        if sigmas.first ?? 0 >= 20, let hzImg = ciCtx.createCGImage(
+            CIImage(cgImage: stretched).clampedToExtent()
+                .applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: 30, kCIInputAngleKey: 0])
+                .cropped(to: rect),
+            from: rect, format: .BGRA8, colorSpace: srgb) {
+            stretchedSmooth = hzImg
+        } else { stretchedSmooth = stretched }
+        let base = CIImage(cgImage: stretchedSmooth)
         var levels: [CGImage] = []
         for sig in sigmas {
             if sig >= 8 {
@@ -699,12 +713,57 @@ enum ArtworkComposer {
                 levels.append(o)
             }
         }
-        ctx.draw(stretched, in: bandRect)
+        ctx.draw(stretchedSmooth, in: bandRect)
         for (i, lv) in levels.enumerated() {
             let (aPx, bPx) = blurBandsPx[i]
             let a = CGFloat(aPx) / CGFloat(max(1, bandH)), b = min(1, CGFloat(bPx) / CGFloat(max(1, bandH)))
             if b > a, let m = rampMask(width: W, height: bandH, from: a, to: b) {
                 ctx.saveGState(); ctx.clip(to: bandRect, mask: m); ctx.draw(lv, in: bandRect); ctx.restoreGState()
+            }
+        }
+        // Funde el tope hacia la MEDIA de las esquinas superiores de la propia
+        // extension: sin esto, un circulo brillante en el centro (Adore You)
+        // deja una columna de color hasta arriba. La mezcla crece con la
+        // altura (mask 0 en la costura -> 1 arriba), nunca toca la costura.
+        if !neutral, let mTop = rampMask(width: W, height: bandH, from: 0.55, to: 1) {
+            let sd = stretchedSmooth
+            if let sdData = sd.dataProvider?.data as CFData?, CFDataGetLength(sdData) == sd.width * sd.height * 4 {
+                let bp = CFDataGetBytePtr(sdData)!
+                let corner = max(8, sd.width / 8); let rowsC = max(4, sd.height / 8)
+                var cr = 0.0, cg2 = 0.0, cb = 0.0, cn = 0
+                for yy in 0..<rowsC { for xx in 0..<corner {
+                    for baseX in [0, sd.width - corner] {
+                        let idx = yy * sd.bytesPerRow + (baseX + xx) * 4
+                        cb += Double(bp[idx]); cg2 += Double(bp[idx + 1]); cr += Double(bp[idx + 2]); cn += 1
+                    }
+                } }
+                if cn > 0 {
+                    let mc = (r: UInt8(max(0, min(255, cr / Double(cn)))), g: UInt8(max(0, min(255, cg2 / Double(cn)))), b: UInt8(max(0, min(255, cb / Double(cn)))))
+                    if let cctx2 = CGContext(data: nil, width: sd.width, height: sd.height, bitsPerComponent: 8, bytesPerRow: sd.width * 4, space: srgb, bitmapInfo: bitmapInfo), let cd2 = cctx2.data {
+                        cctx2.setFillColor(red: CGFloat(mc.r) / 255, green: CGFloat(mc.g) / 255, blue: CGFloat(mc.b) / 255, alpha: 1)
+                        cctx2.fill(CGRect(x: 0, y: 0, width: sd.width, height: sd.height))
+                        let cp2 = cd2.bindMemory(to: UInt8.self, capacity: sd.width * sd.height * 4)
+                        let src = bp
+                        var out = [UInt8](repeating: 0, count: sd.width * sd.height * 4)
+                        let hh = sd.height
+                        for yy in 0..<hh {
+                            let t = Double(yy) / Double(max(1, hh - 1))
+                            let wgt = t < 0.55 ? 0.0 : (t - 0.55) / 0.45
+                            let sw = wgt * wgt * (3 - 2 * wgt) * 0.85
+                            for xx in 0..<sd.width {
+                                let idx = yy * sd.bytesPerRow + xx * 4
+                                let o = (yy * sd.width + xx) * 4
+                                out[o] = UInt8(max(0, min(255, Double(src[idx]) * (1 - sw) + Double(cp2[idx]) * sw)))
+                                out[o + 1] = UInt8(max(0, min(255, Double(src[idx + 1]) * (1 - sw) + Double(cp2[idx + 1]) * sw)))
+                                out[o + 2] = UInt8(max(0, min(255, Double(src[idx + 2]) * (1 - sw) + Double(cp2[idx + 2]) * sw)))
+                                out[o + 3] = src[idx + 3]
+                            }
+                        }
+                        if let blended = CGContext(data: &out, width: sd.width, height: sd.height, bitsPerComponent: 8, bytesPerRow: sd.width * 4, space: srgb, bitmapInfo: bitmapInfo)?.makeImage() {
+                            ctx.saveGState(); ctx.clip(to: bandRect, mask: mTop); ctx.draw(blended, in: bandRect); ctx.restoreGState()
+                        }
+                    }
+                }
             }
         }
         if !neutral {
@@ -781,6 +840,12 @@ enum ArtworkComposer {
             ctx.saveGState(); ctx.clip(to: strip, mask: m)
             let esc = CGFloat(fimg.width) / CGFloat(max(1, W))
             if let stripImg = fimg.cropping(to: CGRect(x: 0, y: CGFloat(bandH - featherH) * esc, width: CGFloat(fimg.width), height: CGFloat(featherH) * esc)) {
+                // La tira se dibuja VOLTEADA: la fila pegada a la costura es la
+                // ultima de la extension (y=bandH-1 en la fuente), no la
+                // primera. Sin voltear, la costura mezcla con la fila que esta
+                // featherH px mas arriba y se ve una linea dura.
+                ctx.translateBy(x: 0, y: strip.minY + strip.maxY)
+                ctx.scaleBy(x: 1, y: -1)
                 ctx.draw(stripImg, in: strip)
             }
             ctx.restoreGState()
@@ -834,7 +899,7 @@ enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, onTallDone: (() -> Void)? = nil) {
         if ArtworkComposer.isBackgrounded { return }
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: fullBleed,
-               out: dir.appendingPathComponent("art-\(hash)_3x4v6\(fullBleed ? "b" : "a").mp4"))
+               out: dir.appendingPathComponent("art-\(hash)_3x4v7\(fullBleed ? "b" : "a").mp4"))
         onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
         if ArtworkComposer.isBackgrounded { return }
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
