@@ -185,7 +185,7 @@ enum Innertube {
         let deadline = Date().addingTimeInterval(105)
         while true {
             if shouldCancel?() == true { task.cancel(); throw err("cancelled") }
-            if sem.wait(timeout: .now() + 2) == .success { break }
+            if sem.wait(timeout: .now() + 0.15) == .success { break }
             if Date() > deadline { task.cancel(); throw err("timeout de red") }
         }
         if let failure { throw failure }
@@ -256,14 +256,16 @@ enum Innertube {
 
     // MARK: Search
 
-    static func search(_ query: String) throws -> String {
+    static func search(_ query: String, shouldCancel: (() -> Bool)? = nil) throws -> String {
         // YouTube Music primero (filtro Songs: pistas oficiales/Topic, sin clips
         // en vivo): verificado contra music.youtube.com con WEB_REMIX.
-        if let yt = try? searchMusic(query), !yt.isEmpty { return yt }
+        if shouldCancel?() == true { throw err("cancelled") }
+        if let yt = try? searchMusic(query, shouldCancel: shouldCancel), !yt.isEmpty { return yt }
+        if shouldCancel?() == true { throw err("cancelled") }
         let vd = try ensureVisitorData()
         let c = clients[0]
         let body: [String: Any] = ["context": ["client": buildClient(c, vd)], "query": query]
-        let resp = try httpPost("https://www.youtube.com/youtubei/v1/search?key=\(apiKey)&prettyPrint=false", body, headers(c, vd))
+        let resp = try httpPost("https://www.youtube.com/youtubei/v1/search?key=\(apiKey)&prettyPrint=false", body, headers(c, vd), shouldCancel: shouldCancel)
         guard let data = resp.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw err("search ilegible") }
         var out: [[String: Any]] = []
@@ -274,7 +276,7 @@ enum Innertube {
 
     /// Búsqueda de canciones en YouTube Music (WEB_REMIX + params Songs).
     /// Mismo formato de salida que la búsqueda general: [{id,title,author,durationSec}].
-    private static func searchMusic(_ query: String) throws -> String {
+    private static func searchMusic(_ query: String, shouldCancel: (() -> Bool)? = nil) throws -> String {
         let body: [String: Any] = [
             "context": ["client": ["clientName": "WEB_REMIX", "clientVersion": "1.20241127.01.00", "platform": "DESKTOP", "clientFormFactor": "UNKNOWN_FORM_FACTOR", "hl": "en", "gl": "US"]],
             "query": query,
@@ -288,7 +290,7 @@ enum Innertube {
             "X-YouTube-Client-Name": "67",
             "X-YouTube-Client-Version": "1.20241127.01.00",
         ]
-        let resp = try httpPost("https://music.youtube.com/youtubei/v1/search?key=\(apiKey)&prettyPrint=false", body, hdrs)
+        let resp = try httpPost("https://music.youtube.com/youtubei/v1/search?key=\(apiKey)&prettyPrint=false", body, hdrs, shouldCancel: shouldCancel)
         guard let data = resp.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw err("ytm ilegible") }
         var out: [[String: Any]] = []
@@ -477,7 +479,9 @@ enum Innertube {
         }
         streamCacheLock.unlock()
 
-        let json = try search(query)
+        if shouldCancel?() == true { throw err("cancelled") }
+        let json = try search(query, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { throw err("cancelled") }
         guard let data = json.data(using: .utf8),
               let items = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]],
               !items.isEmpty else { throw err("sin resultados online para \(query)") }

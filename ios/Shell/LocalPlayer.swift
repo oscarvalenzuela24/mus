@@ -34,8 +34,17 @@ final class LocalPlayer: NSObject {
     private var currentStreamQuery = ""
     private var currentTrackId = ""
     private var currentStreamHeaders: [String: String] = [:]
+    private var currentStreamLocalFile: String? = nil
+    private var streamTransitionActive = false
+    private var prefetchRequestID: Int = 0
+    private var prefetchDebounceWork: DispatchWorkItem?
+    private var lastFramework27Sig = ""
+    private var lastFramework27At: Date = .distantPast
     private let streamQueue: OperationQueue = {
-        let q = OperationQueue(); q.name = "mus.onlinestream"; q.qualityOfService = .userInitiated; q.maxConcurrentOperationCount = 2; return q
+        let q = OperationQueue(); q.name = "mus.onlinestream"; q.qualityOfService = .userInitiated; q.maxConcurrentOperationCount = 4; return q
+    }()
+    private let prefetchQueue: OperationQueue = {
+        let q = OperationQueue(); q.name = "mus.onlineprefetch"; q.qualityOfService = .utility; q.maxConcurrentOperationCount = 1; return q
     }()
 
     private let player = AVPlayer()
@@ -148,17 +157,18 @@ final class LocalPlayer: NSObject {
 
     /// Resuelve la decisión Smart Crop en artQueue y republica al llegar (solo
     /// si la portada sigue siendo la actual). Una inferencia por hash en vuelo.
-    func resolveFullBleedAsync(image img: UIImage, hash: String) {
+    @discardableResult
+    func resolveFullBleedAsync(image img: UIImage, hash: String) -> Bool {
         let pref = artFullBleed
         // Si ya existe clip 3:4 en disco, esa decision manda sin invocar Vision.
         if let hit = existingTallClip(hash: hash) {
             resolvedCache = (hash, pref, hit.fullBleed)
-            return
+            return false
         }
         // En background NUNCA correr resolvedFullBleed (devolveria false y envenenaria resolvedCache).
-        guard !ArtworkComposer.isBackgrounded, UIApplication.shared.applicationState == .active else { return }
-        if let c = resolvedCache, c.hash == hash, c.pref == pref { return }
-        guard resolvingFullBleedHash != hash else { return }
+        guard !ArtworkComposer.isBackgrounded, UIApplication.shared.applicationState == .active else { return false }
+        if let c = resolvedCache, c.hash == hash, c.pref == pref { return false }
+        guard resolvingFullBleedHash != hash else { return false }
         resolvingFullBleedHash = hash
         artQueue.async { [weak self] in
             guard let self else { return }
@@ -173,11 +183,13 @@ final class LocalPlayer: NSObject {
                 self.resolvedCache = (hash, pref, val)
                 guard self.artHash() == hash else { return }
                 if prev?.hash != hash || prev?.value != val {
+                    self.ensureTallJpeg()
                     self.ensureAnimatedClips()
                     self.publish()
                 }
             }
         }
+        return true
     }
 
     static func stableHash(_ s: String) -> String {
@@ -253,10 +265,9 @@ final class LocalPlayer: NSObject {
                 // Solo voltear con estados firmes: .waiting (buffering/seek) no es una pausa.
                 if self.player.timeControlStatus == .playing {
                     if !self.isPlayingNow { self.markPlaying(true) }
-                    // Stream sonando de verdad: soltar bgTask/keepAlive y reafirmar primacia.
-                    if self.currentFile.hasPrefix("stream:"), self.streamBgTask != .invalid || self.keepAlivePlayer?.timeControlStatus == .playing {
-                        self.setKeepAlive(false)
-                        self.endStreamBackgroundTask()
+                    // Stream sonando de verdad: soltar bgTask/keepAlive UNA sola vez y reafirmar primacia.
+                    if self.currentFile.hasPrefix("stream:"), self.streamTransitionActive || self.streamBgTask != .invalid {
+                        self.endStreamTransition(stopKeepAlive: true)
                         self.claimAudioSession(force: true)
                         self.publish()
                         self.requestPrimary27(force: true)
@@ -329,6 +340,7 @@ final class LocalPlayer: NSObject {
             guard let self else { return }
             ArtworkComposer.setBackgrounded(true)
             if !self.webPlaying && self.currentFile.isEmpty && self.title.isEmpty { self.keepAlivePlayer?.pause(); return } // sin audio web ni local: no quedarse en segundo plano en silencio (con titulo web, webPlaying puede ir aun sin poner: NO matar el guardian en la carrera del bloqueo)
+            if !self.currentFile.isEmpty && !self.streamTransitionActive && !self.isPlayingNow { return } // nativo pausado: sin keepAlive (el proceso duerme; §41)
             self.ensureKeepAlivePlayer()
             self.setKeepAlive(true)
         })
@@ -336,7 +348,10 @@ final class LocalPlayer: NSObject {
             guard let self else { return }
             self.interruptionActive = false // defensivo: un ended perdido no debe bloquear claim/sync para siempre
             ArtworkComposer.setBackgrounded(false)
-            if self.artworkImage != nil { self.ensureTallJpeg(); self.ensureAnimatedClips() } // completar lo diferido en background (incl. tall B marcado .nv)
+            if let img = self.artworkImage {
+                let startedAsync = self.resolveFullBleedAsync(image: img, hash: self.artHash())
+                if !startedAsync { self.ensureTallJpeg(); self.ensureAnimatedClips() }
+            } // completar lo diferido en background (incl. tall B marcado .nv)
             if self.resolvedFullBleedNow(), !self.coverRef.isEmpty {
                 let h = self.artHash()
                 let d = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(h))
@@ -431,7 +446,9 @@ final class LocalPlayer: NSObject {
                 for token in self.localItemTokens { NotificationCenter.default.removeObserver(token) }
                 self.localItemTokens.removeAll()
                 let newItem: AVPlayerItem
-                if self.currentFile.hasPrefix("stream:"), let surl = self.currentStreamURL {
+                if self.currentFile.hasPrefix("stream:"), let lf = self.currentStreamLocalFile {
+                    newItem = AVPlayerItem(url: MusSchemeHandler.musDir.appendingPathComponent(lf))
+                } else if self.currentFile.hasPrefix("stream:"), let surl = self.currentStreamURL {
                     newItem = AVPlayerItem(asset: AVURLAsset(url: surl, options: ["AVURLAssetHTTPHeaderFieldsKey": self.currentStreamHeaders]))
                 } else {
                     newItem = AVPlayerItem(url: url)
@@ -461,7 +478,9 @@ final class LocalPlayer: NSObject {
                 for token in self.localItemTokens { NotificationCenter.default.removeObserver(token) }
                 self.localItemTokens.removeAll()
                 let newItem: AVPlayerItem
-                if self.currentFile.hasPrefix("stream:"), let surl = self.currentStreamURL {
+                if self.currentFile.hasPrefix("stream:"), let lf = self.currentStreamLocalFile {
+                    newItem = AVPlayerItem(url: MusSchemeHandler.musDir.appendingPathComponent(lf))
+                } else if self.currentFile.hasPrefix("stream:"), let surl = self.currentStreamURL {
                     newItem = AVPlayerItem(asset: AVURLAsset(url: surl, options: ["AVURLAssetHTTPHeaderFieldsKey": self.currentStreamHeaders]))
                 } else {
                     newItem = AVPlayerItem(url: url)
@@ -540,6 +559,11 @@ final class LocalPlayer: NSObject {
             onError?("no se encontro el archivo", fileName)
             return
         }
+        streamRequestID += 1
+        isResolvingStream = false
+        currentStreamLocalFile = nil
+        prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil
+        endStreamTransition(stopKeepAlive: false)
         configureAudioSession()
         keepAliveOff?.cancel(); keepAliveOff = nil; keepAliveActive = true // el looper ya suena o no: no programar su apagado al sonar un local
         failedNotified = false
@@ -580,18 +604,101 @@ final class LocalPlayer: NSObject {
     /// expande en el Lock. El token `stream:<gen>` lo genera JS (único por play):
     /// currentFile lo lleva, los observers lo reportan y JS avanza la cola.
     /// JS NUNCA publica espejo para streams (nextLocalList queda vacío a propósito).
+    /// Parsea el prefijo interno "__local__:<fname>\n<query>" que permite sonar
+    /// una copia descargada manteniendo currentFile = "stream:..." (sin salir de la playlist).
+    private static func parseLocalBacking(_ raw: String) -> (localFile: String?, query: String) {
+        guard raw.hasPrefix("__local__:") else { return (nil, raw) }
+        let rest = String(raw.dropFirst("__local__:".count))
+        if let nl = rest.firstIndex(of: "\n") {
+            let lf = String(rest[..<nl]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let q = String(rest[rest.index(after: nl)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return (lf.isEmpty ? nil : lf, q)
+        }
+        return (rest.trimmingCharacters(in: .whitespacesAndNewlines), "")
+    }
+
     func playOnlineStream(query: String, title: String, artist: String, cover: String,
                           durationMs: Double, startMs: Double = 0, token: String, coverBase: String? = nil) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, token.hasPrefix("stream:") else { return }
+        let parsed = Self.parseLocalBacking(trimmed)
+        let localSafe: String? = {
+            guard let lf = parsed.localFile,
+                  let safe = MusSchemeHandler.safeName(lf),
+                  FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent(safe).path) else { return nil }
+            return safe
+        }()
+        let realQuery = parsed.query
+        guard localSafe != nil || !realQuery.isEmpty else { return }
+
         streamRequestID += 1
         let reqID = streamRequestID
+        prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil
+        prefetchRequestID += 1
+
+        // Si tiene copia local en disco: sonar directo el .m4a conservando token stream: y espejo de playlist.
+        if let safe = localSafe {
+            isResolvingStream = false
+            endStreamTransition(stopKeepAlive: true)
+            resetPlayerPreservingMirror(keepAliveDuringTransition: false)
+            currentStreamQuery = realQuery
+            currentStreamLocalFile = safe
+            onDebug?("stream-local tok=\(token) lf=\(safe) lista=\(nextLocalList.count) hist=\(nativeHist.count) bg=\(UIApplication.shared.applicationState != .active)")
+
+            if !self.coverRef.isEmpty, self.coverRef != cover { prevOnlineNeighborCover = self.coverRef }
+            deferPublish = true
+            webPlaying = false
+            let effCover = cover.isEmpty ? (safe as NSString).deletingPathExtension + ".jpg" : cover
+            let newBase = Self.canonicalCoverBase(coverBase ?? effCover)
+            let sameCover = (newBase != nil && newBase == self.coverBase) && self.artworkImage != nil
+            self.title = title
+            self.artist = artist
+            self.coverRef = effCover
+            self.coverBase = newBase
+            self.durationSec = durationMs > 0 ? durationMs / 1000.0 : 0
+            if !sameCover {
+                self.artworkImage = nil
+                self.resolvedCache = nil
+            }
+            currentFile = token
+            pendingStartMs = max(0, startMs)
+            baseElapsed = startMs > 0 ? startMs / 1000.0 : 0
+            startedAt = nil
+            userWantsPlaying = true
+            pausedTicks = 0; waitingTicks = 0
+            failedNotified = false
+            readyNotified = false
+
+            for t in localItemTokens { NotificationCenter.default.removeObserver(t) }
+            localItemTokens.removeAll()
+            lastClaimAt = .distantPast
+            claimAudioSession(force: true)
+            configureRemoteCommands()
+            let item = AVPlayerItem(url: MusSchemeHandler.musDir.appendingPathComponent(safe))
+            registerLocalItemObservers(item)
+            player.replaceCurrentItem(with: item)
+            player.play()
+            markPlaying(true)
+            if !effCover.isEmpty && (!sameCover || artworkImage == nil) {
+                loadArtwork(cover: effCover)
+            } else if let img = artworkImage {
+                let startedAsync = resolveFullBleedAsync(image: img, hash: artHash())
+                if !startedAsync { ensureTallJpeg(); ensureAnimatedClips() }
+            }
+            deferPublish = false
+            pushLocalState()
+            publish()
+            requestPrimary27(force: true)
+            preheatNeighborsInForeground()
+            return
+        }
+
         isResolvingStream = true
         beginStreamBackgroundTask()
-        // Mantener keepAlivePlayer activo durante la resolución HTTPS: en iOS, pausar
-        // todo audio en background sin transición activa congela el proceso al instante.
+        // Mantener keepAlivePlayer activo SOLO durante el hueco HTTPS hasta .playing.
         resetPlayerPreservingMirror(keepAliveDuringTransition: true)
-        currentStreamQuery = trimmed
+        currentStreamQuery = realQuery
+        currentStreamLocalFile = nil
         onDebug?("stream-start tok=\(token) lista=\(nextLocalList.count) hist=\(nativeHist.count) bg=\(UIApplication.shared.applicationState != .active)")
 
         if !self.coverRef.isEmpty, self.coverRef != cover { prevOnlineNeighborCover = self.coverRef }
@@ -627,22 +734,26 @@ final class LocalPlayer: NSObject {
         configureRemoteCommands()
         if !cover.isEmpty && (!sameCover || artworkImage == nil) {
             loadArtwork(cover: cover)
-        } else if artworkImage != nil {
-            ensureTallJpeg()
-            ensureAnimatedClips()
+        } else if let img = artworkImage {
+            let startedAsync = resolveFullBleedAsync(image: img, hash: artHash())
+            if !startedAsync { ensureTallJpeg(); ensureAnimatedClips() }
         }
         deferPublish = false
         pushLocalState()
         publish()
-        requestPrimary27(force: true)
+        // No forzar requestPrimary27 antes de tener AVPlayerItem (si ya era primaria se conserva;
+        // al pasar a .playing el timeObserver la reafirma una sola vez sin ruido intermedio).
         preheatNeighborsInForeground()
 
         streamQueue.addOperation { [weak self] in
             guard let self else { return }
+            let cancelCheck: () -> Bool = { [weak self] in
+                guard let self else { return true }
+                return self.streamRequestID != reqID || self.currentFile != token
+            }
+            if cancelCheck() { return }
             do {
-                let track = try Innertube.resolveBestOnlineAudio(query: trimmed, expectedMs: durationMs, shouldCancel: { [weak self] in
-                    self?.currentFile != token
-                })
+                let track = try Innertube.resolveBestOnlineAudio(query: realQuery, expectedMs: durationMs, shouldCancel: cancelCheck)
                 guard let url = URL(string: track.url) else {
                     throw NSError(domain: "mus", code: -2, userInfo: [NSLocalizedDescriptionKey: "URL de stream inválida"])
                 }
@@ -667,12 +778,10 @@ final class LocalPlayer: NSObject {
                     } else {
                         self.player.pause()
                         self.markPlaying(false)
-                        self.setKeepAlive(false)
-                        self.endStreamBackgroundTask()
+                        self.endStreamTransition(stopKeepAlive: true)
                     }
-                    self.onDebug?("stream-ready tok=\(token)")
+                    self.onDebug?("stream-ready tok=\(token) want=\(self.userWantsPlaying)")
                     self.publish()
-                    self.requestPrimary27(force: true)
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
@@ -680,15 +789,12 @@ final class LocalPlayer: NSObject {
                     self.isResolvingStream = false
                     if (error as NSError).localizedDescription == "cancelled" { return }
                     self.onDebug?("stream-err tok=\(token) msg=\(error.localizedDescription)")
-                    // Bloqueado: si falla una pista del espejo, avanzar automáticamente
-                    // en vez de congelar la cola (onError quedaría diferido hasta desbloquear).
                     if UIApplication.shared.applicationState != .active, !self.nextLocalList.isEmpty, self.errStreak < 3 {
                         self.errStreak += 1
                         self.nativeNext()
                         return
                     }
-                    self.setKeepAlive(false)
-                    self.endStreamBackgroundTask()
+                    self.endStreamTransition(stopKeepAlive: true)
                     self.failedNotified = true
                     self.markPlaying(false)
                     self.onError?(error.localizedDescription, token)
@@ -705,16 +811,22 @@ final class LocalPlayer: NSObject {
         }
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return }
-        streamQueue.addOperation {
-            _ = try? Innertube.resolveBestOnlineAudio(query: q, expectedMs: expectedMs)
+        prefetchDebounceWork?.cancel()
+        prefetchRequestID += 1
+        let pID = prefetchRequestID
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.prefetchRequestID == pID else { return }
+            self.prefetchQueue.addOperation { [weak self] in
+                _ = try? Innertube.resolveBestOnlineAudio(query: q, expectedMs: expectedMs, shouldCancel: { [weak self] in
+                    guard let self else { return true }
+                    return self.prefetchRequestID != pID
+                })
+            }
         }
+        prefetchDebounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
     }
 
-    /// Espejo JS→Swift de la cola (publicado en cada play local): si el
-    /// WebContent esta dormido al terminar el tema, Swift avanza solo por
-    /// la lista (fin de tema, next y prev nativos). JS reconcilia al volver
-    /// por localState (el campo fichero manda).
-    /// JSON: {"cur":fichero,"rep":0|1,"ctx":0|1,"list":[{f,t,a,c,d}...]}
     struct MirrorTrack: Codable {
         let f: String; let t: String; let a: String; let c: String; let d: Double
         let q: String?; let id: String?; let lf: String?
@@ -788,29 +900,34 @@ final class LocalPlayer: NSObject {
         let isStream = currentFile.hasPrefix("stream:")
         return MirrorTrack(f: currentFile, t: title, a: artist, c: coverRef, d: durationSec * 1000,
                            q: isStream && !currentStreamQuery.isEmpty ? currentStreamQuery : nil,
-                           id: isStream && !currentTrackId.isEmpty ? currentTrackId : nil)
+                           id: isStream && !currentTrackId.isEmpty ? currentTrackId : nil,
+                           lf: isStream ? currentStreamLocalFile : nil)
     }
 
     private func playMirror(_ tr: MirrorTrack) {
-        // Local-primero: si la pista del espejo stream tiene copia descargada en disco, suena local.
-        if let lf = tr.lf, !lf.isEmpty,
-           let safe = MusSchemeHandler.safeName(lf),
-           FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent(safe).path) {
-            playMirror(MirrorTrack(f: safe, t: tr.t, a: tr.a, c: tr.c, d: tr.d))
-            return
-        }
-        // Pista de streaming online: resolver y reproducir 100% en Swift (sin despertar JS).
-        if let q = tr.q, !q.isEmpty, tr.f.hasPrefix("stream:") {
+        // Pista de playlist online (con copia local o streaming HTTPS): SIEMPRE
+        // conserva el token stream: y el espejo de la playlist online.
+        if tr.f.hasPrefix("stream:") {
             mirrorIdxFile = tr.f
-            playOnlineStream(query: q, title: tr.t, artist: tr.a, cover: tr.c,
-                             durationMs: tr.d, startMs: 0, token: tr.f, coverBase: nil)
-            currentTrackId = tr.id ?? "" // tras la llamada: playOnlineStream no conoce el id de Spotify
-            if let next = nextLocalList.first, let nq = next.q, !nq.isEmpty, (next.lf ?? "").isEmpty {
-                prefetchOnlineStream(query: nq, coverUrl: next.c, expectedMs: next.d)
+            var qArg = tr.q ?? ""
+            if let lf = tr.lf, !lf.isEmpty,
+               let safe = MusSchemeHandler.safeName(lf),
+               FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent(safe).path) {
+                qArg = "__local__:\(safe)\n\(qArg)"
             }
-            return
+            if !qArg.isEmpty {
+                playOnlineStream(query: qArg, title: tr.t, artist: tr.a, cover: tr.c,
+                                 durationMs: tr.d, startMs: 0, token: tr.f, coverBase: nil)
+                currentTrackId = tr.id ?? ""
+                if let next = nextLocalList.first, let nq = next.q, !nq.isEmpty, (next.lf ?? "").isEmpty {
+                    prefetchOnlineStream(query: nq, coverUrl: next.c, expectedMs: next.d)
+                }
+                return
+            }
         }
+        // Offline puro (sin prefijo stream:)
         currentStreamQuery = ""
+        currentStreamLocalFile = nil
         currentTrackId = tr.id ?? ""
         deferPublish = true
         let nextCover = tr.c.isEmpty ? (tr.f as NSString).deletingPathExtension + ".jpg" : tr.c
@@ -835,8 +952,17 @@ final class LocalPlayer: NSObject {
 
     private func advanceNativeIfNeeded(endedFile: String) {
         if endedFile.hasPrefix("stream:") {
+            if UIApplication.shared.applicationState != .active, nextLocalRepeatTrack {
+                var qRep = currentStreamQuery
+                if let lf = currentStreamLocalFile, !lf.isEmpty { qRep = "__local__:\(lf)\n\(qRep)" }
+                if !qRep.isEmpty {
+                    playOnlineStream(query: qRep, title: title, artist: artist, cover: coverRef,
+                                     durationMs: durationSec * 1000, startMs: 0, token: endedFile, coverBase: coverBase)
+                    return
+                }
+            }
             // Bloqueado y con espejo: Swift avanza solo (el observer suprime el
-            // onEnded a JS si avanzo). En foreground o sin espejo/repeat: manda JS.
+            // onEnded a JS si avanzo). En foreground o sin espejo: manda JS.
             guard UIApplication.shared.applicationState != .active, !nextLocalRepeatTrack,
                   let firstStream = nextLocalList.first, firstStream.f != endedFile else { return }
         }
@@ -861,7 +987,8 @@ final class LocalPlayer: NSObject {
         if !endedFile.isEmpty {
             nativeHist.append(MirrorTrack(f: endedFile, t: title, a: artist, c: coverRef, d: durationSec * 1000,
                                       q: endedFile.hasPrefix("stream:") && !currentStreamQuery.isEmpty ? currentStreamQuery : nil,
-                                      id: endedFile.hasPrefix("stream:") && !currentTrackId.isEmpty ? currentTrackId : nil))
+                                      id: endedFile.hasPrefix("stream:") && !currentTrackId.isEmpty ? currentTrackId : nil,
+                                      lf: endedFile.hasPrefix("stream:") ? currentStreamLocalFile : nil))
             if nativeHist.count > 100 { nativeHist.removeFirst() }
         }
         nextLocalList.removeFirst()
@@ -992,7 +1119,18 @@ final class LocalPlayer: NSObject {
         localItemTokens.append(failedToken)
     }
 
-    func pause() { wasPlayingBeforeInterruption = false; interruptionActive = false; userWantsPlaying = false; pausedTicks = 0; waitingTicks = 0; player.pause(); markPlaying(false) }
+    func pause() {
+        wasPlayingBeforeInterruption = false
+        interruptionActive = false
+        userWantsPlaying = false
+        pausedTicks = 0; waitingTicks = 0
+        remoteReassertWork?.cancel(); remoteReassertWork = nil
+        if currentFile.hasPrefix("stream:") {
+            endStreamTransition(stopKeepAlive: true)
+        }
+        player.pause()
+        markPlaying(false)
+    }
 
     /// Comandos del sistema: con fichero local se resuelven en nativo (el JS
     /// puede estar suspendido con la pantalla bloqueada); el resto va al JS.
@@ -1008,6 +1146,7 @@ final class LocalPlayer: NSObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.title.isEmpty else { return }
             if !self.currentFile.isEmpty {
+                guard self.userWantsPlaying, !self.isResolvingStream else { self.publish(); return }
                 self.claimAudioSession(force: true)
                 self.publish()
                 self.requestPrimary27(force: true)
@@ -1074,10 +1213,29 @@ final class LocalPlayer: NSObject {
         userWantsPlaying = true
         pausedTicks = 0; waitingTicks = 0
         if player.currentItem == nil {
-            // Si el stream esta resolviendo URL, mantener intencion de play sin marcar pausa.
-            if isResolvingStream, currentFile.hasPrefix("stream:") { markPlaying(true); return }
+            if currentFile.hasPrefix("stream:") {
+                if isResolvingStream {
+                    beginStreamBackgroundTask()
+                    streamTransitionActive = true
+                    keepAliveOff?.cancel(); keepAliveOff = nil
+                    ensureKeepAlivePlayer()
+                    keepAliveActive = true
+                    if keepAlivePlayer?.timeControlStatus != .playing { keepAlivePlayer?.play() }
+                    markPlaying(true)
+                    return
+                }
+                var qRec = currentStreamQuery
+                if let lf = currentStreamLocalFile, !lf.isEmpty { qRec = "__local__:\(lf)\n\(qRec)" }
+                if !qRec.isEmpty {
+                    playOnlineStream(query: qRec, title: title, artist: artist, cover: coverRef,
+                                     durationMs: durationSec * 1000, startMs: baseElapsed * 1000,
+                                     token: currentFile, coverBase: coverBase)
+                    return
+                }
+            }
             markPlaying(false); return
         }
+        claimAudioSession(force: true)
         player.play(); markPlaying(true)
     }
 
@@ -1122,6 +1280,16 @@ final class LocalPlayer: NSObject {
         }
     }
 
+    private func endStreamTransition(stopKeepAlive: Bool) {
+        streamTransitionActive = false
+        endStreamBackgroundTask()
+        if stopKeepAlive && !webPlaying {
+            keepAliveOff?.cancel(); keepAliveOff = nil
+            keepAliveActive = false
+            keepAlivePlayer?.pause()
+        }
+    }
+
     /// Reinicia el AVPlayer para cambiar de pista sin destruir el espejo de cola ni el historial.
     private func resetPlayerPreservingMirror(keepAliveDuringTransition: Bool = false) {
         remoteReassertWork?.cancel(); remoteReassertWork = nil
@@ -1130,9 +1298,13 @@ final class LocalPlayer: NSObject {
         currentStreamURL = nil; currentStreamHeaders = [:]
         pausedTicks = 0; waitingTicks = 0; pendingStartMs = 0
         if keepAliveDuringTransition {
+            streamTransitionActive = true
+            keepAliveOff?.cancel(); keepAliveOff = nil
             ensureKeepAlivePlayer()
+            keepAliveActive = true
             if keepAlivePlayer?.timeControlStatus != .playing { keepAlivePlayer?.play() }
         } else {
+            streamTransitionActive = false
             setKeepAlive(false)
         }
         player.pause()
@@ -1145,6 +1317,7 @@ final class LocalPlayer: NSObject {
     func stop() {
         endStreamBackgroundTask()
         isResolvingStream = false; streamRequestID += 1
+        prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil; prefetchRequestID += 1; currentStreamLocalFile = nil; streamTransitionActive = false
         remoteReassertWork?.cancel(); remoteReassertWork = nil
         wasPlayingBeforeInterruption = false
         interruptionActive = false
@@ -1550,7 +1723,13 @@ final class LocalPlayer: NSObject {
                 if let session { session.nowPlayingInfoCenter.nowPlayingInfo = info }
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = info
             }
-            onDebug?("framework27 titulo=\(!title.isEmpty) portada=\(artworkImage != nil) cat=\(AVAudioSession.sharedInstance().category) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1) cs=\(session?.isActive ?? false)")
+            let f27Msg = "framework27 file=\(currentFile.isEmpty ? \"web\" : String(currentFile.prefix(14))) titulo=\(!title.isEmpty) portada=\(artworkImage != nil) tall=\(lastGoodTallURL != nil) sq=\(lastGoodSqURL != nil) anim=\(lastGoodAnimID) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1) cs=\(session?.isActive ?? false)"
+            let nowF27 = Date()
+            if f27Msg != lastFramework27Sig || nowF27.timeIntervalSince(lastFramework27At) > 30 {
+                lastFramework27Sig = f27Msg
+                lastFramework27At = nowF27
+                onDebug?(f27Msg)
+            }
             return
         }
         #endif
@@ -1576,30 +1755,52 @@ final class LocalPlayer: NSObject {
 
     private var lastPruneAt: Date = .distantPast
     private func pruneArtworkCache(keeping hash: String) {
-        // Throttle en el caller: como mucho una poda por minuto (el corte de
-        // 200 MB no urge). El listado+stat+borrado corre en artQueue: nunca
-        // bloquea el hilo principal al cambiar de portada.
+        // Throttle: como mucho una poda por minuto. Listado+stat+borrado en artQueue.
         let nowP = Date()
         guard nowP.timeIntervalSince(lastPruneAt) > 60 else { return }
         lastPruneAt = nowP
-        let keep = [hash, lastPrefetchHash, prevPrefetchHash].filter { !$0.isEmpty }
+        let keepSet = Set([hash, lastPrefetchHash, prevPrefetchHash].filter { !$0.isEmpty })
         artQueue.async {
             let dir = MusSchemeHandler.musDir
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+            var offlineHashes = Set<String>()
+            for name in names where !name.hasPrefix("art-") && (name.hasSuffix(".jpg") || name.hasSuffix(".jpeg")) {
+                offlineHashes.insert(Self.stableHash(Self.albumToken(ofLocalName: name)))
+            }
             var total: Int64 = 0
-            var entries: [(String, Date, Int64)] = []
+            var groups: [String: (date: Date, size: Int64, files: [String])] = [:]
             for name in names where name.hasPrefix("art-") && (name.hasSuffix(".mp4") || name.hasSuffix(".jpg")) && !name.contains(".tmp-") {
                 let path = dir.appendingPathComponent(name).path
                 guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { continue }
                 let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                let mod = (attrs[.modificationDate] as? Date) ?? .distantPast
                 total += size
-                entries.append((name, (attrs[.modificationDate] as? Date) ?? .distantPast, size))
+                let afterArt = name.dropFirst(4)
+                let h = String(afterArt.prefix(while: { $0 != "_" && $0 != "." }))
+                var g = groups[h] ?? (mod, 0, [])
+                if mod > g.date { g.date = mod }
+                g.size += size
+                g.files.append(name)
+                groups[h] = g
             }
-            if total < 200 * 1024 * 1024 { return }
-            for (name, _, size) in entries.sorted(by: { $0.1 < $1.1 }) {
-                if total < 200 * 1024 * 1024 { break }
-                if keep.contains(where: { name.contains($0) }) { continue }
-                if (try? FileManager.default.removeItem(atPath: dir.appendingPathComponent(name).path)) != nil { total -= size }
+            let limit: Int64 = 200 * 1024 * 1024
+            if total < limit { return }
+            let sorted = groups.sorted { $0.value.date < $1.value.date }
+            // Pasada 1: purgar grupos solo-online; Pasada 2: solo si sigue >200 MB, offline antiguos (nunca keepSet).
+            for allowOffline in [false, true] {
+                if total < limit { break }
+                for (h, g) in sorted {
+                    if total < limit { break }
+                    if keepSet.contains(h) { continue }
+                    if !allowOffline && offlineHashes.contains(h) { continue }
+                    var freed: Int64 = 0
+                    for f in g.files {
+                        let pth = dir.appendingPathComponent(f).path
+                        let fsz = ((try? FileManager.default.attributesOfItem(atPath: pth)[.size]) as? NSNumber)?.int64Value ?? 0
+                        if (try? FileManager.default.removeItem(atPath: pth)) != nil { freed += fsz }
+                    }
+                    total -= freed
+                }
             }
         }
     }
@@ -1614,19 +1815,19 @@ final class LocalPlayer: NSObject {
             if pathPart.hasPrefix("/local/"),
                let name = MusSchemeHandler.safeName(String(pathPart.dropFirst("/local/".count))),
                let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(name).path) {
-                artworkImage = img; resolveFullBleedAsync(image: img, hash: artHash()); publish(); ensureAnimatedClips(); return
+                artworkImage = img; let startedAsync = resolveFullBleedAsync(image: img, hash: artHash()); publish(); if !startedAsync { ensureAnimatedClips() }; return
             }
             publish(); return
         }
         if let name = MusSchemeHandler.safeName(cover),
            let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(name).path) {
-            artworkImage = img; resolveFullBleedAsync(image: img, hash: artHash()); publish(); ensureAnimatedClips(); return
+            artworkImage = img; let startedAsync = resolveFullBleedAsync(image: img, hash: artHash()); publish(); if !startedAsync { ensureAnimatedClips() }; return
         }
         guard let url = URL(string: cover) else { publish(); return }
         let hash = Self.stableHash(Self.canonicalCoverBase(cover) ?? cover) // por identidad de imagen (online = offline)
         let dest = MusSchemeHandler.musDir.appendingPathComponent("art-" + hash + ".jpg")
         if let img = UIImage(contentsOfFile: dest.path) {
-            artworkImage = img; resolveFullBleedAsync(image: img, hash: artHash()); publish(); ensureAnimatedClips(); return
+            artworkImage = img; let startedAsync = resolveFullBleedAsync(image: img, hash: artHash()); publish(); if !startedAsync { ensureAnimatedClips() }; return
         }
         Task {
             if let (data, response) = try? await URLSession.shared.data(from: url),
@@ -1635,7 +1836,7 @@ final class LocalPlayer: NSObject {
                 try? data.write(to: dest, options: .atomic)
                 await MainActor.run { [weak self] in
                     guard let self, self.artHash() == hash else { return }
-                    self.artworkImage = img; self.resolveFullBleedAsync(image: img, hash: self.artHash()); self.publish(); self.ensureAnimatedClips()
+                    self.artworkImage = img; let startedAsync = self.resolveFullBleedAsync(image: img, hash: self.artHash()); self.publish(); if !startedAsync { self.ensureAnimatedClips() }
                 }
             }
         }

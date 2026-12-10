@@ -2394,3 +2394,41 @@ Pendiente en dispositivo: playlist online (incl. Spotify/Liked) bloqueada
 con pause→play→next×2→prev y fin de tema; debugRing con los nuevos
 marcadores `stream-start lista=… bg=true`, `stream-ready`, `stream-err`,
 `cmd-dedupe` si algo falla; regresión offline.
+
+## §41 Bucle de sesión roto, local-primero dentro de la playlist y pausa limpia (Texto 19)
+
+El volcado del iPhone (22:45:37→41) confirmó streaming activo pero con
+`keep=2→0` y `cs=false` 1 s después, rescates YT invadiendo y el debugRing
+inundado. Verificado con 2 agentes sobre a334f16; integrado adaptado:
+
+- **Bucle infinito §40 roto**: el hook de .playing disparaba cada 0,5 s
+  porque `setKeepAlive(false)` en background solo programa apagado a 600 s.
+  Ahora manda `streamTransitionActive` (una sola vez vía
+  `endStreamTransition`) y `didEnterBackground` no enciende keepAlive con
+  nativo pausado sin transición.
+- **Local-primero sin romper la playlist**: una copia descargada dentro de
+  una playlist online suena como `.m4a` pero con `currentFile="stream:…"`
+  (prefijo interno `__local__:` en la query), conservando cola y espejo;
+  `playStreamAt` ya no vacía `__streamQueue` ni sale a `playLocalFile`, y
+  `playTrackSmart` no cortocircuita a local si hay contexto+streaming.
+  `playMirror`/`advanceNativeIfNeeded` conservan el token (repeat-track en
+  stream bloqueado incluido; hist con lf).
+- **Next rápido y pausa sólidos**: colas separadas play(4)/prefetch(1) con
+  debounce de 1,2 s y cancelación real (search propaga shouldCancel hasta
+  httpPost; poll de semáforo 150 ms); `pause()` apaga transición+reassert;
+  `resume()` relanza la resolución si el item cayó; `play(fileName:)` limpia
+  estado de stream al salir de él.
+- **Rescates YT fuera de localMode**: guarda en `playYouTubeInstead` y en
+  sus disparadores (poll detectores, sdkWatch, playback_error) con recheck
+  tras await — nada de descargas ni toasts falsos durante streaming.
+- **3:4 y cabos offline**: `resolveFullBleedAsync` devuelve si lanzó trabajo
+  (loadArtwork/willEnterForeground no codifican antes de la decisión);
+  `pruneArtworkCache` agrupa por hash protegiendo álbumes `alb-*` offline
+  (solo purga offline si sigue >200 MB); `framework27` dedupado (30 s o
+  cambio de firma) con `tall=`/`sq=`/`anim=`; media-services reconstruye
+  streams con copia local desde disco.
+
+Pendiente en dispositivo: playlist online mixta bloqueada (next×3 rápido →
+pause → play → prev, siempre dentro de la playlist), offline con fin de
+pista en álbum, y debugRing ya sin spam (`stream-start/stream-local/
+stream-ready`, `framework27 … tall=… anim=…` legible).

@@ -2045,7 +2045,7 @@ function pollPlayer(){
       /* Detector de rechazo en dispositivos Connect: si pedimos una pista y
          suena otra (salto) o no arranca, rescatarla por YouTube en este equipo */
       /* Salto automático en la cola (sin expectTrack): la pista anterior apenas sonó -> rescatarla (sin aprenderla: puede ser un skip manual tuyo fuera de mus) */
-      if (!window.__musDJ && localActive && r.json.item && r.json.is_playing && lastPollTrack && lastPollTrack.uri !== r.json.item.uri && lastPollTrack.wasPlaying && Date.now() - lastSkipAt > 8000) {
+      if (!window.__musDJ && !localMode && localActive && r.json.item && r.json.is_playing && lastPollTrack && lastPollTrack.uri !== r.json.item.uri && lastPollTrack.wasPlaying && Date.now() - lastSkipAt > 8000) {
         var heardMs = (lastPollTrack.lastPos || 0) + (Date.now() - lastPollTrack.at); /* cota superior de escucha: progreso en la ultima muestra + tiempo desde esa muestra */
         if (heardMs < 3500 && lastPollTrack.track && (lastPollTrack.track.duration_ms || 0) > 10000) { var gt = lastPollTrack.track; toast('Esa canción no suena ahí; probando YouTube…', 3500); playYouTubeInstead(gt, false); }
       }
@@ -2056,13 +2056,13 @@ function pollPlayer(){
       if (expectTrack) {
         var expUri = r.json.item && r.json.item.uri, expAge = Date.now() - expectTrack.at;
         if (expUri && expUri === expectTrack.uri) expectTrack = null;
-        else if (expAge > ((sdkReady && localActive) ? 6000 : 2500) && expectTrack.gen === (window.__transportGen || 0) && Date.now() - lastSkipAt > 3000 && expUri && expUri !== expectTrack.prevUri) {
+        else if (!localMode && expAge > ((sdkReady && localActive) ? 6000 : 2500) && expectTrack.gen === (window.__transportGen || 0) && Date.now() - lastSkipAt > 3000 && expUri && expUri !== expectTrack.prevUri) {
           var itNow = r.json.item, et0 = expectTrack.track;
           var sameSong = itNow && et0 && itNow.name && et0.name && itNow.name.toLowerCase() === et0.name.toLowerCase() && ((itNow.artists || []).map(function(a){ return a.name; }).join(',').toLowerCase() === (et0.artists || []).map(function(a){ return a.name; }).join(',').toLowerCase());
           if (sameSong || (r.json.is_playing && (r.json.progress_ms || 0) > 1500)) expectTrack = null;
           else { var et = expectTrack.track; expectTrack = null; toast('Esa canción no suena ahí; probando YouTube…', 3500); playYouTubeInstead(et); }
         }
-        else if (expAge > 12000) { var et2 = expectTrack.track; var etGenOk = expectTrack.gen === (window.__transportGen || 0); expectTrack = null; if (etGenOk) { toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et2); } }
+        else if (!localMode && expAge > 12000) { var et2 = expectTrack.track; var etGenOk = expectTrack.gen === (window.__transportGen || 0); expectTrack = null; if (etGenOk) { toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et2); } }
       }
       syncKeepAwake(localActive && !!r.json.is_playing);
       updateLocalBtn();
@@ -2073,7 +2073,7 @@ function pollPlayer(){
     } else if (r.status === 204) {
       localActive = false; currentDeviceName = ''; updateLocalBtn(); syncKeepAwake(false);
       if (!bootHomeDone) { bootHomeDone = true; openHome(true); }
-      if (!window.__musDJ && expectTrack && Date.now() - expectTrack.at > 12000) { var et3 = expectTrack.track; var et3Ok = expectTrack.gen === (window.__transportGen || 0); expectTrack = null; if (et3Ok) { toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et3); } }
+      if (!window.__musDJ && !localMode && expectTrack && Date.now() - expectTrack.at) { var et3 = expectTrack.track; var et3Ok = expectTrack.gen === (window.__transportGen || 0); expectTrack = null; if (et3Ok) { toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et3); } }
       onState({ media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false } });
       try { setTxt($('devLine'), ''); } catch (e) {}
       if (window.__pendingRelogin) forceRelogin();
@@ -2660,7 +2660,7 @@ function initSdk(){
               window.__sdkStateAt = Date.now();
               var t = st.track_window.current_track;
               localActive = true;
-              if (expectTrack && !window.__musDJ && expectTrack.gen === (window.__transportGen || 0) && t.uri && t.uri !== expectTrack.uri && t.uri !== expectTrack.prevUri && Date.now() - expectTrack.at > 6000 && (st.position || 0) <= 1500) { var wet = expectTrack.track; expectTrack = null; try { toast('Esa canción no suena ahí; probando YouTube\u2026', 3500); } catch (e) {} playYouTubeInstead(wet); return; }
+              if (expectTrack && !window.__musDJ && !localMode && expectTrack.gen === (window.__transportGen || 0) && t.uri && t.uri !== expectTrack.uri && t.uri !== expectTrack.prevUri && Date.now() - expectTrack.at > 6000 && (st.position || 0) <= 1500) { var wet = expectTrack.track; expectTrack = null; try { toast('Esa canción no suena ahí; probando YouTube\u2026', 3500); } catch (e) {} playYouTubeInstead(wet); return; }
               onState({ media: { title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), album: t.album ? t.album.name : '', posMs: st.position || 0, durMs: st.duration || 0, playing: !st.paused, id: t.id || '', coverUrl: pickImg(t.album && t.album.images, 640) || (t.album && t.album.images && t.album.images[0] || {}).url || '', ctx: st.context && st.context.uri ? st.context.uri : '', sdkSrc: 1 } });
       try { prefetchNextArt(st); } catch (e) {}
       try { reassertTopSession(true); } catch (e) {}
@@ -2761,7 +2761,7 @@ function initSdk(){
           if (window.__pbErrCount < 2) { if (!window.__pbResAt || Date.now() - window.__pbResAt > 5000) { window.__pbResAt = Date.now(); activateSdk().then(function(){ try { if (sdkPlayer && sdkPlayer.resume) { var rp4 = sdkPlayer.resume(); if (rp4 && rp4.catch) rp4.catch(function(){}); } } catch (e) {} }); } return; }
           window.__pbErrCount = 0;
           var tr = { id: M.id || '', uri: M.id ? 'spotify:track:' + M.id : '', name: M.title, artists: M.artist ? M.artist.split(', ').map(function(n){ return { name: n }; }) : [], duration_ms: M.dur || 0, album: { images: M.coverUrl ? [{ url: M.coverUrl }] : [] } };
-          if (window.NativeBridge && NativeBridge.ytDownload) {
+          if (!localMode && window.NativeBridge && NativeBridge.ytDownload) {
             toast('Este tema no suena en Spotify aquí; probando YouTube…', 3500);
             playYouTubeInstead(tr); // sin pausa previa: playLocalFile pausa Spotify solo cuando el local va a sonar
           } else {
@@ -4293,7 +4293,7 @@ function enterStreamMode(track, opts){
     if (myGen !== window.__localGen || window.__streamCurToken !== token) return; /* otra pista manda ya */
     window.__resumeSpotifyAfterLocal = false; /* el fin de la cola stream NO reanuda el SDK */
     try { if (sdkPlayer && localActive && sdkPlayer.pause) sdkPlayer.pause(); } catch (e) {}
-    NativeBridge.playOnlineStreamNative(qStr, track.name || '', artistsStr, cover, durMs, startMs, token);
+    NativeBridge.playOnlineStreamNative((opts && opts.localFile) ? '__local__:' + opts.localFile + '\n' + qStr : qStr, track.name || '', artistsStr, cover, durMs, startMs, token);
     pushStreamMirror(token);
     if ((window.__streamQueue || []).length <= 1) {
       try { await ensureStreamQueueFromContext(track, ctxNow); } catch (e) {}
@@ -4324,27 +4324,27 @@ function playOnlineTrack(track, queue, index, contextUri, opts){
   window.__streamErrSkips = 0;
   window.__transportGen = (window.__transportGen || 0) + 1;
   lastSkipAt = Date.now();
-  return enterStreamMode(queue[index], { startMs: opts.startMs || 0 });
+  return enterStreamMode(queue[index], { startMs: opts.startMs || 0, localFile: opts.localFile || '' });
 }
 function playStreamAt(idx, opts){
   opts = opts || {};
   var q = window.__streamQueue || [];
   if (idx < 0 || idx >= q.length) return false;
   var t = q[idx];
-  /* Local-primero tambien al avanzar: si la siguiente tiene copia, suena la copia. */
+  /* Local-primero DENTRO de la playlist: la copia suena local pero la cola
+     stream (y su espejo) se conserva intacta (§41). */
+  var localHit = '';
   if (!opts.noLocalCheck && !window.__musDJ) {
-    var hit = null;
-    try { hit = findLocalHit(t); } catch (e) {}
-    if (hit && !(window.__musIOS && /\.webm$/i.test(hit))) {
-      window.__streamQueue = []; window.__streamIndex = -1; window.__streamCurToken = '';
-      playLocalFile(hit, undefined, { forceRestart: true });
-      return true;
-    }
+    try {
+      var hit = findLocalHit(t);
+      if (hit && !(window.__musIOS && /\.webm$/i.test(hit))) localHit = hit;
+    } catch (e) {}
   }
   window.__streamIndex = idx;
   consumeStreamBag(idx);
-  return enterStreamMode(t, { startMs: opts.startMs || 0 });
+  return enterStreamMode(t, { startMs: opts.startMs || 0, localFile: localHit });
 }
+
 function handleStreamTransport(role){
   var q = window.__streamQueue || [];
   if (q.length <= 1 && role === 'next') {
@@ -4426,9 +4426,14 @@ async function playTrackSmart(t, contextUri){
   lastPollTrack = null; lastSkipAt = Date.now(); /* sin esto, un cambio en los primeros 3,5 s disparaba el rescate falso a YouTube */
   try { ensureSilentLoop(); } catch (e) {}
   /* Local primero: si ya esta descargada, suena la copia del equipo (tambien con internet), AUNQUE Spotify marque el stream como no reproducible o exista un fallback aprendido. El DJ nunca: su sesion es Spotify. */
+  var pendingLocalHit = '';
   if (t && t.id && !window.__musDJ && contextUri !== DJ_URI) {
     var hit = findLocalHit(t);
-    if (hit && !(window.__musIOS && /\.webm$/i.test(hit))) { expectTrack = null; lastPollTrack = null; playLocalFile(hit); toast('Sonando copia local'); return; }
+    if (hit && !(window.__musIOS && /\.webm$/i.test(hit))) {
+      var keepPlaylist = !!(contextUri && isNativeOnlineEnabled() && !isExternalConnectActive());
+      if (!keepPlaylist) { expectTrack = null; lastPollTrack = null; playLocalFile(hit); toast('Sonando copia local'); return; }
+      pendingLocalHit = hit; /* entra por streaming conservando la playlist (§41) */
+    }
   }
   if (t && t.name && !window.__musDJ && contextUri !== DJ_URI && isNativeOnlineEnabled() && !isExternalConnectActive()) {
     var sQueue = [normalizeStreamTrack(t)], sIdx = 0;
@@ -4446,7 +4451,7 @@ async function playTrackSmart(t, contextUri){
         }
       } catch (e) {}
     }
-    if (playOnlineTrack(sQueue[sIdx], sQueue, sIdx, contextUri || '', {})) { toast('Sonando en este equipo (online)'); return; }
+    if (playOnlineTrack(sQueue[sIdx], sQueue, sIdx, contextUri || '', { localFile: pendingLocalHit })) { toast('Sonando en este equipo (online)'); return; }
   }
   if (t && t.is_playable === false) { playYouTubeInstead(t); return; }
   if (t && t.id && fbIds[t.id]) { playYouTubeInstead(t); return; }
@@ -4456,7 +4461,7 @@ async function playTrackSmart(t, contextUri){
   else playUris([t.uri]);
 }
 async function playYouTubeInstead(track, learn){
-  if (window.__musDJ) return false; /* sesion DJ anclada a Spotify: nunca YouTube aqui */
+  if (window.__musDJ || localMode) return false; /* DJ o local/stream nativo: nunca invadir con rescates YT (§41) */
   if (!(window.NativeBridge && NativeBridge.ytDownload)) {
     var nowT = Date.now();
     if (track && track.uri && (!window.__ytRetryAt || nowT - window.__ytRetryAt > 20000)) {
