@@ -2081,7 +2081,7 @@ window.__musForeground = function(){
 };
 /* Salto pendiente guardado (2º toque dentro de la ventana de 700 ms): se
    ejecuta una vez al vencer, en vez de descartarse en silencio. */
-setInterval(function(){ try { if (!window.__pendingSkip) return; if (Date.now() - (window.__pendingSkipAt || 0) > 5000) { window.__pendingSkip = null; return; } if (Date.now() - (lastSkipAt || 0) >= 700) { var r0 = window.__pendingSkip; window.__pendingSkip = null; spotifyControl(r0); } } catch (e) {} }, 300);
+setInterval(function(){ try { if (!window.__pendingSkip) return; if (Date.now() - (window.__pendingSkipAt || 0) > 300000) { window.__pendingSkip = null; return; } if (Date.now() - (lastSkipAt || 0) >= 700) { var r0 = window.__pendingSkip; window.__pendingSkip = null; spotifyControl(r0); } } catch (e) {} }, 300);
 function spotifyControl(role, v){
   try { ensureSilentLoop(); } catch (e) {}
   if (!isLogged() && !(localMode && (role === 'toggle' || role === 'togglePlay' || role === 'prev' || role === 'next' || role === 'seek'))) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return false; }
@@ -3491,6 +3491,7 @@ function startLocalSync(){
         if (nativeFile && localFile && nativeFile !== localFile) {
           window.__nativeAdoptedFile = nativeFile; window.__nativeAdoptedAt = Date.now();
           adoptNativeFile(nativeFile, pl, parseInt(p[1], 10) || 0, parseInt(p[2], 10) || 0);
+          try { publishNextLocalMirror(); } catch (e) {}
         }
         nativePaused = !pl;
         nativePos = parseInt(p[1], 10) || 0;
@@ -3813,22 +3814,26 @@ window.__localNativeReady = function(durMs, file){
   var ps = window.__seekToApplyOnReady || window.__pendingLocalSeek || 0;
   if (ps) { window.__seekToApplyOnReady = 0; window.__pendingLocalSeek = 0; try { if (localNativeOn && NativeBridge.seekLocalNative) NativeBridge.seekLocalNative(Math.round(ps)); else if (localAudio) localAudio.currentTime = ps / 1000; } catch (e) {} }
 };
-/* Espejo minimo de la siguiente pista para avance NATIVO al fin de tema
-   (con el WebContent dormido en Lock): se publica en cada play local. */
+/* Espejo de cola JSON para avance NATIVO al fin de tema y next/prev en Lock
+   (con el WebContent dormido): se publica en cada play local. Lista = cola
+   ordenada desde la actual (en shuffle, la bolsa ya resuelta por JS al
+   publicar: pickNextInQueue consume al pedir). */
 function publishNextLocalMirror(){
   try {
     if (!localFile || !(window.NativeBridge && NativeBridge.setNextLocal)) return;
-    var nextF = null, repTrack = (curRepeat === 'track');
-    if (!repTrack) {
-      refreshDownloads();
-      var qN = localQueueNames(), li2 = qN.indexOf(localFile);
-      if (li2 >= 0) nextF = localShuffle ? qN[pickNextInQueue(qN, localFile)] : (qN[li2 + 1] || (curRepeat === 'context' ? qN[0] : null));
+    var repTrack = (curRepeat === 'track'), repCtx = (curRepeat === 'context');
+    refreshDownloads();
+    var qN = localQueueNames(), li2 = qN.indexOf(localFile), list = [];
+    if (!repTrack && li2 >= 0) {
+      var ahead = [];
+      if (localShuffle) { var cur2 = localFile; for (var k2 = 0; k2 < 15; k2++) { var ni2 = pickNextInQueue(qN, cur2); if (ni2 < 0 || ni2 >= qN.length) break; cur2 = qN[ni2]; ahead.push(cur2); } }
+      else { ahead = qN.slice(li2 + 1, li2 + 16); if (repCtx && ahead.length < 15) ahead = ahead.concat(qN.slice(0, Math.max(0, 15 - ahead.length))); }
+      list = ahead.map(function(f){
+        var m = null; try { m = JSON.parse(localStorage.getItem('dlmeta:' + f) || 'null'); } catch (e) {}
+        return { f: f, t: (m && m.title) || f.replace(/\.[^.]+$/, ''), a: (m && m.artist) || '', c: (m && m.cover) || '', d: (m && m.dur) || 0 };
+      });
     }
-    /* Espejo completo (para el Lock sin JS): siguiente = archivo|titulo|artista|cover|durMs. */
-    var metaNext = null;
-    try { metaNext = nextF ? JSON.parse(localStorage.getItem('dlmeta:' + nextF) || 'null') : null; } catch (e) {}
-    var pack = nextF ? [nextF, (metaNext && metaNext.title) || nextF.replace(/\.[^.]+$/, ''), (metaNext && metaNext.artist) || '', (metaNext && metaNext.cover) || '', (metaNext && metaNext.dur) || 0].join('|') : '';
-    NativeBridge.setNextLocal(pack, repTrack ? '1' : '0');
+    NativeBridge.setNextLocal(JSON.stringify({ cur: localFile, rep: repTrack ? 1 : 0, ctx: repCtx ? 1 : 0, list: list }), '1');
   } catch (e) {}
 }
 function adoptNativeFile(fname, pl, posMs, durMs){
@@ -3895,7 +3900,7 @@ function pushMedia(){
     var hasNative = !!(window.NativeBridge && NativeBridge.setMediaInfo);
     var has = !!(M && M.title);
     /* A2: el elemento de silencio es el guardian del WebContent; si algo lo pauso, re-armarlo antes del dedupe. */
-    if (has) { try { clearTimeout(window.__silentOffT); if (M.playing && !window.__silentLoopEl) ensureSilentLoop(); else if (M.playing && window.__silentLoopEl && window.__silentLoopEl.paused) ensureSilentLoop(); probeTallArt(M.coverUrl); } catch (e) {} }
+    if (has) { try { clearTimeout(window.__silentOffT); if (M.playing && !window.__silentLoopEl && !document.hidden) ensureSilentLoop(); else if (M.playing && window.__silentLoopEl && window.__silentLoopEl.paused && !document.hidden) ensureSilentLoop(); probeTallArt(M.coverUrl); } catch (e) {} }
     var key = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + (M.playing ? '1' : '0') + '|' + mediaEpoch + '|' + Math.round((M.dur || 0) / 1000)) : '';
     var metaKey = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + tallSuffix() + '|' + (window.__tallVer || 0) + '|' + (M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl] ? 'T' : 'S')) : '';
     var metaChanged = metaKey !== (window.__lastMetaKey || '');
@@ -3940,8 +3945,12 @@ function pushMedia(){
     if (hasNative) { try { NativeBridge.setMediaInfo(M.title, M.artist || '', M.coverUrl || '', Math.round(M.dur || 0), M.playing ? 1 : 0, Math.round(now()), edge); } catch (e) {} }
   } catch (e) { lastMediaKey = ''; }
 }
-window.__mediaCommand = function(cmd){
+window.__seenCmd = window.__seenCmd || {};
+window.__mediaCommand = function(cmd, pressId){
   if (typeof cmd !== 'string' || !cmd) return;
+  /* Press-id: el watchdog puede encolar y el evaluate original despertar
+     despues; sin id, un next se ejecuta dos veces. */
+  if (pressId) { var tSeen = Date.now(); if (window.__seenCmd[pressId] && tSeen - window.__seenCmd[pressId] < 60000) return; window.__seenCmd[pressId] = tSeen; }
   if (cmd === 'togglePlayPause') { $('play').click(); }
   else if (cmd === 'play' || cmd === 'pause') {
     /* Reflejo inmediato en el Lock: mismo optimismo pending que el boton de

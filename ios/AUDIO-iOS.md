@@ -958,6 +958,43 @@ fase 2 de §17.3. El smart-crop «tonto»: la detección §13/§17 sigue
 sin matriz en dispositivo con esta build; el trabajo de
 convergencia de hash (prepareArtwork/JS) sí se aplicó en §18.
 
+## 20. Segunda revisión externa (Claude) verificada y aplicada
+
+Verificado contra el código: acierta en lo esencial. Aplicado con
+dos correcciones sobre su propuesta (el watchdog debe encolar,
+no solo diagnosticar; el espejo se publica en cada play cursado).
+En `mus-cambios.md` se añadió la nota de la clave de Innertube.
+
+- **Looper**: fuera el reintegro de 5 s con el SDK sonando (era el
+  bug original de §1). `setKeepAlive(false)` ya no apaga en
+  primer plano con título web y el off diferido pasa de 30 s a
+  10 min en background. Reintegro seguro SOLO con el SDK en pausa
+  (`setMediaInfo` !playing: arrancar no compite). `didEnterBackground`
+  no mata el looper con título web aunque `webPlaying` aún no se
+  haya puesto (carrera del bloqueo).
+- **Guardián JS**: `pushMedia` no lo crea con la página oculta
+  (el play sin gesto se deniega; se crea en el primer gesto/visible).
+- **Press-id**: UUID corto por pulsación extremo a extremo
+  (Swift genera, JS deduplica 60 s en `__seenCmd`). Cierra el
+  doble-next del watchdog (evaluate tardío + encolado).
+  `__pendingSkip` pasa a TTL 300 s (misma ventana que la cola
+  Swift; usa la hora de pulsación guardada, no la de ejecución).
+- **Espejo JSON de cola** (`setNextLocal`): `{cur,rep,ctx,list[]}`
+  con metadatos por pista (título con `|` ya no rompe nada).
+  `advanceNativeIfNeeded` consume la lista con historial nativo;
+  `next/prev` nativos en Lock/`handleRemoteCommand` y en el centro
+  clásico SOLO con fichero+espejo (online/DJ caen a JS como
+  siempre). `adoptNativeFile` re-publica el espejo al adoptar.
+- **`loadArtwork`** reconoce `http://127.0.0.1.../local/...`
+  (carga directa de `musDir`, sin URLSession contra sí mismo).
+- **`pushLocalState`** throttled a 2 s en background SOLO si solo
+  cambia la posición (play/pausa/fichero empujan al instante).
+- **Pendiente sin aplicar**: resume tras interrupción con el
+  WebContent suspendido sigue dependiendo de JS (encolado con
+  press-id; no se puede cubrir sin audio nativo online, que es la
+  opción 2/3 ya descartada por el usuario). Smart offline sigue
+  sin matriz en dispositivo.
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

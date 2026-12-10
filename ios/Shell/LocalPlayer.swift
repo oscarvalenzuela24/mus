@@ -48,7 +48,9 @@ final class LocalPlayer: NSObject {
     private var prefetching = Set<String>()
     private var nextLocalFile = ""
     private var nextLocalRepeatTrack = false
-    private var nextLocalMeta: (title: String, artist: String, cover: String, durMs: Double)?
+    private var nextLocalCtx = false
+    private var nextLocalList: [QueueMirror.MirrorTrack] = []
+    private var nativeHist: [String] = []
     private let artQueue = DispatchQueue(label: "mus.artclips", qos: .utility)
     private var keepAlivePlayer: AVQueuePlayer?
     private var keepAliveLooper: AVPlayerLooper?
@@ -383,32 +385,62 @@ final class LocalPlayer: NSObject {
         // La portada/pista se anuncia desde setMediaInfo (JS conoce título y artista).
     }
 
-    /// Espejo JS→Swift de la siguiente pista (publicado en cada play local):
-    /// si el WebContent esta dormido al terminar el tema, Swift avanza solo
-    /// (sin hueco de silencio hasta desbloquear). JS reconcilia al volver
+    /// Espejo JS→Swift de la cola (publicado en cada play local): si el
+    /// WebContent esta dormido al terminar el tema, Swift avanza solo por
+    /// la lista (fin de tema, next y prev nativos). JS reconcilia al volver
     /// por localState (el campo fichero manda).
-    /// pack = fichero|titulo|artista|cover|durMs (vacio = sin siguiente).
+    /// JSON: {"cur":fichero,"rep":0|1,"ctx":0|1,"list":[{f,t,a,c,d}...]}
+    struct MirrorTrack: Codable { let f: String; let t: String; let a: String; let c: String; let d: Double }
+    struct QueueMirror: Codable { let cur: String; let rep: Int; let ctx: Int; let list: [MirrorTrack] }
     func setNextLocal(file: String, repeatTrack: Bool) {
-        let parts = file.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-        nextLocalFile = parts.first ?? ""
-        nextLocalMeta = parts.count >= 5 ? (title: parts[1], artist: parts[2], cover: parts[3], durMs: Double(parts[4]) ?? 0) : nil
-        nextLocalRepeatTrack = repeatTrack
+        guard let data = file.data(using: .utf8),
+              let m = try? JSONDecoder().decode(QueueMirror.self, from: data) else {
+            nextLocalFile = ""; nextLocalRepeatTrack = repeatTrack; nextLocalList = []; nextLocalCtx = false; nativeHist = []
+            return
+        }
+        if m.cur != currentFile, !m.cur.isEmpty { nativeHist = [] }
+        nextLocalFile = m.list.first?.f ?? ""
+        nextLocalRepeatTrack = m.rep == 1
+        nextLocalCtx = m.ctx == 1
+        nextLocalList = Array(m.list.dropFirst())
+        if repeatTrack { nextLocalRepeatTrack = true }
+    }
+
+    private func playMirror(_ tr: MirrorTrack) {
+        title = tr.t; artist = tr.a; coverRef = tr.c; coverBase = nil
+        durationSec = tr.d > 0 ? tr.d / 1000 : 0
+        artworkImage = nil
+        loadArtwork(cover: tr.c)
+        play(fileName: tr.f)
+        publish()
     }
 
     private func advanceNativeIfNeeded(endedFile: String) {
-        let nf = nextLocalFile
         if nextLocalRepeatTrack, !endedFile.isEmpty {
             play(fileName: endedFile) // repite sin tocar el espejo (sigue siendo el mismo)
             return
         }
-        guard !nf.isEmpty, nf != endedFile else { return }
-        if let m = nextLocalMeta {
-            title = m.title; artist = m.artist; coverRef = m.cover; coverBase = nil
-            durationSec = m.durMs > 0 ? m.durMs / 1000 : 0
-            artworkImage = nil
-            loadArtwork(cover: m.cover)
-        }
-        play(fileName: nf)
+        guard let first = nextLocalList.first ?? (nextLocalFile.isEmpty ? nil : MirrorTrack(f: nextLocalFile, t: "", a: "", c: "", d: 0)),
+              first.f != endedFile else { return }
+        if !endedFile.isEmpty { nativeHist.append(endedFile); if nativeHist.count > 100 { nativeHist.removeFirst() } }
+        nextLocalList.removeFirst()
+        playMirror(first)
+    }
+
+    private func nativeNext() {
+        if nextLocalRepeatTrack, !currentFile.isEmpty { play(fileName: currentFile); return }
+        guard let first = nextLocalList.first else { return }
+        if !currentFile.isEmpty { nativeHist.append(currentFile); if nativeHist.count > 100 { nativeHist.removeFirst() } }
+        nextLocalList.removeFirst()
+        playMirror(first)
+    }
+
+    private func nativePrev() {
+        if !currentFile.isEmpty, elapsedNow() > 3 { seek(milliseconds: 0); return }
+        guard let prev = nativeHist.popLast() else { return }
+        // Sin metadatos del anterior en el espejo: JS reconcilia al despertar.
+        title = prev; artist = ""; coverRef = ""; coverBase = nil; durationSec = 0; artworkImage = nil
+        play(fileName: prev)
         publish()
     }
 
@@ -451,9 +483,13 @@ final class LocalPlayer: NSObject {
 
     /// Comandos del sistema: con fichero local se resuelven en nativo (el JS
     /// puede estar suspendido con la pantalla bloqueada); el resto va al JS.
+    /// next/prev nativos SOLO si hay espejo de cola (offline real); sin espejo
+    /// (online/DJ) caen a JS como siempre.
     func handleRemoteCommand(_ cmd: String) {
         if cmd == "play", !currentFile.isEmpty { resume(); return }
         if cmd == "pause", !currentFile.isEmpty { pause(); return }
+        if cmd == "next", !currentFile.isEmpty, !nextLocalList.isEmpty || nextLocalRepeatTrack { nativeNext(); return }
+        if cmd == "prev", !currentFile.isEmpty, !nativeHist.isEmpty || elapsedNow() > 3 { nativePrev(); return }
         if cmd.hasPrefix("seek:"), !currentFile.isEmpty { seek(milliseconds: Double(cmd.dropFirst(5)) ?? 0); return }
         onMediaCommand?(cmd)
     }
@@ -513,11 +549,15 @@ final class LocalPlayer: NSObject {
     }
 
     private var lastLocalPushAt: Date = .distantPast
+    private var lastPushedPlaying = false
+    private var lastPushedFile = ""
     private func pushLocalState() {
         // Formato que espera el JS (igual que Android): "playing|posMs|durMs|file" o "none".
-        // En background con el WebContent dormido, empujar cada 0,5 s despierta
-        // al proceso en vacio: throttle a 2 s (la posicion la interpola el sistema).
-        if UIApplication.shared.applicationState != .active, Date().timeIntervalSince(lastLocalPushAt) < 2 { return }
+        // Throttle en background SOLO si lo unico que cambia es la posicion:
+        // un cambio de play/pausa o de fichero debe empujarse al instante.
+        if UIApplication.shared.applicationState != .active, Date().timeIntervalSince(lastLocalPushAt) < 2,
+           isPlayingNow == lastPushedPlaying, currentFile == lastPushedFile { return }
+        lastPushedPlaying = isPlayingNow; lastPushedFile = currentFile
         lastLocalPushAt = Date()
         guard let item = player.currentItem else { onLocalState?("none"); return }
         let dur = durationSec > 0 ? durationSec : 0 // sin meta.dur no se publica la del item (~2x en m4a YouTube)
@@ -547,6 +587,11 @@ final class LocalPlayer: NSObject {
         if playing { requestPrimary27(force: true) }
         if !title.isEmpty { ensureKeepAlivePlayer() }
         setKeepAlive(playing && currentFile.isEmpty)
+        // Reintegro seguro del looper: con el SDK en PAUSA no hay nada que
+        // interrumpir; si quedo pagado (off largo), arrancarlo aqui es gratis.
+        if !playing, currentFile.isEmpty, !title.isEmpty, keepAlivePlayer?.timeControlStatus != .playing {
+            keepAlivePlayer?.play()
+        }
     }
 
     /// Crea el looper silencioso una vez (en primer plano, al primer titulo):
@@ -579,33 +624,32 @@ final class LocalPlayer: NSObject {
             ensureKeepAlivePlayer()
             if webPlaying && keepAlivePlayer?.timeControlStatus != .playing {
                 // No REINICIAR el looper mientras suena el SDK (ni al bloquear):
-                // arrancarlo tras una pausa interrumpe a WebKit (pausa a ~1 s,
-                // tambien al bloquear). Pre-arrancado en init: si sigue sonando,
-                // play() es no-op; si WebKit lo pauso al sonar, no se reinicia.
-                // PERO si lleva apagado >=5 s (el off diferido de 30 s tras una
-                // pausa larga lo paro), sin guardian el proceso muere en
-                // background: reintegro DIFERIDO 5 s (cuando el SDK ya habra
-                // re-asentado su sesion; el arranque tardio no interrumpe).
-                let offAt = Date()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                    guard let self, self.keepAliveActive, self.webPlaying,
-                          self.currentFile.isEmpty,
-                          self.keepAlivePlayer?.timeControlStatus != .playing,
-                          Date().timeIntervalSince(offAt) >= 4 else { return }
-                    self.keepAlivePlayer?.pause()
-                    self.keepAlivePlayer?.play()
-                }
+                // arrancarlo tras una pausa interrumpe a WebKit (pausa a ~1 s).
+                // Pre-arrancado en init: si sigue sonando, play() es no-op.
+                // Si WebKit lo pauso al sonar, NO se reinicia aqui: el unico
+                // reintegro seguro es con el SDK en pausa (ver setMediaInfo:
+                // ahi arrancarlo no compite con nadie) o volviendo a primer
+                // plano (willEnterForeground/didBecomeActive llaman aqui con
+                // webPlaying aun true pero la app ya activa: el play() de la
+                // rama else de abajo si aplica al volver, porque ese camino
+                // llega con webPlaying recomputado por setMediaInfo).
             } else {
                 keepAlivePlayer?.play()
             }
         } else if was {
-            // Solo al pasar de sonar a pausa; estados repetidos no reprograman.
+            // Apagado solo tras 10 min en pausa (y nunca en primer plano si
+            // hay titulo web: un WAV mudo en bucle cuesta ~nada y evita que
+            // el proceso muera en background al reanudar tras una pausa larga).
+            if UIApplication.shared.applicationState == .active {
+                keepAlivePlayer?.pause()
+                return
+            }
             let off = DispatchWorkItem { [weak self] in
                 guard let self, !self.keepAliveActive else { return }
                 self.keepAlivePlayer?.pause()
             }
             keepAliveOff = off
-            DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: off)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 600, execute: off)
         }
     }
 
@@ -831,10 +875,11 @@ final class LocalPlayer: NSObject {
         artworkImage = nil
         pruneArtworkCache(keeping: artHash())
         if cover.isEmpty { publish(); return }
-        // cover puede ser URL remota (Spotify) o nombre local ya descargado.
-        if cover.hasPrefix("musapp://") {
-            if let u = URL(string: cover), u.path.hasPrefix("/local/"),
-               let name = MusSchemeHandler.safeName(String(u.path.dropFirst("/local/".count))),
+        // cover puede ser URL remota (Spotify), musapp:// o http://127.0.0.1/local/... (descargas)
+        if cover.hasPrefix("musapp://") || (cover.hasPrefix("http://127.0.0.1") && cover.contains("/local/")) {
+            let pathPart = cover.hasPrefix("musapp://") ? (URL(string: cover)?.path ?? "") : (URL(string: cover)?.path ?? cover)
+            if pathPart.hasPrefix("/local/"),
+               let name = MusSchemeHandler.safeName(String(pathPart.dropFirst("/local/".count))),
                let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(name).path) {
                 artworkImage = img; publish(); ensureAnimatedClips(); return
             }
@@ -1060,8 +1105,8 @@ final class LocalPlayer: NSObject {
         }
         center.playCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("play"); return .success }
         center.pauseCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("pause"); return .success }
-        center.nextTrackCommand.addTarget { [weak self] _ in self?.onMediaCommand?("next"); return .success }
-        center.previousTrackCommand.addTarget { [weak self] _ in self?.onMediaCommand?("prev"); return .success }
+        center.nextTrackCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("next"); return .success }
+        center.previousTrackCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("prev"); return .success }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
             if let e = event as? MPChangePlaybackPositionCommandEvent {
                 if let self, !self.currentFile.isEmpty { self.seek(milliseconds: e.positionTime * 1000) }

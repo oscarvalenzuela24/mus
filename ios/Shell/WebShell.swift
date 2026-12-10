@@ -513,7 +513,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var migrationScript: WKUserScript?
     private var migrationPending = false
     private var pendingCache: [String: String] = [:]
-    private var pendingMediaCmds: [(String, Date)] = []
+    private var pendingMediaCmds: [(String, Date, String)] = []
     private var pendingLocalEnded = false
     private var pendingEndedFile = ""
     private var pendingLocalError: (String, String)?
@@ -543,9 +543,9 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    private func enqueueMediaCmd(_ cmd: String, at: Date = Date()) {
+    private func enqueueMediaCmd(_ cmd: String, at: Date = Date(), pressId: String = "") {
         if cmd.hasPrefix("seek:") { pendingMediaCmds.removeAll { $0.0.hasPrefix("seek:") } }
-        pendingMediaCmds.append((cmd, at))
+        pendingMediaCmds.append((cmd, at, pressId))
         if pendingMediaCmds.count > 8 { pendingMediaCmds.removeFirst(pendingMediaCmds.count - 8) }
     }
 
@@ -562,38 +562,41 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         let fresh = pendingMediaCmds.filter { now.timeIntervalSince($0.1) < cmdTTL($0.0) }
         pendingMediaCmds = []
         var last: String? = nil
-        for (cmd, _) in fresh {
+        for (cmd, _, pid) in fresh {
             if (cmd == "play" || cmd == "pause"), cmd == last { continue }
             last = cmd
-            execMediaCommand(cmd)
+            execMediaCommand(cmd, pressId: pid)
         }
     }
 
-    private func execMediaCommand(_ cmd: String) {
+    private func execMediaCommand(_ cmd: String, pressId: String = "") {
         // Online el comando se ejecuta en JS. Se intenta TAMBIEN en segundo
         // plano (Lock Screen): si el WebContent esta vivo, se ejecuta al
         // momento; si esta suspendido, evaluate responde error y el comando
         // se encola (FIFO, coalesciendo seeks) para el regreso a primer plano.
         // (Antes se encolaba sin intentar en bg: los controles del Lock no
         // servian nunca, solo se aplicaban al desbloquear la app.)
-        let js = "window.__mediaCommand ? window.__mediaCommand(\(jsQuote(cmd))) : (() => { throw new Error('no-handler') })()"
+        // Press-id extremo a extremo: watchdog + evaluate tardio no duplican.
+        let pid = pressId.isEmpty ? String(UUID().uuidString.prefix(8)) : pressId
+        let js = "window.__mediaCommand ? window.__mediaCommand(\(jsQuote(cmd)), '\(pid)') : (() => { throw new Error('no-handler') })()"
         DispatchQueue.main.async { [weak self] in
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             var answered = false
             self?.webView.evaluateJavaScript(js) { [weak self] _, error in
                 answered = true
                 guard let self, error != nil else { return }
-                self.enqueueMediaCmd(cmd)
+                self.enqueueMediaCmd(cmd, pressId: pid)
                 if UIApplication.shared.applicationState == .active {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
                 }
             }
             // Watchdog 2 s: con el WebContent suspendido el callback puede no
             // volver nunca (ni exito ni error) y el toque se perderia: encolar
-            // una sola vez en ese caso (B9).
+            // una sola vez en ese caso (B9). El press-id deduplica si el
+            // evaluate original despierta despues.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self, !answered else { return }
-                self.enqueueMediaCmd(cmd)
+                self.enqueueMediaCmd(cmd, pressId: pid)
                 if UIApplication.shared.applicationState == .active {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
                 }
