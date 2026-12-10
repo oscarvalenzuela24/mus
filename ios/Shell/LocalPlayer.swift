@@ -678,10 +678,10 @@ final class LocalPlayer: NSObject {
         let sq = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
         let tall = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
-        let tjSig = ((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.size] as? NSNumber)?.intValue ?? 0) + Int(((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))
-        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(tjSig)-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v6b" : "v6a")"
         let fb = artFullBleed
         let tjURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_tall\(fb ? "B7" : "A7").jpg")
+        let tjSig = ((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.size] as? NSNumber)?.intValue ?? 0) + Int(((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))
+        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(tjSig)-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v6b" : "v6a")"
         if !t.isEmpty && t != lastPrimaryTitle { primaryConfirmed = false }
         Task { @MainActor in
             m.title = t; m.artist = a; m.durationSec = dur; m.elapsedSec = el; m.timestamp = tsNow
@@ -982,7 +982,7 @@ final class LocalPlayer: NSObject {
         let clipName = variant == "3x4" ? tallClipName(hash) : "art-\(hash)_1x1v3.mp4"
         let videoURL = MusSchemeHandler.musDir.appendingPathComponent(clipName)
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: videoURL.path) else { return nil }
-        let tjPath = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(fb ? "B7" : "A7").jpg").path
+        let tjPath = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B7" : "A7").jpg").path
         let tjSig = ((try? FileManager.default.attributesOfItem(atPath: tjPath)[.size] as? NSNumber)?.intValue ?? 0) + Int(((try? FileManager.default.attributesOfItem(atPath: tjPath)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))
         let id = "mus-\(hash)-\(variant)-\((attrs[.size] as? NSNumber)?.intValue ?? 0)-\(Int((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))-\(tjSig)"
         if let hit = animCache[id] as? MPMediaItemAnimatedArtwork { return hit }
