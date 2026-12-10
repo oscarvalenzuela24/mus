@@ -382,10 +382,6 @@ final class LocalPlayer: NSObject {
         // La portada/pista se anuncia desde setMediaInfo (JS conoce título y artista).
     }
 
-    /// Observers de fin/fallo de un item local. Se vuelve a registrar al
-    /// restaurar el item tras mediaServicesWereLost (los observers viejos
-    /// quedaban ligados al item descartado y el fin de pista se perdia).
-    private func registerLocalItemObservers(_ item: AVPlayerItem) {
     /// Espejo JS→Swift de la siguiente pista (publicado en cada play local):
     /// si el WebContent esta dormido al terminar el tema, Swift avanza solo
     /// (sin hueco de silencio hasta desbloquear). JS reconcilia al volver
@@ -405,6 +401,9 @@ final class LocalPlayer: NSObject {
         play(fileName: nf)
     }
 
+    /// Observers de fin/fallo de un item local. Se vuelve a registrar al
+    /// restaurar el item tras mediaServicesWereLost (los observers viejos
+    /// quedaban ligados al item descartado y el fin de pista se perdia).
     private func registerLocalItemObservers(_ item: AVPlayerItem) {
         // Fin de pista -> el JS avanza a la siguiente (advanceAfterLocalEnded).
         let endedToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
