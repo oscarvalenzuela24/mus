@@ -3,6 +3,101 @@
 > Si vuelve un fallo de reproducción, empieza por aquí: síntoma → causa raíz →
 > corrección (commit) → qué NO revertir. Al final, cómo diagnosticar en el iPhone.
 
+## 0. Estado completo (resumen de todo, actualizado a `1de9cb9`)
+
+**Qué es mus**: reproductor Spotify Premium propio para iOS (web en
+WKWebView servida desde `http://127.0.0.1:8787`, shell Swift). Objetivo:
+sin crashes, audio online/offline estable en primer plano y bloqueo,
+Lock Screen inmersiva y bien comunicada, portadas extendidas de calidad
+(modo A entera / modo B pantalla completa inteligente), playlists estilo
+Spotify con descarga agrupada y uso offline. Alcance: solo iOS
+(iPhone 16e, iOS 27.2.1, UDID `00008140-000659290102801C`).
+
+**IPA vigente**: `~/Descargas/mus-unsigned.ipa` (771 KB, sha256
+`800fbce4…`, commit `1de9cb9`, CI `xcode-27` verde). Respaldos:
+`mus-unsigned-4059-actual.ipa` (pre-experimento, sha `405993b7…`),
+`mus-unsigned-preofflinefix.ipa`, `mus-unsigned-planB-funciona.ipa`.
+Snapshot de código completo: `~/Descargas/mus-ios-completo.md`
+(regenerar tras cada commit; script `/tmp/opencode/gen_snapshot.py`).
+
+**Verificado en dispositivo** (builds `8e6695f`/`209f492`):
+
+- Sin el crash «suena 1 s y se pausa» (§1) y audio en bloqueo online
+  con controles del Lock funcionando (§2).
+- Pintura de título/artista/álbum/duración en el Lock online vía
+  metadata JS; la sesión clásica y el centro por defecto no pintan
+  en iOS 27 (§3).
+- Modo de portada A/B elegible en la app y persistido; detección
+  «brutal» en general según el usuario, con fallos en álbumes
+  concretos (§7–§10).
+- Playlists completas estilo Spotify; descarga agrupada por playlist
+  (`dlmeta.pl`+`ord`); local-primero (con internet suenan las copias
+  descargadas, salvo en sesión DJ); cola local por grupo offline (§6–§7).
+- Lock online sin saltar a «Spotify Embedded Player» tras pausa,
+  seek o cambio, con la carátula visible (fix de arbitraje WebKit +
+  metadata sin churn) — incorporado en `2fd8a45`, visto por el usuario.
+- Botones del Lock online: **prev/next** (los ±15 s se anulan a
+  propósito; en iOS desplazan a los de salto) — decreto del usuario (§11).
+- Offline: duraciones correctas (manda `meta.dur`) y extensión sin
+  fantasma de texto ni hueco negro (§10).
+
+**Aplicado y SIN probar aún por el usuario** (IPA `1de9cb9`, §12):
+
+- Tall JPEG generable en background con renderer software; poda que
+  protege lo precargado; sondeo del tall con backoff corto; posición
+  fresca al bloquear; poll bloqueado 12 s.
+- Aleatorio: historial de escucha para «anterior» en local; toggle
+  online optimista con reintento tras 404.
+- Hub pulido (solo CSS).
+- **Regresión de reconocimiento reportada** (ver §13): el usuario aún no
+  ha probado esta IPA, pero el reconocimiento empeoró respecto a la
+  build `8e6695f` (la del «brutal»). Sospechosos ordenados en §13;
+  ninguno corregido todavía a propósito, para no mezclar versiones
+  sin su prueba.
+
+**Decisiones de arquitectura que NO se revierten:**
+
+- Origen seguro `http://127.0.0.1:8787` + migración única desde
+  `musapp://`; sin contexto seguro no hay MediaSession/EME fiables.
+- Online NO se reclama primacía nativa (ni `ApplicationPrimary` ni
+  `SystemPrimary`): la sesión que pinta/controla online es la WebKit
+  de la página principal; reclamarla pausa el audio al bloquear
+  (medido). El experimento `00b25a1` quedó revertido (`7c020a5`).
+- Extendido **animado** online: imposible sin romper el audio en
+  bloqueo (exigiría `SystemPrimary`, que expulsa a WebKit). Online =
+  estático (JPEG tall); animado solo para ficheros locales.
+- Guardianes de fondo: elemento de silencio JS en la página
+  (grande-invisible, gana el arbitraje WebKit) + looper `AVPlayer`
+  pre-arrancado en `init` que **nunca** se reinicia mientras suena web.
+- DJ anclado a Spotify: nunca YouTube en sesión DJ; letra en todas
+  las canciones del DJ; sin karaoke (lag).
+- Duración local: manda el metadato Spotify (`meta.dur`); el
+  `item.duration` de AVFoundation (~2× en m4a de YouTube) solo como
+  fallback sin metadato.
+
+**Pendiente (sin aplicar):**
+
+- Instalación sin caducidad de 7 días (LiveContainer/SideStore/
+  AltStore con cuenta nueva): login de SideStore bloqueado upstream
+  (anisette 404/503) y cuenta principal con `-20970`.
+- Registro §5: bandera DJ de sesión explícita (B4), rescates por
+  observación con guardas de frescura (B5), secuencia de fuentes de
+  estado completa (B6, mitigada), limpieza por etapas de la sesión
+  clásica del 27 y del looper nativo para web (B1/F3/F9),
+  idempotencia por press-id en comandos (A6 parcial).
+- Clave pública Innertube en código/historial: restringirla/rotarla
+  es acción del usuario en Google Cloud.
+
+**Bloqueado:** extendido animado online (por diseño del sistema);
+runner `xcode-27` intermitente (reintentar `gh run rerun <id>
+--failed`); instalación sin caducidad semanal (acción del usuario).
+
+**Diagnóstico en el iPhone:** 5 toques sobre la carátula → panel dbg
+inferior (eventos SDK); líneas «Último error SDK» / «Now Playing iOS»
+(`primaria=`, `web=`, `keep=`, `cs=`) en el panel de dispositivos.
+Comandos: `./scripts/sync-web.sh` tras editar `index.html`;
+`./scripts/verify.sh all`.
+
 ## 1. “Suena ~1 segundo y se pausa; al despausar no se escucha” (primer plano)
 
 **Estado: CORREGIDO y verificado en el iPhone (commit `c5a2b72`).**
@@ -691,3 +786,71 @@ correcciones, sin tocar la propiedad de sesiones verificada:
   elevación, barra de progreso con el color de la portada, tabs con
   `gap` y salto de línea en pantallas estrechas, y aire al final del
   scroll. Solo CSS: sin cambios de foco ni de estructura.
+
+## 13. Regresión de reconocimiento reportada (sin probar la IPA `1de9cb9`)
+
+**Reporte del usuario**: aún no ha probado la IPA `800fbce4…`
+(`1de9cb9`), pero el reconocimiento (recorte B / extensión A) empeoró
+respecto a la build `8e6695f` — la que describió como «brutal» con
+fallos solo en álbumes concretos («Type Shit», §10/§11). Nada de esta
+sección está corregido todavía: primero su prueba; mezclar un fix de
+detección con la IPA sin probar haría indistinguibles los resultados.
+
+### Sospechosos, en orden
+
+1. **§11 — puerta de retención ≥85 % + cajas crudas sin expandir**
+   (`ArtworkVideo.swift` `smartCrop`). La penalización pasó a
+   proporcional sobre cajas *crudas* (caras/texto/cuerpos sin el
+   margen de antes) y se exige retener ≥85 % del ancho total de esas
+   cajas. Con varias cajas (p. ej. texto + dos caras + cuerpos), es
+   fácil no llegar: el recorte se descarta y cae a modo A (entera) en
+   casos que antes recortaba bien. Síntoma esperado: **más caídas a
+   entera** en B, no recortes torcidos.
+2. **§11 — peso de saliency escalado por su máximo**. Antes la
+   saliency normalizada mandaba siempre con 0,65; ahora
+   `vw = 0.65·min(1, heatMax/0.3)` y con `heatMax < 0.08` se ignora
+   del todo. En retratos oscuros (saliency plana) manda el gradiente:
+   centros descentrados y texto a los lados se pierden más que antes.
+3. **`1de9cb9` — tall JPEG en background para el modo B**. Al generar
+   el JPEG bloqueado se usa renderer software y, en background, el
+   smart-crop **no corre Vision** (solo gradiente). La decisión ya no
+   se memoiza (bien), pero el *fichero* JPEG sí se escribe con ese
+   recorte pobre… y `ensureTallJpeg` ve que el fichero existe y **no
+   lo regenera nunca** en primer plano. Resultado: cualquier tema
+   cuyo tall se generó bloqueando (el caso típico: play y bloqueo) se
+   queda para siempre con el recorte sin-Vision en el Lock online.
+   Los clips offline sí difieren (se posponen en background), así que
+   la regresión debería verse **online y en modo B**, no offline.
+4. **§11 — tendencia extrapolada / rampas** (`extendedTall`): solo
+   afecta a la *extensión* del modo A en cielos suaves, no a la
+   detección. Si lo que empeoró es la costura en cielos, mirar aquí;
+   si es el encuadre, mirar 1–3.
+
+### Cómo distinguir (con la prueba de `1de9cb9`)
+
+- ¿Empeora solo **online en B** y mejora al desbloquear/reabrir la
+  misma canción? → sospechoso 3 (tall fijado en background).
+- ¿Empeora igual online que offline, y en B caen a entera portadas
+  que antes recortaba? → sospechoso 1.
+- ¿Retratos oscuros descentrados peor, pero grupos/texto igual? → 2.
+- ¿Solo la costura en cielos del modo A? → 4.
+
+### Fixes candidatos (ordenados, sin aplicar)
+
+1. [3] En background, no escribir el JPEG tall en modo B (esperar al
+   primer plano), o regenerarlo al volver si se generó sin Vision.
+   Modo A puede seguir generándose en background (la extensión es
+   CPU pura, no usa Vision). Riesgo bajo.
+2. [1] Suavizar la puerta: retención ≥0.75 en vez de ≥0.85, o que la
+   retención solo bloquee si además `lostBest` es alto. Riesgo bajo;
+   validar con los álbumes conocidos.
+3. [2] Subir el suelo de `heatMax` (0.08→0.04) o dar peso mínimo 0.3
+   a la saliency cuando hay cajas de caras/texto. Riesgo bajo-medio.
+4. [1+2] Si la prueba confirma caída masiva a entera: revertir la
+   puerta de retención y restaurar peso fijo 0.65, manteniendo la
+   penalización proporcional (que era lo bueno de §11).
+
+**Matriz de validación**: «Type Shit», «STARBOY», «Out of Time»,
+«Adore You» + 2–3 que antes recortaran bien en B, probando online
+bloqueando al instante y offline. Sin esa matriz no se toca la
+detección (es lo más delicado del proyecto, ver §7–§9).
