@@ -1076,6 +1076,47 @@ si con la build anterior la cuadrada llegaba y el tall no, es la
 selección de WebKit — §14c). Auto-descarga de siguientes pistas
 online para pasar a local: opción grande, no sin tu OK explícito.
 
+## 23. Tercera revisión de Claude (6 puntos) verificada y aplicada
+
+Verificado en código real: acierta en 1, 2, 3, 5 y 6; el 4 queda
+adaptado (no destruir/recrear el guardián, ver abajo). El usuario
+pidió además «no A/B, algo que se adapte»: eso es el modo B
+inteligente (§8/§9: recorte por importancia con fallback a entera
+cuando ninguna ventana conserva lo esencial) — sigue estático por
+decisión del usuario; la adaptación es la decisión recorte-o-
+entera por portada, no un tercer modo.
+
+1. **Nombres en un solo sitio**: `tallJpegName(hash)` es el único
+   que construye `art-<hash>_tallA7/B7.jpg` (6 usos sustituidos,
+   incluido el chequeo `.nv` que tenía un `_ = d` huérfano) y JS
+   usa `tallSuffix()` A7/B7 (ya estaba). El barrido `artClipsV19`
+   borra además `_tallA7/_tallB7` NO: esos son los vigentes; borra
+   v6/B6/A6/clips v6/v7-previos y `.nv` (la primera ejecución
+   rehecha con la composición nueva queda fijada por nombre A7/B7;
+   para forzar rehecho puntual está el botón de abajo).
+2. **`Lb`**: se calcula desde `stretched` (sin motion blur) y la
+   condición pasa a `>= bytesPerRow*height` (admite padding). El
+   bloque de esquinas igual (`>=`), leyendo con `bytesPerRow`.
+3. **`userWantsPlaying=false`** en: `stop()`, fin de cola sin
+   siguiente, interrupción `.began`, desconexión de auriculares.
+   (El comando remoto `pause` ya lo hacía vía `pause()`.)
+4. **Guardián al salir de local**: NO se destruye el elemento en
+   `enterLocalMode` (solo se pausa, como estaba); `ensureSilentLoop`
+   recarga la fuente si `!a.src` (defensivo). Destruirlo y
+   recrearlo reintroduce el riesgo de candidatura que §14c cerró.
+5. **`pushMedia()` temprano**: se mueve justo tras actualizar `M`
+   (después de `setTxt/setPlay`), solo si `!same`. Antes de este
+   ajuste estaba al entrar al bloque `!same` (misma posición, tras
+   `M=m`): no había doble asignación; se deja explícito.
+6. **Botón «Regenerar portadas»** en Dispositivos (iOS): borra
+   todo `art-*` y fuerza tall/clips de la pista actual en primer
+   plano — comparación limpia sin depender de caches viejas.
+
+Nota de prueba: con esta build la primera ejecución regenera
+clips/tall v7 (calienta el equipo); no mezclar con la prueba de
+pausa offline. Respaldo previo sugerido por Claude:
+`mus-unsigned-9b25.ipa` (§22 quedó como anterior inmediata).
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

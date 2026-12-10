@@ -1493,8 +1493,10 @@ function onState(s){
     if (!backwards) { base = m.pos; at = performance.now(); mediaEpoch++; }
   }
   setTxt(E.title, m.title); setTxt(E.artist, [m.artist, m.album].filter(Boolean).join(' — ')); setPlay();
+  /* M ya actualizada arriba: publicar YA (titulo/carátula junto al cambio),
+     antes de lyrics/paleta; pushMedia deduplica, no hay doble asignacion. */
+  if (!same) { try { pushMedia(); } catch (e) {} }
   if (!same) {
-    try { pushMedia(); } catch (e) {}
     if (mode !== 'lyr') setMode('lyr');
     const meta = $('meta'); meta.classList.remove('fade'); void meta.offsetWidth; meta.classList.add('fade');
     E.fill.style.transition = 'none'; E.fill.style.transform = 'scaleX(0)'; void E.fill.offsetWidth; E.fill.style.transition = '';
@@ -2257,6 +2259,7 @@ function ensureSilentLoop(){
         } catch (e) {}
       });
     }
+    if (!a.src) { a.src = ORIGIN + '/local/keepalive.wav'; } /* si algun dia se destruye al salir de local, recargar la fuente */
     if (a.paused) { var pr = a.play(); if (pr && pr.catch) pr.catch(function(){}); }
   } catch (e) {}
 }
@@ -3520,7 +3523,8 @@ async function enterLocalMode(fname, wasPlaying){
   var disp = fname.replace(/\.[^.]+$/, ''), parts = disp.split(' - '), art = parts.length > 1 ? parts[0] : '', ttl = parts.length > 1 ? parts.slice(1).join(' - ') : disp;
   if (meta && meta.title) { ttl = meta.title; art = meta.artist || art; }
   var t = { name: ttl, artists: art ? [{ name: art }] : [], duration_ms: (meta && meta.dur) || 0, album: { images: meta && meta.cover ? [{ url: meta.cover }] : [] }, id: (meta && meta.spid) || '' };
-  try { if (window.__silentLoopEl && !window.__silentLoopEl.paused) window.__silentLoopEl.pause(); } catch (e) {}
+  /* Al entrar en local NO se destruye el elemento (solo pausa): al volver a
+     online, ensureSilentLoop lo reanuda con la misma fuente sin recargar. */
   window.__localEnteredAt = Date.now();
   if (!window.__localGroup) { var ng0 = (meta && meta.pl) || null; if (ng0) { window.__localGroup = ng0; window.__dlBag = null; } }
   setPanelOpen(false); /* publicar ya: el audio no espera a la letra */
@@ -4052,6 +4056,7 @@ async function renderDevices(){
   }
   if (!window.__musIOS) body.appendChild(panelRow({ name: 'Actualizar WebView / Chrome', sub: 'Si es muy viejo, actualízalo en Play Store y reabre mus', onclick: function(){ openWebViewUpdate(); } }));
   body.appendChild(panelRow({ name: 'Desconectar Spotify', sub: 'Para volver a entrar con permisos de playlists', onclick: function(){ logoutSpotify(); } }));
+  if (window.__musIOS) body.appendChild(panelRow({ name: 'Regenerar portadas', sub: 'Borra la caché de arte y la rehecha (para probar la composición limpia)', onclick: function(){ try { if (NativeBridge.regenArtwork) NativeBridge.regenArtwork(); toast('Regenerando portadas…', 3000); } catch (e) {} } }));
   var vol = document.createElement('div');
   vol.className = 'volrow'; vol.id = 'volBar'; vol.setAttribute('data-nav', 'vol'); vol.setAttribute('tabindex', '0');
   vol.setAttribute('role', 'slider'); vol.setAttribute('aria-label', 'Volumen');

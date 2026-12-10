@@ -727,7 +727,7 @@ enum ArtworkComposer {
         // altura (mask 0 en la costura -> 1 arriba), nunca toca la costura.
         if !neutral, let mTop = rampMask(width: W, height: bandH, from: 0.55, to: 1) {
             let sd = stretchedSmooth
-            if let sdData = sd.dataProvider?.data as CFData?, CFDataGetLength(sdData) == sd.width * sd.height * 4 {
+            if let sdData = sd.dataProvider?.data as CFData?, CFDataGetLength(sdData) >= sd.bytesPerRow * sd.height {
                 let bp = CFDataGetBytePtr(sdData)!
                 let corner = max(8, sd.width / 8); let rowsC = max(4, sd.height / 8)
                 var cr = 0.0, cg2 = 0.0, cb = 0.0, cn = 0
@@ -770,7 +770,9 @@ enum ArtworkComposer {
         // Luminancia de la banda ya construida (cuarto superior): paleta y
         // oscurecido ADAPTATIVOS (en cielo claro el 0.40 fijo dejaba ~3:1).
         var Lb = 110.0
-        if let bd = stretched.dataProvider?.data as CFData?, CFDataGetLength(bd) == stretched.width * stretched.height * 4 {
+        // Desde `stretched` (sin motion blur, bytesPerRow propio sin padding
+        // sorpresa) y comparando contra bytesPerRow*height.
+        if let bd = stretched.dataProvider?.data as CFData?, CFDataGetLength(bd) >= stretched.bytesPerRow * stretched.height {
             let bp = CFDataGetBytePtr(bd)!
             let qTop = max(1, stretched.height / 4)
             var s = 0.0, n = 0

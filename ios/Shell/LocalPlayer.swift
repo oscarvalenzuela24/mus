@@ -75,6 +75,26 @@ final class LocalPlayer: NSObject {
     /// y offline = mismo hash; antes duplicaba caches y regeneraba).
     func artHash() -> String { Self.stableHash(coverBase ?? coverRef) }
 
+    /// Boton de regeneracion (diagnostico): borra todo art-* y fuerza el
+    /// rehecho de tall/clips de la pista actual en primer plano.
+    func regenArtworkCache() {
+        let fm = FileManager.default
+        if let names = try? fm.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path) {
+            for name in names where name.hasPrefix("art-") {
+                try? fm.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
+            }
+        }
+        generatingHashes.removeAll(); tallJpegHashes.removeAll(); animCache.removeAll()
+        if artworkImage != nil { ensureTallJpeg(); ensureAnimatedClips() }
+        publish()
+    }
+
+    /// UNICO sitio con el nombre del JPEG tall (A7/B7): todos los que lo
+    /// escriben o leen pasan por aqui (ensureTallJpeg, syncModel27,
+    /// animatedArtwork/preview, chequeo .nv). Si un sitio queda con el
+    /// nombre viejo, falla en silencio (caché servida para siempre).
+    func tallJpegName(_ hash: String) -> String { "art-\(hash)_tall\(artFullBleed ? "B7" : "A7").jpg" }
+
     static func stableHash(_ s: String) -> String {
         var h: UInt64 = 5381
         for b in s.utf8 { h = ((h << 5) &+ h) &+ UInt64(b) }
@@ -188,8 +208,7 @@ final class LocalPlayer: NSObject {
             if self.artworkImage != nil { self.ensureTallJpeg(); self.ensureAnimatedClips() } // completar lo diferido en background (incl. tall B marcado .nv)
             if self.artFullBleed, !self.coverRef.isEmpty {
                 let h = self.artHash()
-                let d = MusSchemeHandler.musDir.appendingPathComponent("art-\(h)_tallB7.jpg")
-                _ = d
+                let d = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(h))
                 let nv = d.deletingPathExtension().appendingPathExtension("nv")
                 if FileManager.default.fileExists(atPath: nv.path) {
                     try? FileManager.default.removeItem(at: d)
@@ -222,6 +241,7 @@ final class LocalPlayer: NSObject {
                 if !self.interruptionActive {
                     self.wasPlayingBeforeInterruption = self.currentFile.isEmpty ? self.webPlaying : self.isPlayingNow
                     self.interruptionActive = true
+                    self.userWantsPlaying = false // interrupcion: no reanudar al desbloquear por nuestra cuenta
                 }
                 if !self.currentFile.isEmpty && self.isPlayingNow { self.player.pause(); self.markPlaying(false) }
                 else if self.currentFile.isEmpty && self.webPlaying { self.markPlaying(false) }
@@ -256,6 +276,7 @@ final class LocalPlayer: NSObject {
                   let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
                   reason == .oldDeviceUnavailable else { return }
+            self.userWantsPlaying = false // auriculares fuera: no reanudar al desbloquear
             if self.currentFile.isEmpty {
                 if self.webPlaying || self.keepAliveActive { self.onMediaCommand?("pause"); self.markPlaying(false); self.setKeepAlive(false) }
             } else if self.isPlayingNow {
@@ -432,6 +453,7 @@ final class LocalPlayer: NSObject {
             // Lista agotada: con repeat-context se re-publica desde el espejo
             // original guardado? No: el espejo ya se consumio; sin JS no hay
             // vuelta al inicio (JS reconcilia al despertar y re-publica).
+            userWantsPlaying = false // fin de cola: no reanudar nada al desbloquear
             return
         }
         if !endedFile.isEmpty { nativeHist.append(endedFile); if nativeHist.count > 100 { nativeHist.removeFirst() } }
@@ -538,6 +560,8 @@ final class LocalPlayer: NSObject {
     func stop() {
         wasPlayingBeforeInterruption = false
         interruptionActive = false
+        userWantsPlaying = false
+        nextLocalList = []; nextLocalFile = ""; nativeHist = []
         setKeepAlive(false)
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -773,7 +797,7 @@ final class LocalPlayer: NSObject {
         let tall = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
         let fb = artFullBleed
-        let tjURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_tall\(fb ? "B7" : "A7").jpg")
+        let tjURL = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hashNow))
         let tjSig = ((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.size] as? NSNumber)?.intValue ?? 0) + Int(((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))
         let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(tjSig)-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v6b" : "v6a")"
         if !t.isEmpty && t != lastPrimaryTitle { primaryConfirmed = false }
@@ -947,7 +971,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func ensureTallJpeg(image img: UIImage, hash: String) {
-        let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B7" : "A7").jpg")
+        let dest = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hash))
         let nvMarker = dest.deletingPathExtension().appendingPathExtension("nv")
         if FileManager.default.fileExists(atPath: dest.path), !FileManager.default.fileExists(atPath: nvMarker.path) { return }
         let fk = "\(hash)|\(artFullBleed ? "b" : "a")"
@@ -1077,7 +1101,7 @@ final class LocalPlayer: NSObject {
         let clipName = variant == "3x4" ? tallClipName(hash) : "art-\(hash)_1x1v3.mp4"
         let videoURL = MusSchemeHandler.musDir.appendingPathComponent(clipName)
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: videoURL.path) else { return nil }
-        let tjPath = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(artFullBleed ? "B7" : "A7").jpg").path
+        let tjPath = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hash)).path
         let tjSig = ((try? FileManager.default.attributesOfItem(atPath: tjPath)[.size] as? NSNumber)?.intValue ?? 0) + Int(((try? FileManager.default.attributesOfItem(atPath: tjPath)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))
         let id = "mus-\(hash)-\(variant)-\((attrs[.size] as? NSNumber)?.intValue ?? 0)-\(Int((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))-\(tjSig)"
         if let hit = animCache[id] as? MPMediaItemAnimatedArtwork { return hit }
@@ -1090,7 +1114,7 @@ final class LocalPlayer: NSObject {
                 let key = id as NSString
                 if let hit = Self.previewCache.object(forKey: key) { return hit }
                 let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
-                if tall, let data = try? Data(contentsOf: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(fb ? "B7" : "A7").jpg")),
+                if tall, let data = try? Data(contentsOf: MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hash))),
                    let ui = UIImage(data: data) {
                     Self.previewCache.setObject(ui, forKey: key)
                     return ui

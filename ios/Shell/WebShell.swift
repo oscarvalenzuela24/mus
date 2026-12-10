@@ -57,6 +57,7 @@ if (!window.NativeBridge) {
     deleteDownload: function(f){ call('deleteDownload', [f]); },
     playLocalFileNative: function(f, s){ call('playLocalFileNative', [f, s || 0]); },
     setNextLocal: function(f, r){ call('setNextLocal', [f, r]); },
+    regenArtwork: function(){ call('regenArtwork', []); },
     pauseLocalNative: function(){ call('pauseLocalNative'); },
     resumeLocalNative: function(){ call('resumeLocalNative'); },
     seekLocalNative: function(ms){ call('seekLocalNative', [ms]); },
@@ -719,8 +720,9 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 player.play(fileName: safe, startMs: n(1))
             }
         case "setNextLocal":
-            if let safe = MusSchemeHandler.safeName(s(0)), safe != s(0) { break }
             player.setNextLocal(file: s(0), repeatTrack: s(1) == "1")
+        case "regenArtwork":
+            player.regenArtworkCache()
         case "pauseLocalNative": player.pause()
         case "resumeLocalNative": player.resume()
         case "seekLocalNative": player.seek(milliseconds: n(0))
