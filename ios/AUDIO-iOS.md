@@ -2012,3 +2012,37 @@ Descartado/diferido (con motivo):
   excluir DJ, cancelar al cambiar de pista, seek con `__seekToApplyOnReady`.
 - `classicTrial`: confirmado callejón sin salida (pausa al bloquear, medido).
   Se queda apagado.
+
+## §32 Contraste con Smart Crop Hybrid v9 de ChatGPT (no adoptado en bloque)
+
+La base v9 es el snapshot reparado anterior (`b96b763` + fixes ChatGPT), sin
+§30/§31. Verificado por diff contra HEAD: su `ArtworkVideo.swift` pesa 42 KB
+frente a 84 KB (reescribe el compositor; sin `unifiedTall`/twirl) y su
+`ios/web/index.html` diverge de la fuente única (`sync-web.sh`).
+
+Coincide con lo nuestro (no es nuevo): decisión única por portada sin elegir
+A/B, mismas señales Vision, misma composición para JPEG/clip/preview,
+caché acotada, 12 FPS, sin Vision en background. ChatGPT reconoce que el
+algoritmo interno de Apple Music no está publicado (igual que marcamos el
+twirl como hipótesis, no como hecho).
+
+Adoptado de v9 (seguro, sin cambio visual): `centerDec` con `useFull=false`
+(sin miniatura fiable no se recorta a ciegas), `totalCostLimit` 72 MB con
+coste en `layersCache`, y doble chequeo `!isBackgrounded` al cachear la
+decisión de crop.
+
+Interesante, NO adoptado aún: su `ambientTall` de geometría única
+(mismo bitmap escalado una vez + `clampedToExtent` + blur + pluma 2D de
+28–72 px) como alternativa a nuestro `unifiedTall` con twirl. Ambos están
+sin validar en dispositivo: primero se prueba la matriz v11 ya compilada;
+si el fondo torcido se ve mal, la geometría v9 es la candidata a probar.
+El `single-flight` con `NSCondition` de v9 queda como mejora posterior
+posible (hoy `generatingHashes`/`tallJpegHashes` ya deduplican en
+`LocalPlayer`; el doble cálculo en `memoizedLayers` solo desperdicia).
+
+Rechazado de v9: zoom respirado del canvas tall (~1,2 %; tall estático por
+decisión de producto), texto `.accurate` (vamos en `.fast`, §31, pendiente
+revalidar STARBOY), sondeo tall en `pushMedia` con sufijo en `metaKey`
+(retirado en §30; además su JS sondea pero solo ofrece la cuadrada),
+renombres tall9/3x4v9 (churn sin ganancia), y la capa UI exclusiva para
+iOS en `ios/web` (rompe la fuente única web; el hub ya se pulió en §CSS).

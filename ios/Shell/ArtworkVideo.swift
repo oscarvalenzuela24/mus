@@ -28,6 +28,7 @@ enum ArtworkComposer {
     private static let layersCache: NSCache<NSString, AnyObject> = {
         let c = NSCache<NSString, AnyObject>()
         c.countLimit = 8
+        c.totalCostLimit = 72 * 1024 * 1024
         return c
     }()
     private static let layersLock = NSLock()
@@ -42,7 +43,8 @@ enum ArtworkComposer {
         // (NSCache con countLimit): nada de retener capas 720x960 a mano.
         if !wasBg && !isBackgrounded {
             layersLock.lock()
-            layersCache.setObject(_LayersBox(L), forKey: key as NSString)
+            let cost = max(1, L.ext.bytesPerRow * L.ext.height + L.cover.bytesPerRow * L.cover.height)
+            layersCache.setObject(_LayersBox(L), forKey: key as NSString, cost: cost)
             layersLock.unlock()
         }
         return L
@@ -596,7 +598,7 @@ enum ArtworkComposer {
     private static func smartCrop(_ cg: CGImage, targetAspect: CGFloat) -> (offX: CGFloat, offY: CGFloat, ax: CGFloat, ay: CGFloat, zoom: CGFloat, useFull: Bool) {
         let scw = CGFloat(max(1, cg.width)), sch = CGFloat(max(1, cg.height))
         let visW0 = min(scw, sch * targetAspect), visH0 = min(sch, scw / targetAspect)
-        let centerDec = (offX: (scw - visW0) / 2, offY: (sch - visH0) / 2, ax: CGFloat(0.5), ay: CGFloat(0.5), zoom: CGFloat(1), useFull: true)
+        let centerDec = (offX: (scw - visW0) / 2, offY: (sch - visH0) / 2, ax: CGFloat(0.5), ay: CGFloat(0.5), zoom: CGFloat(1), useFull: false) // sin miniatura fiable: no recortar a ciegas (v9)
         let TW = 96
         let TH = max(16, Int((CGFloat(TW) * sch / scw).rounded()))
         guard let ctx = CGContext(data: nil, width: TW, height: TH, bitsPerComponent: 8, bytesPerRow: TW * 4,
@@ -723,7 +725,7 @@ enum ArtworkComposer {
         guard useFull else {
             // Sin Vision (background al entrar o fallo en primer plano) no
             // memoizar: la decision quedaria envenenada para el primer plano.
-            if !bgAtEntry && visionOk { cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0" as NSString, forKey: cropKey) }
+            if !bgAtEntry && !isBackgrounded && visionOk { cropCache.setObject("\(centerDec.offX),\(centerDec.offY),0.5,0.5,1,0" as NSString, forKey: cropKey) }
             return (centerDec.offX, centerDec.offY, 0.5, 0.5, 1, false)
         }
         var axv: CGFloat = 0.5
@@ -761,7 +763,7 @@ enum ArtworkComposer {
         if winW < TW { zoomF = min(zoomF, axisZoom(colSums, axr.off, winW)) }
         if winH < TH { zoomF = min(zoomF, axisZoom(rowSums, ayr.off, winH)) }
         let result = (offX: CGFloat(axr.off) / CGFloat(TW) * scw, offY: CGFloat(ayr.off) / CGFloat(TH) * sch, ax: axv, ay: ayv, zoom: zoomF, useFull: true)
-        if !bgAtEntry && visionOk { cropCache.setObject("\(result.offX),\(result.offY),\(result.ax),\(result.ay),\(result.zoom),1" as NSString, forKey: cropKey) }
+        if !bgAtEntry && !isBackgrounded && visionOk { cropCache.setObject("\(result.offX),\(result.offY),\(result.ax),\(result.ay),\(result.zoom),1" as NSString, forKey: cropKey) }
         return result
     }
 
