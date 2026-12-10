@@ -421,7 +421,12 @@ final class LocalPlayer: NSObject {
             return
         }
         guard let first = nextLocalList.first ?? (nextLocalFile.isEmpty ? nil : MirrorTrack(f: nextLocalFile, t: "", a: "", c: "", d: 0)),
-              first.f != endedFile else { return }
+              first.f != endedFile else {
+            // Lista agotada: con repeat-context se re-publica desde el espejo
+            // original guardado? No: el espejo ya se consumio; sin JS no hay
+            // vuelta al inicio (JS reconcilia al despertar y re-publica).
+            return
+        }
         if !endedFile.isEmpty { nativeHist.append(endedFile); if nativeHist.count > 100 { nativeHist.removeFirst() } }
         nextLocalList.removeFirst()
         playMirror(first)
@@ -488,6 +493,13 @@ final class LocalPlayer: NSObject {
     func handleRemoteCommand(_ cmd: String) {
         if cmd == "play", !currentFile.isEmpty { resume(); return }
         if cmd == "pause", !currentFile.isEmpty { pause(); return }
+        // Reintegro del looper en el instante del play del Lock: el SDK sigue
+        // en pausa en este momento (JS aun no reanudo), asi que arrancarlo no
+        // compite. Sin esto, tras una pausa larga (>10 min, looper apagado)
+        // el play desde el Lock sonaba sin guardian y moria al bloquear.
+        if cmd == "play", currentFile.isEmpty, !title.isEmpty, keepAlivePlayer?.timeControlStatus != .playing {
+            ensureKeepAlivePlayer(); keepAlivePlayer?.play()
+        }
         if cmd == "next", !currentFile.isEmpty, !nextLocalList.isEmpty || nextLocalRepeatTrack { nativeNext(); return }
         if cmd == "prev", !currentFile.isEmpty, !nativeHist.isEmpty || elapsedNow() > 3 { nativePrev(); return }
         if cmd.hasPrefix("seek:"), !currentFile.isEmpty { seek(milliseconds: Double(cmd.dropFirst(5)) ?? 0); return }
@@ -1101,6 +1113,9 @@ final class LocalPlayer: NSObject {
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self else { return .success }
             if !self.currentFile.isEmpty { self.isPlayingNow ? self.pause() : self.resume(); return .success }
+            if !self.isPlayingNow, !self.title.isEmpty, self.keepAlivePlayer?.timeControlStatus != .playing {
+                self.ensureKeepAlivePlayer(); self.keepAlivePlayer?.play() // SDK aun pausado: reintegro seguro
+            }
             self.onMediaCommand?("togglePlayPause"); return .success
         }
         center.playCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("play"); return .success }

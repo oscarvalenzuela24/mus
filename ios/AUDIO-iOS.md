@@ -995,6 +995,33 @@ En `mus-cambios.md` se añadió la nota de la clave de Innertube.
   opción 2/3 ya descartada por el usuario). Smart offline sigue
   sin matriz en dispositivo.
 
+## 21. Hueco del looper al reanudar desde el Lock (revisión externa 2)
+
+Verificado en código: el reintegro de 5 s estaba eliminado (§20) y
+el único reintegro era `setMediaInfo(playing:false)` o al volver a
+primer plano. Faltaba el caso «pausa larga bloqueado → play desde
+el Lock»: llega `playing:true` con `webPlaying` ya true y la rama
+«no reiniciar» dejaba el proceso sin guardián. Fix: en
+`handleRemoteCommand("play")` sin fichero y con título, y en el
+toggle clásico cuando no suena, se arranca el looper ANTES de
+reenviar a JS (el SDK sigue en pausa en ese instante: seguro por
+la regla de §1). Sin tocar el toggle con fichero (va nativo).
+
+Del mismo mensaje, verificado sin cambio necesario:
+- Tras nexts nativos con JS dormido, `localState.p[3]` manda y
+  `adoptNativeFile` re-publica el espejo (§20): el orden de
+  shuffle NO se re-sorteara porque el espejo ya es la bolsa
+  resuelta; el historial JS se reconstruye desde el fichero
+  adoptado (el prev-shuffle posterior usa la pila JS nueva más
+  el fichero adoptado como historia inmediata).
+- Repeat-context nativo: al agotar la lista espejada Swift no
+  envuelve (no guarda la cola completa original); JS reconcilia
+  al despertar y re-publica con wrap. Queda como limitación
+  conocida de la fase espejo (15 pistas), no como silencio
+  permanente: al desbloquear, `ended`/`sync` avanzan con wrap JS.
+- Handlers `mediaSession` JS sin press-id: otro camino, aceptado
+  (el dedupe de skips de 700 ms cubre el rebote habitual ahí).
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:
