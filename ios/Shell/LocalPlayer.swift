@@ -442,11 +442,13 @@ final class LocalPlayer: NSObject {
 
     private func playMirror(_ tr: MirrorTrack) {
         title = tr.t; artist = tr.a; coverRef = tr.c; coverBase = nil
-        durationSec = tr.d > 0 ? tr.d / 1000 : 0
         artworkImage = nil
-        loadArtwork(cover: tr.c)
+        // Audio primero (sin esperar a la portada); duracion DESPUES de play()
+        // porque play() la resetea al cambiar de fichero.
+        loadArtwork(cover: tr.c.isEmpty ? (tr.f as NSString).deletingPathExtension + ".jpg" : tr.c)
         Self.mirrorIdxFile = tr.f
         play(fileName: tr.f)
+        durationSec = tr.d > 0 ? tr.d / 1000 : durationSec
         publish()
     }
 
@@ -475,11 +477,57 @@ final class LocalPlayer: NSObject {
     }
 
     private func nativePrev() {
-        if !currentFile.isEmpty, elapsedNow() > 3 { seek(milliseconds: 0); return }
-        guard let prev = nativeHist.popLast() else { return }
-        // Sin metadatos del anterior en el espejo: JS reconcilia al despertar.
-        title = prev; artist = ""; coverRef = ""; coverBase = nil; durationSec = 0; artworkImage = nil
+        // Reinicio solo con reloj fiable (duracion conocida y item listo);
+        // con duracion 0 el extrapolado miente y reiniciaria de mas.
+        let reliable = durationSec > 0 && player.currentItem?.status == .readyToPlay
+        if !currentFile.isEmpty, reliable, elapsedNow() > 3 { seek(milliseconds: 0); return }
+        guard let prev = nativeHist.popLast() else { fallbackPrevByDir(); return }
+        if !currentFile.isEmpty {
+            // Guardar la saliente al frente: next tras prev no salta una pista.
+            nextLocalList.insert(MirrorTrack(f: currentFile, t: title, a: artist, c: coverRef, d: durationSec * 1000), at: 0)
+        }
+        title = (prev as NSString).deletingPathExtension; artist = ""; coverRef = ""; coverBase = nil; durationSec = 0; artworkImage = nil
+        loadArtwork(cover: (prev as NSString).deletingPathExtension + ".jpg")
         play(fileName: prev)
+        publish()
+    }
+
+    /// Fallback sin espejo ni historial: orden de directorio (alfabetico).
+    /// Solo red de seguridad en Lock dormido; JS reconcilia al despertar.
+    private func fallbackDirList() -> [String] {
+        let fm = FileManager.default
+        let names = (try? fm.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
+        return names.filter {
+            !$0.hasPrefix("art-") && $0 != "keepalive.wav" && !$0.contains(".part") &&
+            ($0.hasSuffix(".m4a") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg")) && !($0.lowercased().hasSuffix(".webm"))
+        }.sorted()
+    }
+
+    private func fallbackNextByDir() {
+        let cur = currentFile.isEmpty ? mirrorCurrentFile : currentFile
+        let list = fallbackDirList()
+        guard let i = list.firstIndex(of: cur), i + 1 < list.count else { return }
+        if !currentFile.isEmpty { nativeHist.append(currentFile) }
+        let nf = list[i + 1]
+        title = (nf as NSString).deletingPathExtension; artist = ""; coverRef = ""; coverBase = nil; durationSec = 0; artworkImage = nil
+        loadArtwork(cover: (nf as NSString).deletingPathExtension + ".jpg")
+        Self.mirrorIdxFile = nf
+        play(fileName: nf)
+        publish()
+    }
+
+    private func fallbackPrevByDir() {
+        let cur = currentFile.isEmpty ? mirrorCurrentFile : currentFile
+        let list = fallbackDirList()
+        guard let i = list.firstIndex(of: cur), i > 0 else { return }
+        let pf = list[i - 1]
+        if !currentFile.isEmpty {
+            nextLocalList.insert(MirrorTrack(f: currentFile, t: title, a: artist, c: coverRef, d: durationSec * 1000), at: 0)
+        }
+        title = (pf as NSString).deletingPathExtension; artist = ""; coverRef = ""; coverBase = nil; durationSec = 0; artworkImage = nil
+        loadArtwork(cover: (pf as NSString).deletingPathExtension + ".jpg")
+        Self.mirrorIdxFile = pf
+        play(fileName: pf)
         publish()
     }
 
@@ -539,8 +587,15 @@ final class LocalPlayer: NSObject {
         if cmd == "play", currentFile.isEmpty, !title.isEmpty, keepAlivePlayer?.timeControlStatus != .playing {
             ensureKeepAlivePlayer(); keepAlivePlayer?.play()
         }
-        if cmd == "next", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty), !nextLocalList.isEmpty || nextLocalRepeatTrack { nativeNext(); return }
-        if cmd == "prev", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty), !nativeHist.isEmpty || elapsedNow() > 3 { nativePrev(); return }
+        // Con fichero local (o espejo), next/prev se resuelven SIEMPRE en
+        // nativo (espejo -> directorio como fallback): nunca mueren en JS dormido.
+        if cmd == "next", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty) {
+            if !nextLocalList.isEmpty { nativeNext() } else { fallbackNextByDir() }
+            return
+        }
+        if cmd == "prev", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty) {
+            nativePrev(); return
+        }
         if cmd.hasPrefix("seek:"), !currentFile.isEmpty { seek(milliseconds: Double(cmd.dropFirst(5)) ?? 0); return }
         onMediaCommand?(cmd)
     }
@@ -809,13 +864,11 @@ final class LocalPlayer: NSObject {
         let t = title, a = artist, dur = durationSec > 0 ? durationSec : 0, el = elapsedNow(), playing = isPlayingNow, tsNow = Date() // sin meta.dur: 0, nunca item.duration (~2x)
         let hashNow = artHash()
         let imgNow = artworkImage
-        // GATE anti-parpadeo: sin imagen todavia para un hash NUEVO, no publicar
-        // contenido nuevo (ni -wait que lanza, ni animID que flips): el Lock
-        // conserva la ultima foto buena unos ms hasta que loadArtwork termina
-        // (en local es sincrono; en remoto, solo hasta que llegue la imagen).
-        if imgNow == nil, hashNow != lastGoodHash, lastGoodArtwork != nil {
-            return
-        }
+        // GATE anti-parpadeo (sin tragar el ESTADO): sin imagen todavia para
+        // un hash NUEVO se publica titulo/playing/elapsed/duracion con la
+        // ULTIMA foto buena (nunca error ni animID nuevo que apague la
+        // extension). Bloquear es lo que congelaba el Lock para siempre.
+        let gated = (imgNow == nil && hashNow != lastGoodHash && lastGoodArtwork != nil)
         let img = imgNow ?? lastGoodArtwork
         let artID = "mus-art-" + hashNow
         let sqURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_1x1v3.mp4")
@@ -832,15 +885,22 @@ final class LocalPlayer: NSObject {
         let tjSig = ((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.size] as? NSNumber)?.intValue ?? 0) + Int(((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))
         // animID estable por hash+decisión (sin sigs ni ok/wait): la firma del
         // tall solo afecta a la clave interna de preview, no al id público.
-        let animID = "mus-anim-\(hashNow)-\(fb ? "b" : "a")"
+        // Con gate: reutilizar id/animID/clips de la ultima foto buena (nada flipa).
+        let pubArtID = gated ? "mus-art-\(lastGoodHash)" : artID
+        let pubAnimID = gated ? lastGoodAnimID : animID
+        let pubSq = gated ? lastGoodSqURL : sq
+        let pubTall = gated ? lastGoodTallURL : tall
         if !t.isEmpty && t != lastPrimaryTitle { primaryConfirmed = false }
-        lastGoodHash = hashNow
-        if let imgNow { lastGoodArtwork = imgNow }
-        lastGoodSqURL = sq; lastGoodTallURL = tall; lastGoodAnimID = animID; lastGoodTjURL = tjURL
+        if !gated {
+            lastGoodHash = hashNow
+            if let imgNow { lastGoodArtwork = imgNow }
+            lastGoodSqURL = sq; lastGoodTallURL = tall; lastGoodAnimID = animID; lastGoodTjURL = tjURL
+            _ = tjSig
+        }
         Task { @MainActor in
             m.title = t; m.artist = a; m.durationSec = dur; m.elapsedSec = el; m.timestamp = tsNow
-            m.isPlaying = playing; m.artworkImage = img; m.artworkID = artID; m.artFullBleed = fb; m.tallJpegURL = tjURL
-            m.clipSquareURL = sq; m.clipTallURL = tall; m.animatedArtworkID = animID
+            m.isPlaying = playing; m.artworkImage = img; m.artworkID = pubArtID; m.artFullBleed = fb; m.tallJpegURL = tjURL
+            m.clipSquareURL = pubSq; m.clipTallURL = pubTall; m.animatedArtworkID = pubAnimID
         }
         _ = tjSig; _ = sig
         if !t.isEmpty { requestPrimary27() }
@@ -1143,7 +1203,8 @@ final class LocalPlayer: NSObject {
         let id = "mus-\(hash)-\(variant)-\((attrs[.size] as? NSNumber)?.intValue ?? 0)-\(Int((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))-\(tjSig)"
         if let hit = animCache[id] as? MPMediaItemAnimatedArtwork { return hit }
         let img = artworkImage, tall = variant == "3x4"
-        let fb = artFullBleed
+        let fb = resolvedFullBleedNow()
+        let tjName = tallJpegName(hash)
         let a = MPMediaItemAnimatedArtwork(artworkID: id,
             previewImageRequestHandler: { @Sendable _ in
                 // La composicion extendida es pesada: se calcula UNA vez por portada
@@ -1151,7 +1212,7 @@ final class LocalPlayer: NSObject {
                 let key = id as NSString
                 if let hit = Self.previewCache.object(forKey: key) { return hit }
                 let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
-                if tall, let data = try? Data(contentsOf: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(fb ? "B7" : "A7").jpg")),
+                if tall, let data = try? Data(contentsOf: MusSchemeHandler.musDir.appendingPathComponent(tjName)),
                    let ui = UIImage(data: data) {
                     Self.previewCache.setObject(ui, forKey: key)
                     return ui

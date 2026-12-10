@@ -128,9 +128,7 @@ enum ArtworkComposer {
         let bgNow = isBackgrounded
         if !bgNow, let hit = seamDecCache.object(forKey: key as NSString) {
             let forcedB = hit.boolValue
-            let resolved = forcedB ? true : preferFull
-            debugLog?("seamdec(hit) pref=\(preferFull ? "B" : "A") -> \(resolved ? "B" : "A")")
-            return resolved
+            return forcedB ? true : preferFull // sin log en hit (spam del anillo)
         }
         let structure = seamStructure(cg)
         let secure: Bool

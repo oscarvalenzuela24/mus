@@ -1218,6 +1218,56 @@ monotónicos (un `fileExists` transitorio no apaga la animada);
 (se recomputa por `layers()`, correcto aunque lento) y wrap de
 repeat-context nativo al agotar (JS reconcilia al despertar).
 
+## 26. Auditoría completa (5 agentes) sobre las fotos nuevas: aplicados
+
+Evidencia: online el tall SÍ gana el scoring y llega (la cuadrada ni
+se descarga si carga), pero el sistema lo presenta **recuadrado 1:1**
+con blur (MPMediaItemArtwork estático; el 3:4 expandido exige arte
+animado, que WebKit no expone). Sin camino honesto JS a 3:4 online
+sin primacía (medido que pausa al bloquear). Offline, el recuadro
+es ausencia del artefacto tall en el momento de mostrarse (preview
+clásica buscaba nombre v7 muerto + generación abortada en bg) y la
+decisión auto era ciega al croma. Aplicado:
+
+- **main.py apagado: `python3 - <<` no** (esto es el registro).
+- **Gate sin tragar estado**: con portada nueva aún sin cargar se
+  publica título/playing/elapsed con la ÚLTIMA foto buena (ids y
+  clips reutilizados, nada flipa). Antes el `return` congelaba el
+  Lock en la pista anterior para siempre.
+- **playMirror**: audio antes que portada; `durationSec` DESPUÉS
+  de `play()` (antes lo borraba a 0); cover vacía → `<stem>.jpg`.
+- **nativeNext/Prev**: next manual siempre salta (repeat solo al
+  fin natural); prev guarda la saliente al frente de la lista y
+  reinicia solo con reloj fiable (duración>0 + readyToPlay).
+  **Fallback por directorio** sin espejo (next/prev de carpeta).
+- **Espejo fresco**: `enterLocalMode` asigna `localFile` y publica
+  (con fallback a lista global si el grupo no contiene el tema);
+  `adoptNativeFile` asigna `localFile` ANTES de publicar (adiós
+  bucle de adopción que consumía la bolsa cada 500 ms). La lista
+  se construye también con repeat-track (rep ya no la vacía).
+- **Poll local**: pausa Spotify por endpoint directo
+  `/me/player/pause` (antes `spotifyControl('pause')` interceptaba
+  la rama local y pausaba TU canción).
+- **Absolutos JS sin sombra**: play/pause nativos siempre se
+  envían (idempotentes), sin invertir por sombra rancia.
+- **Preview clásica**: lee el tall v8 resuelto capturado fuera del
+  handler `@Sendable` (antes buscaba `_tallB7/A7` muerto → poster
+  cuadrado en background).
+- **Name de clip por la imagen generada** (makeClips resuelve
+  desde su imagen, no por preferencia heredada).
+- **lastGood limpio** en stop/clear (sin fotos resucitadas).
+- **`seamdec` sin log en hit** (el anillo de 300 ya no se llena de
+  hits; queda 1 línea por portada nueva).
+- **Online**: sondeo de ambos sufijos 8a/8b guardando el que
+  cargó, `metaKey` dinámico de nuevo, tall declarado primero y
+  cuadrada sin `sizes`. El recuadro restante es presentación del
+  sistema (§26 arriba), no selección.
+
+**Pendiente de tu foto**: Nokia/Adore You/Sign online bloqueado
+tocando la portada (expandida): si se ve complete 3:4, el tall
+estático sí entra en slot expandido en 27.2 y queda abierto; si
+sigue recuadrado, tema cerrado (techo online = 1:1 con blur).
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

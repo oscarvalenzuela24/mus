@@ -2104,7 +2104,7 @@ function spotifyControl(role, v){
   else if (role === 'pause' && hasTitle) { wantPlay = false; role = 'togglePlay'; }
   else if (role === 'play' && !hasTitle) { role = 'toggle'; } /* sin titulo: arrancar algo (startSomewhere), como antes del absoluto */
   if (role === 'togglePlay' && localMode && (localNativeOn || localAudio)) {
-    if (localNativeOn) { if (wantPlay && nativePaused) { NativeBridge.resumeLocalNative(); nativePaused = false; } else if (!wantPlay && !nativePaused) { NativeBridge.pauseLocalNative(); nativePaused = true; } refreshLocalBadges(); }
+    if (localNativeOn) { if (wantPlay) { NativeBridge.resumeLocalNative(); nativePaused = false; } else { NativeBridge.pauseLocalNative(); nativePaused = true; } refreshLocalBadges(); }
     else if (localAudio) { if (wantPlay && localAudio.paused) localAudio.play().then(function(){ refreshLocalBadges(); }).catch(function(){}); else if (!wantPlay && !localAudio.paused) { localAudio.pause(); refreshLocalBadges(); } }
     return true;
   }
@@ -2131,7 +2131,8 @@ function spotifyControl(role, v){
       var qNames = localQueueNames();
       var li = qNames.indexOf(localFile);
       var curPos = localNativeOn ? nativePos : Math.round((localAudio.currentTime || 0) * 1000);
-      if (role === 'prev' && curPos > 3000) {
+      var durFiable = !!(M && M.dur);
+      if (role === 'prev' && curPos > 3000 && durFiable) {
         if (localNativeOn) NativeBridge.seekLocalNative(0); else localAudio.currentTime = 0;
         return true;
       }
@@ -2143,6 +2144,7 @@ function spotifyControl(role, v){
         while (window.__dlHist.length) { var candH = window.__dlHist.pop(); if (candH !== localFile && qNames.indexOf(candH) >= 0) { hn = candH; break; } }
         if (hn) { window.__dlSkipHistPush = true; playLocalFile(hn); return true; }
       }
+      /* prev fiable: con duracion desconocida (0/no fiable) no reiniciar por reloj dudoso */
       var ni = (role === 'next' && localShuffle) ? pickNextInQueue(qNames, localFile) : li + (role === 'next' ? 1 : -1);
       if (ni >= 0 && ni < qNames.length) playLocalFile(qNames[ni]);
       return true;
@@ -3835,7 +3837,8 @@ function publishNextLocalMirror(){
     var repTrack = (curRepeat === 'track'), repCtx = (curRepeat === 'context');
     refreshDownloads();
     var qN = localQueueNames(), li2 = qN.indexOf(localFile), list = [];
-    if (!repTrack && li2 >= 0) {
+    if (li2 < 0 && downloadsCache && downloadsCache.length) { qN = downloadsCache.map(function(f){ return f.name; }); li2 = qN.indexOf(localFile); }
+    if (li2 >= 0) {
       var ahead = [];
       if (localShuffle) { var cur2 = localFile; for (var k2 = 0; k2 < 15; k2++) { var ni2 = pickNextInQueue(qN, cur2); if (ni2 < 0 || ni2 >= qN.length) break; cur2 = qN[ni2]; ahead.push(cur2); } }
       else { ahead = qN.slice(li2 + 1, li2 + 16); if (repCtx && ahead.length < 15) ahead = ahead.concat(qN.slice(0, Math.max(0, 15 - ahead.length))); }
