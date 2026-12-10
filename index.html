@@ -2916,7 +2916,7 @@ function cycleQuality(){
 /* Modo de portada del Lock: "entera" (A: album completo con fade) o "full" (B: pantalla completa). */
 function artMode(){ try { return localStorage.getItem('sp_artmode') === 'full' ? 'full' : 'entera'; } catch (e) { return 'entera'; } }
 function tallSuffix(){ return artMode() === 'full' ? '11b' : '11a'; }
-function tallSuffixOther(){ return tallSuffix() === '8b' ? '8a' : '8b'; }
+function tallSuffixOther(){ return tallSuffix() === '11b' ? '11a' : '11b'; }
 function musCoverBaseJS(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) return decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (u.indexOf('musapp://') === 0) return u.split('/').pop(); return u; } catch (e) { return String(c || ''); } }
 function updateArtBtn(){ var b = $('homeArt'); if (b) b.textContent = 'Portada: ' + (artMode() === 'full' ? 'Completa' : 'Entera'); }
 function cycleArtMode(){
