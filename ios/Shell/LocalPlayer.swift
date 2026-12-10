@@ -1723,7 +1723,8 @@ final class LocalPlayer: NSObject {
                 if let session { session.nowPlayingInfoCenter.nowPlayingInfo = info }
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = info
             }
-            let f27Msg = "framework27 file=\(currentFile.isEmpty ? \"web\" : String(currentFile.prefix(14))) titulo=\(!title.isEmpty) portada=\(artworkImage != nil) tall=\(lastGoodTallURL != nil) sq=\(lastGoodSqURL != nil) anim=\(lastGoodAnimID) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1) cs=\(session?.isActive ?? false)"
+            let f27File = currentFile.isEmpty ? "web" : String(currentFile.prefix(14))
+            let f27Msg = "framework27 file=\(f27File) titulo=\(!title.isEmpty) portada=\(artworkImage != nil) tall=\(lastGoodTallURL != nil) sq=\(lastGoodSqURL != nil) anim=\(lastGoodAnimID) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1) cs=\(session?.isActive ?? false)"
             let nowF27 = Date()
             if f27Msg != lastFramework27Sig || nowF27.timeIntervalSince(lastFramework27At) > 30 {
                 lastFramework27Sig = f27Msg
