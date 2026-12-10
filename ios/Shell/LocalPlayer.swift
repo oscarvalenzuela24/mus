@@ -48,6 +48,7 @@ final class LocalPlayer: NSObject {
     private var prefetching = Set<String>()
     private var nextLocalFile = ""
     private var nextLocalRepeatTrack = false
+    private var nextLocalMeta: (title: String, artist: String, cover: String, durMs: Double)?
     private let artQueue = DispatchQueue(label: "mus.artclips", qos: .utility)
     private var keepAlivePlayer: AVQueuePlayer?
     private var keepAliveLooper: AVPlayerLooper?
@@ -169,7 +170,7 @@ final class LocalPlayer: NSObject {
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             ArtworkComposer.setBackgrounded(true)
-            if !self.webPlaying && self.currentFile.isEmpty { self.keepAlivePlayer?.pause(); return } // sin audio web ni local: no quedarse en segundo plano en silencio
+            if !self.webPlaying && self.currentFile.isEmpty && self.title.isEmpty { self.keepAlivePlayer?.pause(); return } // sin audio web ni local: no quedarse en segundo plano en silencio (con titulo web, webPlaying puede ir aun sin poner: NO matar el guardian en la carrera del bloqueo)
             self.ensureKeepAlivePlayer()
             self.setKeepAlive(true)
         })
@@ -386,8 +387,11 @@ final class LocalPlayer: NSObject {
     /// si el WebContent esta dormido al terminar el tema, Swift avanza solo
     /// (sin hueco de silencio hasta desbloquear). JS reconcilia al volver
     /// por localState (el campo fichero manda).
+    /// pack = fichero|titulo|artista|cover|durMs (vacio = sin siguiente).
     func setNextLocal(file: String, repeatTrack: Bool) {
-        nextLocalFile = file
+        let parts = file.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        nextLocalFile = parts.first ?? ""
+        nextLocalMeta = parts.count >= 5 ? (title: parts[1], artist: parts[2], cover: parts[3], durMs: Double(parts[4]) ?? 0) : nil
         nextLocalRepeatTrack = repeatTrack
     }
 
@@ -398,7 +402,14 @@ final class LocalPlayer: NSObject {
             return
         }
         guard !nf.isEmpty, nf != endedFile else { return }
+        if let m = nextLocalMeta {
+            title = m.title; artist = m.artist; coverRef = m.cover; coverBase = nil
+            durationSec = m.durMs > 0 ? m.durMs / 1000 : 0
+            artworkImage = nil
+            loadArtwork(cover: m.cover)
+        }
         play(fileName: nf)
+        publish()
     }
 
     /// Observers de fin/fallo de un item local. Se vuelve a registrar al
@@ -412,11 +423,12 @@ final class LocalPlayer: NSObject {
             self.setKeepAlive(false) // nada suena ya: no dejar el WAV mudo en bucle con el movil bloqueado
             self.baseElapsed = 0
             let endedFile = self.currentFile
-            // Foto veraz del hueco: pausa a 0 (framework y clasico coinciden)
-            // antes de soltar el item; sin esto el modelo quedaba paused@fin.
+            // Foto del hueco + avance nativo: publicar ANTES de vaciar
+            // currentFile (si no, syncModel27 no corre y el framework queda
+            // paused@fin de la pista anterior).
+            self.publish()
             self.currentFile = ""
             self.readyNotified = false
-            self.publish()
             self.player.replaceCurrentItem(with: nil)
             self.advanceNativeIfNeeded(endedFile: endedFile)
             self.onEnded?(endedFile)
@@ -500,8 +512,13 @@ final class LocalPlayer: NSObject {
         return v
     }
 
+    private var lastLocalPushAt: Date = .distantPast
     private func pushLocalState() {
         // Formato que espera el JS (igual que Android): "playing|posMs|durMs|file" o "none".
+        // En background con el WebContent dormido, empujar cada 0,5 s despierta
+        // al proceso en vacio: throttle a 2 s (la posicion la interpola el sistema).
+        if UIApplication.shared.applicationState != .active, Date().timeIntervalSince(lastLocalPushAt) < 2 { return }
+        lastLocalPushAt = Date()
         guard let item = player.currentItem else { onLocalState?("none"); return }
         let dur = durationSec > 0 ? durationSec : 0 // sin meta.dur no se publica la del item (~2x en m4a YouTube)
         onLocalState?("\(isPlayingNow)|\(Int(elapsedNow() * 1000))|\(Int(dur * 1000))|\(currentFile)")
@@ -565,6 +582,19 @@ final class LocalPlayer: NSObject {
                 // arrancarlo tras una pausa interrumpe a WebKit (pausa a ~1 s,
                 // tambien al bloquear). Pre-arrancado en init: si sigue sonando,
                 // play() es no-op; si WebKit lo pauso al sonar, no se reinicia.
+                // PERO si lleva apagado >=5 s (el off diferido de 30 s tras una
+                // pausa larga lo paro), sin guardian el proceso muere en
+                // background: reintegro DIFERIDO 5 s (cuando el SDK ya habra
+                // re-asentado su sesion; el arranque tardio no interrumpe).
+                let offAt = Date()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                    guard let self, self.keepAliveActive, self.webPlaying,
+                          self.currentFile.isEmpty,
+                          self.keepAlivePlayer?.timeControlStatus != .playing,
+                          Date().timeIntervalSince(offAt) >= 4 else { return }
+                    self.keepAlivePlayer?.pause()
+                    self.keepAlivePlayer?.play()
+                }
             } else {
                 keepAlivePlayer?.play()
             }

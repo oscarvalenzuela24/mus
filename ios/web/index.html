@@ -2268,10 +2268,16 @@ function reassertTopSession(cycle){
       if (!window.__silentLoopEl) ensureSilentLoop(); /* ciclo sobre null era no-op: el guardian podia no existir nunca */
       var a = window.__silentLoopEl;
       if (a) {
-        window.__silentCycling = true;
-        a.pause(); var pr = a.play();
-        if (pr && pr.then) pr.then(function(){ window.__silentCycling = false; if (a.paused && !document.hidden) { var pr3 = a.play(); if (pr3 && pr3.catch) pr3.catch(function(){}); } }).catch(function(){ window.__silentCycling = false; });
-        else window.__silentCycling = false;
+        if (document.hidden) {
+          /* Oculto: NUNCA pausar (el play sin gesto se deniega y el guardian
+             quedaria pausado sin candidatura). Solo play si ya esta pausado. */
+          if (a.paused) { var prH = a.play(); if (prH && prH.catch) prH.catch(function(){}); }
+        } else {
+          window.__silentCycling = true;
+          a.pause(); var pr = a.play();
+          if (pr && pr.then) pr.then(function(){ window.__silentCycling = false; if (a.paused) { var pr3 = a.play(); if (pr3 && pr3.catch) pr3.catch(function(){}); } }).catch(function(){ window.__silentCycling = false; });
+          else window.__silentCycling = false;
+        }
       }
     }
     else ensureSilentLoop();
@@ -3481,6 +3487,11 @@ function startLocalSync(){
       var p = String(s || '').split('|');
       if (p.length >= 3 && p[0] !== 'none') {
         var pl = p[0] === 'true';
+        var nativeFile = p[3] || '';
+        if (nativeFile && localFile && nativeFile !== localFile) {
+          window.__nativeAdoptedFile = nativeFile; window.__nativeAdoptedAt = Date.now();
+          adoptNativeFile(nativeFile, pl, parseInt(p[1], 10) || 0, parseInt(p[2], 10) || 0);
+        }
         nativePaused = !pl;
         nativePos = parseInt(p[1], 10) || 0;
         var dur = parseInt(p[2], 10) || 0;
@@ -3813,11 +3824,29 @@ function publishNextLocalMirror(){
       var qN = localQueueNames(), li2 = qN.indexOf(localFile);
       if (li2 >= 0) nextF = localShuffle ? qN[pickNextInQueue(qN, localFile)] : (qN[li2 + 1] || (curRepeat === 'context' ? qN[0] : null));
     }
-    NativeBridge.setNextLocal(nextF || '', repTrack ? '1' : '0');
+    /* Espejo completo (para el Lock sin JS): siguiente = archivo|titulo|artista|cover|durMs. */
+    var metaNext = null;
+    try { metaNext = nextF ? JSON.parse(localStorage.getItem('dlmeta:' + nextF) || 'null') : null; } catch (e) {}
+    var pack = nextF ? [nextF, (metaNext && metaNext.title) || nextF.replace(/\.[^.]+$/, ''), (metaNext && metaNext.artist) || '', (metaNext && metaNext.cover) || '', (metaNext && metaNext.dur) || 0].join('|') : '';
+    NativeBridge.setNextLocal(pack, repTrack ? '1' : '0');
+  } catch (e) {}
+}
+function adoptNativeFile(fname, pl, posMs, durMs){
+  /* Swift avanzo solo (fin en Lock): adoptar el fichero que suena de verdad
+     SIN volver a reproducirlo (el estado local y el puente dicen lo mismo). */
+  try {
+    if (fname && fname !== localFile) {
+      pending = null;
+      enterLocalMode(fname, pl);
+      try { resync(posMs || 0, pl); } catch (e) {}
+      refreshDownloads(); refreshLocalBadges();
+    }
   } catch (e) {}
 }
 function advanceAfterLocalEnded(endedFile){
   if (endedFile && endedFile !== localFile) return; /* ended de otra pista (evaluate encolado mientras cambiabas o tras stop): ignorar */
+  /* Ya adoptado del nativo (el espejo avanzo solo): no volver a reproducir. */
+  if (window.__nativeAdoptedFile && window.__nativeAdoptedFile === localFile && Date.now() - (window.__nativeAdoptedAt || 0) < 15000) { window.__nativeAdoptedFile = ''; return; }
   if (window.__localEndFired) return;
   window.__localEndFired = 1;
   if (curRepeat === 'track') {

@@ -910,6 +910,54 @@ híbridas (exigen la matriz de §17: grupo/cielo claro en A y B);
 gate `localMode` ya aplicado arriba sustituye la parte segura;
 `goLocalDJ` sí sube `__ytToken` y para el local en éxito.
 
+## 19. Revisión externa (Claude) verificada y aplicada
+
+Auditoría externa leída por el usuario (sin dispositivo). Verificado
+contra el código: **acierta en los mecanismos** (espejo de un solo
+nombre, reconciliación ausente por `p[3]`, framework sin re-sync en
+el hueco, looper muerto tras el off de 30 s, ciclo oculto de
+`reassertTopSession`, B9 sin watchdog, empuje `localState` 0,5 s).
+Dos correcciones sobre su texto: el watchdog de comandos debe
+ENCOLAR (no solo diagnosticar), y el espejo completo se publica en
+cada `playLocalFile` cursado (ya existía el punto de publicación).
+Aplicado (build siguiente, sin probar aún en dispositivo):
+
+- **Looper**: reintegro diferido 5 s cuando `webPlaying` y está
+  apagado (el off diferido de 30 s tras pausa larga era una vía
+  sin vuelta: la rama «no reiniciar» era código muerto en ese
+  caso). `didEnterBackground` ya no mata el looper con título web
+  aunque `webPlaying` aún no se haya puesto (carrera del bloqueo).
+- **`reassertTopSession` oculto**: nunca pausa con la página
+  oculta (el `play()` sin gesto se deniega y dejaba al guardián
+  pausado); solo `play()` si ya estaba pausado.
+- **Espejo completo** `fichero|titulo|artista|cover|durMs`: al
+  avanzar en nativo se fijan metadatos/duración y se carga la
+  carátula antes de reproducir (el Lock no queda con la info
+  anterior durante el hueco).
+- **Reconciliación JS por `p[3]`**: `startLocalSync` adopta el
+  fichero que suena (`adoptNativeFile` → `enterLocalMode` sin
+  reproducir) y marca `__nativeAdopted*`; el `ended` tardío de la
+  misma pista se ignora durante 15 s (sin doble arranque).
+- **Hueco del observer**: `publish()` ANTES de vaciar
+  `currentFile` (el modelo 27 sí se re-sincroniza a pausa@fin).
+- **Watchdog de comandos (2 s)**: si `evaluateJavaScript` no
+  responde (WebContent dormido), se encola una vez (B9 cerrado
+  sin press-id: el `answered` local evita el doble encolado en
+  el caso normal; si el callback llega tarde con error, puede
+  encolar un duplicado — el flush deduplica play/pause y el JS
+  deduplica skips por la ventana de 700 ms).
+- **`pushLocalState` throttled a 2 s en background** (la posición
+  la interpola el sistema; en primer plano sigue a 0,5 s).
+
+**No aplicado**: espejo de cola completa con next/prev NATIVOS
+offline (el espejo actual resuelve solo la siguiente al fin de
+tema; next/prev en Lock siguen yendo a JS — con el watchdog ya
+no se pierden encolados, pero tardan al desbloqueo). Cambiarlo
+exige espejo de cola ordenada + índice + shuffle/repeat y es la
+fase 2 de §17.3. El smart-crop «tonto»: la detección §13/§17 sigue
+sin matriz en dispositivo con esta build; el trabajo de
+convergencia de hash (prepareArtwork/JS) sí se aplicó en §18.
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

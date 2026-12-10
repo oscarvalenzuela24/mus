@@ -579,8 +579,20 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         let js = "window.__mediaCommand ? window.__mediaCommand(\(jsQuote(cmd))) : (() => { throw new Error('no-handler') })()"
         DispatchQueue.main.async { [weak self] in
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            var answered = false
             self?.webView.evaluateJavaScript(js) { [weak self] _, error in
+                answered = true
                 guard let self, error != nil else { return }
+                self.enqueueMediaCmd(cmd)
+                if UIApplication.shared.applicationState == .active {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
+                }
+            }
+            // Watchdog 2 s: con el WebContent suspendido el callback puede no
+            // volver nunca (ni exito ni error) y el toque se perderia: encolar
+            // una sola vez en ese caso (B9).
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, !answered else { return }
                 self.enqueueMediaCmd(cmd)
                 if UIApplication.shared.applicationState == .active {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
