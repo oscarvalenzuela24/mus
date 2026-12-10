@@ -121,18 +121,46 @@ enum ArtworkComposer {
         return c
     }()
     static func resolvedFullBleed(cg: CGImage, preferFull: Bool, debugLog: ((String) -> Void)? = nil) -> Bool {
-        let key = "seam-\(Int(cg.width))x\(Int(cg.height))-\(cg.width)" as NSString
-        if let hit = seamDecCache.object(forKey: key) { return hit.boolValue }
+        // Clave por CONTENIDO (miniatura cuantizada con croma), no por tamaño:
+        // con la clave por dimensiones, la primera portada 640x640 fijaba la
+        // decision de TODAS las demas de la sesion.
+        let key = seamCacheKey(cg)
+        let bgNow = isBackgrounded
+        if !bgNow, let hit = seamDecCache.object(forKey: key as NSString) {
+            let forcedB = hit.boolValue
+            let resolved = forcedB ? true : preferFull
+            debugLog?("seamdec(hit) pref=\(preferFull ? "B" : "A") -> \(resolved ? "B" : "A")")
+            return resolved
+        }
         let structure = seamStructure(cg)
         let secure: Bool
         if structure > 1 {
             let dec = smartCrop(cg, targetAspect: 0.75)
             secure = dec.useFull
         } else { secure = false }
-        let resolved = (structure > 1 && secure) ? true : preferFull
-        seamDecCache.setObject(NSNumber(value: resolved), forKey: key)
-        debugLog?("seam structure=\(String(format: "%.2f", structure)) cropSeguro=\(secure) -> \(resolved ? "B" : "A")")
+        let forcedB = (structure > 1 && secure)
+        let resolved = forcedB ? true : preferFull
+        // No cachear sin Vision (background): la decision quedaria envenenada.
+        if !bgNow { seamDecCache.setObject(NSNumber(value: forcedB), forKey: key as NSString) }
+        debugLog?("seamdec structure=\(String(format: "%.2f", structure)) cropSeguro=\(secure) pref=\(preferFull ? "B" : "A") -> \(resolved ? "B" : "A")")
         return resolved
+    }
+
+    private static func seamCacheKey(_ cg: CGImage) -> String {
+        let TW = 96
+        let TH = max(8, Int((CGFloat(TW) * CGFloat(cg.height) / CGFloat(max(1, cg.width))).rounded()))
+        guard let ctx = CGContext(data: nil, width: TW, height: TH, bitsPerComponent: 8, bytesPerRow: TW * 4, space: srgb, bitmapInfo: bitmapInfo), let data = ctx.data else { return "seam-\(cg.width)x\(cg.height)" }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: TW, height: TH))
+        let px = data.bindMemory(to: UInt8.self, capacity: TW * TH * 4)
+        var k = "\(TW)x\(TH)|"
+        for i in stride(from: 0, to: TW * TH, by: 4) {
+            let o = i * 4
+            let l = Int((0.299 * Float(px[o + 2]) + 0.587 * Float(px[o + 1]) + 0.114 * Float(px[o])) / 255 * 16)
+            let r = Int(px[o + 2]) >> 6, g = Int(px[o + 1]) >> 6, b = Int(px[o]) >> 6
+            k += String(min(15, max(0, l)), radix: 16) + String(r, radix: 16) + String(g, radix: 16) + String(b, radix: 16)
+        }
+        return k
     }
 
     static func layers(for image: UIImage, size: CGSize, soft: Bool = true, fullBleed: Bool = false) -> Layers? {
@@ -184,6 +212,26 @@ enum ArtworkComposer {
         let bandH = H - coverH - bot
         let fh = 36
         let seamY = bot + coverH
+        // Detalle pegado al borde superior (letras/pelo): con fh corto y
+        // campo desde 1 fila, el campo coincide con la fila real de los
+        // glifos y la mascara propia apenas los toca.
+        var topDetail = 0.0
+        if let tc = CGContext(data: nil, width: W, height: coverH, bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb, bitmapInfo: bitmapInfo), let td = tc.data {
+            tc.interpolationQuality = .high
+            tc.draw(cg, in: CGRect(x: 0, y: 0, width: W, height: coverH))
+            let tp = td.bindMemory(to: UInt8.self, capacity: W * coverH * 4)
+            let rows10 = max(2, Int(Double(coverH) * 0.10))
+            var eng = 0.0, cnt = 0
+            for yy in 0..<rows10 { for xx in 0..<(W - 1) {
+                let i0 = yy * W * 4 + xx * 4, i1 = i0 + 4
+                let l0 = 0.299 * Double(tp[i0 + 2]) + 0.587 * Double(tp[i0 + 1]) + 0.114 * Double(tp[i0])
+                let l1 = 0.299 * Double(tp[i1 + 2]) + 0.587 * Double(tp[i1 + 1]) + 0.114 * Double(tp[i1])
+                eng += abs(l1 - l0); cnt += 1
+            } }
+            if cnt > 0 { topDetail = eng / Double(cnt) }
+        }
+        let fhEff = topDetail > 40 ? 12 : fh
+        let seamRowsEff = topDetail > 40 ? max(1, Int(Double(coverH) * 0.015)) : max(1, Int(Double(coverH) * 0.04))
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
         let ciCtx = isBackgrounded ? ciSoft : ci
         ctx.interpolationQuality = .high
@@ -193,8 +241,10 @@ enum ArtworkComposer {
         if let bgB = ciCtx.createCGImage(CIImage(cgImage: bgSmall).clampedToExtent().applyingGaussianBlur(sigma: 9).cropped(to: CGRect(x: 0, y: 0, width: W / 4, height: H / 4)), from: CGRect(x: 0, y: 0, width: W / 4, height: H / 4), format: .BGRA8, colorSpace: srgb) {
             ctx.draw(bgB, in: CGRect(x: 0, y: 0, width: W, height: H))
         }
-        // 2) Campo de costura: fila promedio del 4% superior, blur horizontal, estirada vertical
-        let seamRows = max(1, Int(Double(coverH) * 0.04))
+        // 2) Campo de costura: fila promedio del 4% superior, blur horizontal,
+        //    estirada vertical DILUYENDOSE hacia la media de esquinas del propio
+        //    campo con la altura (mata la columna rosa/cromática sin tocar la costura)
+        let seamRows = seamRowsEff
         var seamRowStore = [UInt8](repeating: 0, count: W * 4)
         if let sc = CGContext(data: nil, width: W, height: coverH, bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb, bitmapInfo: bitmapInfo), let sd = sc.data {
             sc.interpolationQuality = .high
@@ -207,17 +257,48 @@ enum ArtworkComposer {
             }
             if let seamImg = CGContext(data: &seamRowStore, width: W, height: 1, bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb, bitmapInfo: bitmapInfo)?.makeImage() {
                 let smoothRow = ciCtx.createCGImage(CIImage(cgImage: seamImg).clampedToExtent().applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: 24, kCIInputAngleKey: 0]).cropped(to: CGRect(x: 0, y: 0, width: W, height: 1)), from: CGRect(x: 0, y: 0, width: W, height: 1), format: .BGRA8, colorSpace: srgb) ?? seamImg
-                let topH = H - seamY + fh
+                // Media de esquinas del propio campo (robusta: mediana de los dos
+                // extremos tras el blur horizontal)
+                let cornerW = max(8, W / 8)
+                var eR = 0.0, eG = 0.0, eB = 0.0, eN = 0
+                if let sd2 = smoothRow.dataProvider?.data as CFData?, CFDataGetLength(sd2) >= smoothRow.bytesPerRow * smoothRow.height {
+                    let bp2 = CFDataGetBytePtr(sd2)!
+                    for xx in 0..<cornerW { for baseX in [0, W - cornerW] {
+                        let idx = (baseX + xx) * 4
+                        eB += Double(bp2[idx]); eG += Double(bp2[idx + 1]); eR += Double(bp2[idx + 2]); eN += 1
+                    } }
+                }
+                let cornerMean = eN > 0 ? (r: eR / Double(eN), g: eG / Double(eN), b: eB / Double(eN)) : (r: 110.0, g: 110.0, b: 110.0)
+                let topH = H - seamY + fhEff
                 if topH > 0, let mSeam = vMask(W, topH, stops: [(0, 1), (0.55, 1), (1, 0)]) {
-                    ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: seamY - fh, width: W, height: topH), mask: mSeam)
-                    ctx.draw(smoothRow, in: CGRect(x: 0, y: seamY - fh, width: W, height: topH))
-                    ctx.restoreGState()
+                    // Franja generada fila a fila: campo en la costura -> esquinas arriba
+                    var franja = [UInt8](repeating: 0, count: W * topH * 4)
+                    if let rd = smoothRow.dataProvider?.data as CFData?, CFDataGetLength(rd) >= smoothRow.bytesPerRow * smoothRow.height {
+                        let rp = CFDataGetBytePtr(rd)!
+                        for yy in 0..<topH {
+                            let t = Double(yy) / Double(max(1, topH - 1)) // 0 abajo (costura) -> 1 arriba
+                            let wgt = min(0.85, t * 0.85)
+                            for xx in 0..<W {
+                                let si = xx * 4
+                                let o = (yy * W + xx) * 4
+                                franja[o] = UInt8(max(0, min(255, Double(rp[si]) * (1 - wgt) + cornerMean.b * wgt)))
+                                franja[o + 1] = UInt8(max(0, min(255, Double(rp[si + 1]) * (1 - wgt) + cornerMean.g * wgt)))
+                                franja[o + 2] = UInt8(max(0, min(255, Double(rp[si + 2]) * (1 - wgt) + cornerMean.r * wgt)))
+                                franja[o + 3] = rp[si + 3]
+                            }
+                        }
+                        if let franjaImg = CGContext(data: &franja, width: W, height: topH, bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb, bitmapInfo: bitmapInfo)?.makeImage() {
+                            ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: seamY - fhEff, width: W, height: topH), mask: mSeam)
+                            ctx.draw(franjaImg, in: CGRect(x: 0, y: seamY - fhEff, width: W, height: topH))
+                            ctx.restoreGState()
+                        }
+                    }
                 }
             }
         }
-        // 3) Portada con mascara propia: opaca abajo, transparente en sus fh px superiores
+        // 3) Portada con mascara propia: opaca abajo, transparente en sus fhEff px superiores
         let coverHInt = coverH
-        if let mCov = vMask(W, coverHInt, stops: [(0, 1), (1 - CGFloat(fh) / CGFloat(max(1, coverHInt)), 1), (1, 0)]) {
+        if let mCov = vMask(W, coverHInt, stops: [(0, 1), (1 - CGFloat(fhEff) / CGFloat(max(1, coverHInt)), 1), (1, 0)]) {
             ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: bot, width: W, height: coverHInt), mask: mCov)
             ctx.draw(cg, in: CGRect(x: 0, y: bot, width: W, height: coverHInt))
             ctx.restoreGState()
@@ -1045,8 +1126,15 @@ enum ArtworkComposer {
 enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, onTallDone: (() -> Void)? = nil) {
         if ArtworkComposer.isBackgrounded { return }
-        render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: fullBleed,
-               out: dir.appendingPathComponent("art-\(hash)_3x4v8\(fullBleed ? "b" : "a").mp4"))
+        // El nombre lo decide la imagen QUE SE GENERA (resuelta), no la
+        // preferencia del llamador: si no, con auto-B el clip se escribe
+        // como v8a y los lectores lo buscan como v8b (nunca aparece).
+        let resolved: Bool
+        if let cg0 = ArtworkComposer.normalizedForDecision(image) {
+            resolved = ArtworkComposer.resolvedFullBleed(cg: cg0, preferFull: fullBleed)
+        } else { resolved = fullBleed }
+        render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: resolved,
+               out: dir.appendingPathComponent("art-\(hash)_3x4v8\(resolved ? "b" : "a").mp4"))
         onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
         if ArtworkComposer.isBackgrounded { return }
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,

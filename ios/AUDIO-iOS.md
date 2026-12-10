@@ -1160,6 +1160,64 @@ incluía `artID` (`-wait`→`-ok`); el centro clásico ya iba por
 con la línea `seamdec` del panel. Umbrales a calibrar con eso:
 Out of Time debería dar bajo; Adore You/palmeras alto.
 
+## 25. Auditoría completa (5 agentes) sobre las capturas: aplicados
+
+Verificado en código (los agentes confirmaron dos bugs míos y
+varios de diseño). Todo aplicado en orden:
+
+**Botones offline (reiniciaban)** — causa raíz: `rep='1'` duro en
+el publish (`index.html:3843`) + OR en Swift dejaban repeat-track
+pegado siempre → todo next era `play(currentFile)`. Ahora:
+- `rep` real desde JS (JSON manda); sin OR en Swift (en fallo de
+  parseo repeat=false).
+- `nativeNext` ya no repite (repeat solo al fin natural, y la
+  lista se publica también con repTrack).
+- `stop()/clearMedia()` limpian también repeat/ctx/índice.
+- `enterLocalMode` publica el espejo al entrar (asigna
+  `localFile` antes: sin eso el publish salía con el fichero
+  viejo y el tick re-adoptaba en bucle consumiendo la bolsa).
+  `adoptNativeFile` asigna `localFile=fname` antes de publicar.
+- Fallback nativo sin espejo: next/prev desde el directorio de
+  descargas ordenado (solo si hay fichero y no hay lista).
+- Prev fiable: seek(0) solo con duración/meta fiable
+  (`durationSec>0` y readyToPlay); si no, historial/fallback.
+  En JS, `curPos>3000` se ignora si la duración fuente es 0.
+- `play()` pone `userWantsPlaying=true` (si no, un play nativo
+  pausado por el sistema no reanudaba al desbloquear).
+- Poll local que pausa Spotify: va directo al endpoint
+  `/me/player/pause` (con token), NO por `spotifyControl('pause')`
+  (que en local interceptaba y pausaba EL LOCAL).
+
+**Parpadeo de portada** — gate anti-intermedios en `syncModel27`:
+sin imagen para un hash nuevo no se publica contenido nuevo (se
+conserva la última foto buena); artID/animID/públicos estables
+(hash+decisión, sin `-wait/-ok` ni sigs de ficheros); clips
+monotónicos (un `fileExists` transitorio no apaga la animada);
+`.nv` ya no borra el destino antes del reemplazo atómico.
+
+**Auto A/B y composición**:
+- Caché de decisión por CONTENIDO (miniatura con croma), no por
+  tamaño (640×640 fijaba una decisión para todas); no cachea en
+  background; log `seamdec` con hit/miss y preferencia.
+- Nombre de clip por la decisión de la IMAGEN que se genera
+  (antes: escritor por preferencia, lectores por resuelto →
+  clip tall jamás encontrado con pref A + auto B).
+- El tall online se ofrece con tall **declarado primero y
+  cuadrada sin sizes** (score WebKit: gana el declarado);
+  sondeo de AMBOS sufijos 8a/8b (guardando el que cargó) y
+  `metaKey` dinámico de nuevo (el tall SÍ entra en la primera
+  pista). Experimento reversible: si la foto del Lock online
+  muestra recuadro, se cierra el tema (online imposible sin
+  primacía, ya medido).
+- `ambientTall`: el campo se diluye hacia la media de esquinas
+  del propio campo con la altura (adiós columna rosa sin tocar
+  la costura); `fh`/filas de campo adaptativos con el detalle
+  del borde (letras pegadas: fh 12, campo de 1-2 filas).
+
+**Sin aplicar**: preview del clásico con nombre v7 residual
+(se recomputa por `layers()`, correcto aunque lento) y wrap de
+repeat-context nativo al agotar (JS reconcilia al despertar).
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

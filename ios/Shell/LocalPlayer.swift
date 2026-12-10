@@ -211,12 +211,13 @@ final class LocalPlayer: NSObject {
             self.interruptionActive = false // defensivo: un ended perdido no debe bloquear claim/sync para siempre
             ArtworkComposer.setBackgrounded(false)
             if self.artworkImage != nil { self.ensureTallJpeg(); self.ensureAnimatedClips() } // completar lo diferido en background (incl. tall B marcado .nv)
-            if self.artFullBleed, !self.coverRef.isEmpty {
+            if self.resolvedFullBleedNow(), !self.coverRef.isEmpty {
                 let h = self.artHash()
                 let d = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(h))
                 let nv = d.deletingPathExtension().appendingPathExtension("nv")
                 if FileManager.default.fileExists(atPath: nv.path) {
-                    try? FileManager.default.removeItem(at: d)
+                    // No borrar el destino: la escritura es atomica y reemplaza;
+                    // borrar antes crea una ventana sin tall (parpadeo).
                     try? FileManager.default.removeItem(at: nv)
                     if let img = self.artworkImage { self.ensureTallJpeg(image: img, hash: h) }
                 }
@@ -409,6 +410,7 @@ final class LocalPlayer: NSObject {
         player.replaceCurrentItem(with: item)
         registerLocalItemObservers(item)
         if startMs > 0 { item.seek(to: CMTime(seconds: startMs / 1000, preferredTimescale: 600)) }
+        userWantsPlaying = true
         player.play()
         markPlaying(true)
         if item.status == .failed {
@@ -428,16 +430,14 @@ final class LocalPlayer: NSObject {
     func setNextLocal(file: String, repeatTrack: Bool) {
         guard let data = file.data(using: .utf8),
               let m = try? JSONDecoder().decode(QueueMirror.self, from: data) else {
-            nextLocalFile = ""; nextLocalRepeatTrack = repeatTrack; nextLocalList = []; nextLocalCtx = false; nativeHist = []
+            nextLocalFile = ""; nextLocalRepeatTrack = false; nextLocalList = []; nextLocalCtx = false; nativeHist = []; Self.mirrorIdxFile = ""
             return
         }
         if m.cur != currentFile, !m.cur.isEmpty { nativeHist = [] }
         Self.mirrorIdxFile = m.cur
-        nextLocalFile = m.list.first?.f ?? ""
         nextLocalRepeatTrack = m.rep == 1
         nextLocalCtx = m.ctx == 1
-        nextLocalList = Array(m.list.dropFirst())
-        if repeatTrack { nextLocalRepeatTrack = true }
+        nextLocalList = m.list
     }
 
     private func playMirror(_ tr: MirrorTrack) {
@@ -455,12 +455,10 @@ final class LocalPlayer: NSObject {
             play(fileName: endedFile) // repite sin tocar el espejo (sigue siendo el mismo)
             return
         }
-        guard let first = nextLocalList.first ?? (nextLocalFile.isEmpty ? nil : MirrorTrack(f: nextLocalFile, t: "", a: "", c: "", d: 0)),
-              first.f != endedFile else {
-            // Lista agotada: con repeat-context se re-publica desde el espejo
-            // original guardado? No: el espejo ya se consumio; sin JS no hay
-            // vuelta al inicio (JS reconcilia al despertar y re-publica).
-            userWantsPlaying = false // fin de cola: no reanudar nada al desbloquear
+        guard let first = nextLocalList.first, first.f != endedFile else {
+            // Lista agotada sin siguiente: fin de cola (JS reconcilia al
+            // despertar y re-publica, incl. wrap de repeat-context).
+            userWantsPlaying = false
             return
         }
         if !endedFile.isEmpty { nativeHist.append(endedFile); if nativeHist.count > 100 { nativeHist.removeFirst() } }
@@ -469,7 +467,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func nativeNext() {
-        if nextLocalRepeatTrack, !currentFile.isEmpty { play(fileName: currentFile); return }
+        // Next MANUAL siempre salta (repeat-track solo aplica al fin natural).
         guard let first = nextLocalList.first else { return }
         if !currentFile.isEmpty { nativeHist.append(currentFile); if nativeHist.count > 100 { nativeHist.removeFirst() } }
         nextLocalList.removeFirst()
@@ -573,7 +571,7 @@ final class LocalPlayer: NSObject {
         wasPlayingBeforeInterruption = false
         interruptionActive = false
         userWantsPlaying = false
-        nextLocalList = []; nextLocalFile = ""; nativeHist = []
+        nextLocalList = []; nextLocalFile = ""; nativeHist = []; nextLocalRepeatTrack = false; nextLocalCtx = false; Self.mirrorIdxFile = ""
         setKeepAlive(false)
         player.pause()
         player.replaceCurrentItem(with: nil)
@@ -753,6 +751,8 @@ final class LocalPlayer: NSObject {
         }
         #endif
         lastPrimaryTitle = ""; primaryConfirmed = false; webPlaying = false
+        nextLocalRepeatTrack = false; nextLocalCtx = false; nextLocalList = []; nextLocalFile = ""; nativeHist = []; Self.mirrorIdxFile = ""
+        userWantsPlaying = false
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         title = ""; artist = ""; coverRef = ""; coverBase = nil; artworkImage = nil; durationSec = 0
@@ -797,27 +797,52 @@ final class LocalPlayer: NSObject {
 
     #if canImport(NowPlaying)
     @available(iOS 27.0, *)
+    private var lastGoodHash = ""
+    private var lastGoodArtwork: UIImage?
+    private var lastGoodSqURL: URL?
+    private var lastGoodTallURL: URL?
+    private var lastGoodAnimID = ""
+    private var lastGoodTjURL: URL?
+
     private func syncModel27(_ m: NowPlayingModel) {
         // El modelo es @MainActor: se lee el estado aqui y se muta en el hop.
         let t = title, a = artist, dur = durationSec > 0 ? durationSec : 0, el = elapsedNow(), playing = isPlayingNow, tsNow = Date() // sin meta.dur: 0, nunca item.duration (~2x)
-        let img = artworkImage
-        let artID = "mus-art-" + artHash() + (artworkImage != nil ? "-ok" : "-wait")
         let hashNow = artHash()
+        let imgNow = artworkImage
+        // GATE anti-parpadeo: sin imagen todavia para un hash NUEVO, no publicar
+        // contenido nuevo (ni -wait que lanza, ni animID que flips): el Lock
+        // conserva la ultima foto buena unos ms hasta que loadArtwork termina
+        // (en local es sincrono; en remoto, solo hasta que llegue la imagen).
+        if imgNow == nil, hashNow != lastGoodHash, lastGoodArtwork != nil {
+            return
+        }
+        let img = imgNow ?? lastGoodArtwork
+        let artID = "mus-art-" + hashNow
         let sqURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_1x1v3.mp4")
         let tallURL = MusSchemeHandler.musDir.appendingPathComponent(tallClipName(hashNow))
-        let sq = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
-        let tall = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
+        let sqDisc = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
+        let tallDisc = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
+        // Clips monotónicos: una vez publicados no se apagan por un fileExists
+        // transitorio (generación/regen en vuelo).
+        let sq = sqDisc ?? (hashNow == lastGoodHash ? lastGoodSqURL : nil)
+        let tall = tallDisc ?? (hashNow == lastGoodHash ? lastGoodTallURL : nil)
         func sig(_ u: URL) -> Int { ((try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber)?.intValue ?? 0) }
-        let fb = artFullBleed
+        let fb = resolvedFullBleedNow()
         let tjURL = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hashNow))
         let tjSig = ((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.size] as? NSNumber)?.intValue ?? 0) + Int(((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))
-        let animID = "mus-anim-\(hashNow)-\(sig(sqURL))-\(sig(tallURL))-\(tjSig)-\(img != nil ? "ok" : "wait")-\(artFullBleed ? "v6b" : "v6a")"
+        // animID estable por hash+decisión (sin sigs ni ok/wait): la firma del
+        // tall solo afecta a la clave interna de preview, no al id público.
+        let animID = "mus-anim-\(hashNow)-\(fb ? "b" : "a")"
         if !t.isEmpty && t != lastPrimaryTitle { primaryConfirmed = false }
+        lastGoodHash = hashNow
+        if let imgNow { lastGoodArtwork = imgNow }
+        lastGoodSqURL = sq; lastGoodTallURL = tall; lastGoodAnimID = animID; lastGoodTjURL = tjURL
         Task { @MainActor in
             m.title = t; m.artist = a; m.durationSec = dur; m.elapsedSec = el; m.timestamp = tsNow
             m.isPlaying = playing; m.artworkImage = img; m.artworkID = artID; m.artFullBleed = fb; m.tallJpegURL = tjURL
             m.clipSquareURL = sq; m.clipTallURL = tall; m.animatedArtworkID = animID
         }
+        _ = tjSig; _ = sig
         if !t.isEmpty { requestPrimary27() }
     }
 
