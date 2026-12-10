@@ -885,6 +885,7 @@ final class LocalPlayer: NSObject {
         let tjSig = ((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.size] as? NSNumber)?.intValue ?? 0) + Int(((try? FileManager.default.attributesOfItem(atPath: tjURL.path)[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0))
         // animID estable por hash+decisión (sin sigs ni ok/wait): la firma del
         // tall solo afecta a la clave interna de preview, no al id público.
+        let animID = "mus-anim-\(hashNow)-\(fb ? "b" : "a")"
         // Con gate: reutilizar id/animID/clips de la ultima foto buena (nada flipa).
         let pubArtID = gated ? "mus-art-\(lastGoodHash)" : artID
         let pubAnimID = gated ? lastGoodAnimID : animID
