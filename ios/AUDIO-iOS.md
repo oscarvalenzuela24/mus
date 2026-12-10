@@ -2432,3 +2432,30 @@ Pendiente en dispositivo: playlist online mixta bloqueada (next×3 rápido →
 pause → play → prev, siempre dentro de la playlist), offline con fin de
 pista en álbum, y debugRing ya sin spam (`stream-start/stream-local/
 stream-ready`, `framework27 … tall=… anim=…` legible).
+
+## §42 Primacía sin robo clásico, dedupe play/pause unificado y preheat amplio (Texto 21)
+
+La captura (1:1 + 0:00 + ❚❚ tras 1-2 saltos online bloqueado) y el código de
+f1214e8 confirman tres cosas (verificado con agente): el toggle se traducía
+a play/pause ANTES del dedupe (la 2ª entrega leía isPlayingNow ya volteado y
+rebotaba), `claimAudioSession` activaba la sesión clásica
+`MPNowPlayingSession` en cada claim nativo (en la ventana 0:00 SpringBoard
+mostraba la tarjeta clásica 1:1), y el preheat de arranque corría antes de
+que JS publicara el espejo (aunque `setNextLocal` ya precalienta al llegar).
+
+- **Dedupe unificado 350 ms** para el grupo play/pause/toggle: el toggle ya
+  no se traduce en el target; `handleRemoteCommand` traduce a
+  `effectiveCmd` DESPUÉS de ambos dedupes (180 ms por string + 350 ms por
+  grupo), así la doble entrega sesión+shared no rebota pause→play.
+  `pause()` además cierra la transición en todo modo nativo.
+- **La clásica ya no roba el Lock**: con iOS 27 + npModel + pista nativa,
+  `claimAudioSession` no llama a `becomeActiveIfPossible` de la sesión
+  clásica (queda el setActive de AVAudioSession). Y `playOnlineStream`
+  pide primacía force una sola vez por pista al sonar de verdad
+  (stream-ready), sin depender del tick.
+- **Preheat**: ventana por térmica — 6 adelante en streaming con teléfono
+  fresco, 3 en fair/local, 1 en serio/crítico/low-power.
+
+Pendiente del iPhone: confirmar si en 0:00 sonaba o estaba muda y cómo
+reaccionaba Pausa; si reaparece 1:1, el log ya trae `cmd-dedupe`,
+`primaria=`, `tall=` por pista para cerrar el último cabo.

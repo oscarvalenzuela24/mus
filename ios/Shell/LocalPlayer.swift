@@ -533,7 +533,10 @@ final class LocalPlayer: NSObject {
             // Cualquier .playback sirve (WebKit puede usar modo/opciones propios):
             // NO reconfigurar la sesion compartida, solo re-activarla en silencio.
             do { try s.setActive(true); lastClaimAt = now } catch {}
-            if !currentFile.isEmpty { session?.becomeActiveIfPossible(completion: nil) }
+            if !currentFile.isEmpty {
+                let classicOK: Bool = if #available(iOS 27.0, *) { npModel == nil } else { true }
+                if classicOK { session?.becomeActiveIfPossible(completion: nil) }
+            }
             return
         }
         do {
@@ -544,8 +547,12 @@ final class LocalPlayer: NSObject {
             lastClaimAt = now // no reintentar en cada publish si falla
             return
         }
-        // Solo con fichero local: con fuente web (aunque este en pausa) la primaria es de WebKit.
-        if !currentFile.isEmpty { session?.becomeActiveIfPossible(completion: nil) }
+        // Solo con fichero local y sin framework iOS 27: con npModel la clasica
+        // le robaria el Lock 3:4 a NowPlayingSession durante el arranque (§42).
+        if !currentFile.isEmpty {
+            let classicOK: Bool = if #available(iOS 27.0, *) { npModel == nil } else { true }
+            if classicOK { session?.becomeActiveIfPossible(completion: nil) }
+        }
     }
 
     // MARK: Reproducción local (mismos nombres que el puente Android)
@@ -775,6 +782,7 @@ final class LocalPlayer: NSObject {
                     if self.userWantsPlaying {
                         self.player.play()
                         self.markPlaying(true)
+                        self.requestPrimary27(force: true)
                     } else {
                         self.player.pause()
                         self.markPlaying(false)
@@ -1125,7 +1133,7 @@ final class LocalPlayer: NSObject {
         userWantsPlaying = false
         pausedTicks = 0; waitingTicks = 0
         remoteReassertWork?.cancel(); remoteReassertWork = nil
-        if currentFile.hasPrefix("stream:") {
+        if !currentFile.isEmpty && !webPlaying {
             endStreamTransition(stopKeepAlive: true)
         }
         player.pause()
@@ -1168,22 +1176,32 @@ final class LocalPlayer: NSObject {
         }
         lastRemoteCmd = cmd
         lastRemoteCmdAt = now
+        let isPlayPause = (cmd == "pause" || cmd == "play" || cmd == "togglePlayPause")
+        if isPlayPause {
+            if now.timeIntervalSince(lastPlayPauseAt) < 0.35 {
+                onDebug?("cmd-dedupe \(cmd)")
+                return
+            }
+            lastPlayPauseAt = now
+        }
         onDebug?("cmd=\(cmd) file=\(!currentFile.isEmpty) res=\(isResolvingStream) lista=\(nextLocalList.count) hist=\(nativeHist.count)")
         scheduleRemoteReassert()
+        // Traducir el toggle DESPUES del dedupe: si la 2ª entrega lo resolviera
+        // antes, leeria isPlayingNow ya volteado y rebotaria pause->play (§42).
+        let effectiveCmd = (cmd == "togglePlayPause") ? (isPlayingNow ? "pause" : "play") : cmd
+        if effectiveCmd == "play", !currentFile.isEmpty { resume(); return }
+        if effectiveCmd == "pause", !currentFile.isEmpty { pause(); return }
         if cmd == "togglePlayPause" {
-            if !currentFile.isEmpty { isPlayingNow ? pause() : resume(); return }
             if !isPlayingNow, !title.isEmpty, keepAlivePlayer?.timeControlStatus != .playing {
                 ensureKeepAlivePlayer(); keepAlivePlayer?.play() // SDK aun pausado: reintegro seguro
             }
             onMediaCommand?(cmd); return
         }
-        if cmd == "play", !currentFile.isEmpty { resume(); return }
-        if cmd == "pause", !currentFile.isEmpty { pause(); return }
         // Reintegro del looper en el instante del play del Lock: el SDK sigue
         // en pausa en este momento (JS aun no reanudo), asi que arrancarlo no
         // compite. Sin esto, tras una pausa larga (>10 min, looper apagado)
         // el play desde el Lock sonaba sin guardian y moria al bloquear.
-        if cmd == "play", currentFile.isEmpty, !title.isEmpty, keepAlivePlayer?.timeControlStatus != .playing {
+        if effectiveCmd == "play", currentFile.isEmpty, !title.isEmpty, keepAlivePlayer?.timeControlStatus != .playing {
             ensureKeepAlivePlayer(); keepAlivePlayer?.play()
         }
         // Con fichero local (o espejo), next/prev se resuelven SIEMPRE en
@@ -1999,7 +2017,14 @@ final class LocalPlayer: NSObject {
     private func preheatNeighborsInForeground() {
         guard !ArtworkComposer.isBackgrounded, UIApplication.shared.applicationState == .active else { return }
         let thermal = ProcessInfo.processInfo.thermalState
-        let maxAhead = (thermal == .serious || thermal == .critical || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 1 : 3
+        let maxAhead: Int
+        if thermal == .serious || thermal == .critical || ProcessInfo.processInfo.isLowPowerModeEnabled {
+            maxAhead = 1
+        } else if thermal == .fair {
+            maxAhead = 3
+        } else {
+            maxAhead = currentFile.hasPrefix("stream:") ? 6 : 3
+        }
         var covers: [String] = []
         let curHash = artHash()
         var seen = Set<String>()
@@ -2123,6 +2148,7 @@ final class LocalPlayer: NSObject {
     private var sharedCommandsRegistered = false
     private var lastRemoteCmd = ""
     private var lastRemoteCmdAt: Date = .distantPast
+    private var lastPlayPauseAt: Date = .distantPast
     private var streamRequestID: Int = 0
     private var isResolvingStream = false
 
@@ -2157,11 +2183,8 @@ final class LocalPlayer: NSObject {
 
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self else { return .success }
-            if !self.currentFile.isEmpty {
-                self.handleRemoteCommand(self.isPlayingNow ? "pause" : "play")
-                return .success
-            }
-            if !self.isPlayingNow, !self.title.isEmpty, self.keepAlivePlayer?.timeControlStatus != .playing {
+            if self.currentFile.isEmpty, !self.isPlayingNow, !self.title.isEmpty,
+               self.keepAlivePlayer?.timeControlStatus != .playing {
                 self.ensureKeepAlivePlayer(); self.keepAlivePlayer?.play() // SDK aun pausado: reintegro seguro
             }
             self.handleRemoteCommand("togglePlayPause")
