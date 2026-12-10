@@ -1880,3 +1880,89 @@ mezclaría ambas pruebas. Hallazgos verificados por lectura directa:
 5. **Avance nativo mínimo** al fin de tema (espejo de siguiente).
 6. Detección: veto por caja individual si la matriz lo pide;
    marco exige escalón entre filas consecutivas.
+
+## §30 Diseño quirúrgico v11 + fixes de auditoría (Claude 22 + ChatGPT)
+
+### Decisión de portada (canvas unificado, sin A/B manual)
+- Una sola imagen 720×960 por portada: fondo = la propia portada a pantalla
+  completa con giro suave (`CITwirlDistortion`, ángulo 0,45, radio 0,55·max)
+  + gaussiano fuerte a media resolución; encima la portada nítida pegada
+  abajo con máscara **smoothstep larga** (~32 % de su alto, tope 280 px).
+  El fondo contiene los mismos colores/texturas que la capa nítida: no hay
+  franja de costura ni `cornerMean` (desaparece el bug de la Y invertida).
+- Si el recorte B es seguro (`smartCrop` + puerta de retención), el lienzo
+  va a sangre completa (como antes). La preferencia A/B de la app queda
+  como sesgo de la decisión resuelta, no como interruptor duro.
+- Clip tall **estático** (sin Ken Burns ni cambios de brillo: decisión de
+  producto previa se mantiene frente a la propuesta genérica). Online
+  sigue cuadrada 512 honesta (techo WebKit medido, §29/`e52f4c0`).
+- Nombres nuevos: `art-<hash>_3x4v11a/b.mp4`, `art-<hash>_tall11a/b.jpg`
+  (JS `tallSuffix` sincronizado). `ambientTall` queda de fallback si el
+  canvas unificado devuelve nil. Primera ejecución regenera (calienta):
+  no mezclar esa prueba con la de pausa offline.
+- `Lb` del oscurecido se mide recortando la zona superior **ya compuesta**
+  (geometría explícita), no leyendo filas del búfer del lienzo.
+
+### Fixes aplicados (verificados por lectura de código; JS con `node --check`)
+Offline: carrera de lanzamiento (`__localLaunching`: el tick no adopta el
+fichero viejo durante el `await` de `pauseSpotifyFirst`); seek inicial
+consumido una sola vez y aplicado en Swift al quedar `.readyToPlay`
+(`pendingStartMs`); `play()` valida existencia ANTES de tocar estado y
+recibe la duración verificada `dlmeta` por el puente (Lock sin caer a 0);
+grupo de cola desde `dlmeta.pl` (un suelto no hereda la playlist previa);
+bolsa por lectura al publicar el espejo (`ensureDlBag` sin consumirla) +
+historial/bolsa coherentes al adoptar un avance nativo; toggles locales
+republican el espejo; repeat local separado (`sp_dlrepeat`/`localRep`,
+`effRepeat()`); wrap repeat-context en next/prev locales; cola de 1 tema
+con `forceRestart` (no pausa); `stopLocalAudio` limpia
+`__resumeSpotifyAfterLocal` (los avances la guardan/restauran); sin corte
+prematuro por `M.dur-250`; badge ▶ con `localNativeOn`; boot adopta el
+fichero nativo también pausado; rescate YouTube guarda portada + `dlmeta`;
+`enterLocalMode` pausa de verdad el guardián JS.
+Swift espejo: `coverBase` canónica (hash por nombre de fichero, no por URL
+completa) en `playMirror`/`setMediaInfo`; `nativeHist` con metadatos
+completos (prev ya no borra título/duración ni sale de la playlist);
+next al final de un espejo válido no salta al directorio global;
+contadores de rescate reseteados en play/pause/resume/seek/stop y
+`errStreak` al sonar con progreso; gate de foto con `coverRef` vacío no
+hereda la anterior; `clearMedia` con guarda si hay local cargado;
+`setKeepAlive(false)` no pausa el looper en primer plano con título web;
+modelo framework limpio siempre en fuente web (sin comparar títulos);
+centro clásico web con throttle por firma (solo reescribe si cambió).
+Online: `alive` solo desde `/me/player/devices` (el `track_window`
+cacheado retenía dispositivos expulsados); reconexión conservando
+`context_uri` (playlist/álbum/DJ) y posición; sellos `lastSkipAt`/
+`lastPollTrack` al elegir pista (sin rescate falso <3,5 s); guarda de 12 s
+solo con `localActive` (dispositivos externos ya no se suprimen);
+`pushMedia` sin sondeo tall ni sufijos en `metaKey`; `playBody` espera la
+activación SDK antes del PUT local y sin doble play en `tryExternal`;
+`spotifyApiReq` sin bypass del cooldown; local-primero antes de
+`is_playable`/fallbacks en `playTrackSmart`.
+Infra: fuera `layersInFlight` (solo `NSCache` con límite); decisión de
+portada cacheada por hash+preferencia (sin miniatura por publish); HEAD
+de `LocalServer` cierra tras enviar cabeceras; cola de comandos con
+fecha original (`originalAt`) y dedupe por `pressId` en `enqueueMediaCmd`;
+`Innertube.download` no copia el `.tmp` si expiró por cancelación.
+
+### No aplicado (a propósito, con motivo)
+- **`flipY` en las cajas de Vision**: `heatGrid` ya compensa la Y (rejilla
+  con origen abajo, `hy = h-1-hyRaw`) y la detección está validada en
+  dispositivo (matriz §9/§25). Invertir las cajas rompería lo que funciona;
+  se trata como no verificado.
+- **Nil de los centros clásicos en web**: se mantiene la escritura con
+  throttle por firma en vez de `nowPlayingInfo = nil` cuando
+  `classicTrial == false`, porque la ruta online verificada en dispositivo
+  (Lock rápido al bloquear, JS suspendido) depende de la metadata nativa.
+- **Ken Burns/rebound del diseño genérico**: contradice la decisión de
+  producto (tall estático). El canvas unificado es el fondo; si se quiere
+  movimiento, se añade sobre este lienzo sin tocar la composición.
+- Paso 4 de `ambientTall` (fallback): se conserva tal cual; el camino vivo
+  es `unifiedTall`.
+
+### Pendiente de dispositivo (matriz obligatoria)
+Fotos A/B de Type Shit/STARBOY/Out of Time/Adore You/Sign of the Times/
+TU VAS SIN con el canvas v11 (¿se nota el borde de la capa nítida? →
+acortar fundido; ¿fondo «loco»? → bajar ángulo del twirl a la mitad);
+offline bloqueado (fin de 3 temas, next/prev ×3, duración desde el
+primer segundo, badge ▶); online bloqueado 3–5 min + pausa/next de Lock
+(reconexión con contexto); cambio de pista <3,5 s sin rescate YouTube.

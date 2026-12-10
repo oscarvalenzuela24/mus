@@ -159,8 +159,14 @@ final class LocalServer {
             var out = "HTTP/1.1 \(status)\r\n"
             for (k, v) in h { out += "\(k): \(v)\r\n" }
             out += "\r\n"
+            if method == "HEAD" {
+                // HEAD: cerrar SOLO tras enviar las cabeceras (antes el
+                // cancel inmediato cortaba la respuesta en vuelo).
+                try? file.close()
+                conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                return
+            }
             conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in })
-            if method == "HEAD" { try? file.close(); conn.cancel(); return }
             sendFileChunks(conn, handle: file, remaining: contentLength)
             return
         }

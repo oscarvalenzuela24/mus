@@ -55,7 +55,7 @@ if (!window.NativeBridge) {
     ytDownload: function(v, b){ var id = ++__seq; call('ytDownload', [v, b, id]); return id; },
     downloadStatus: function(id){ return __cache['dl:' + id] || 'working'; },
     deleteDownload: function(f){ call('deleteDownload', [f]); },
-    playLocalFileNative: function(f, s){ call('playLocalFileNative', [f, s || 0]); },
+    playLocalFileNative: function(f, s, d){ call('playLocalFileNative', [f, s || 0, d || 0]); },
     setNextLocal: function(f, r){ call('setNextLocal', [f, r]); },
     regenArtwork: function(){ call('regenArtwork', []); },
     pauseLocalNative: function(){ call('pauseLocalNative'); },
@@ -555,6 +555,10 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private func enqueueMediaCmd(_ cmd: String, at: Date = Date(), pressId: String = "") {
+        // Sin duplicados por press-id: el watchdog y el evaluate tardío no
+        // deben encolar dos veces el mismo toque (el JS también deduplica,
+        // pero la cola no debe llevar copias).
+        if !pressId.isEmpty, pendingMediaCmds.contains(where: { $0.2 == pressId }) { return }
         if cmd.hasPrefix("seek:") { pendingMediaCmds.removeAll { $0.0.hasPrefix("seek:") } }
         pendingMediaCmds.append((cmd, at, pressId))
         if pendingMediaCmds.count > 8 { pendingMediaCmds.removeFirst(pendingMediaCmds.count - 8) }
@@ -573,14 +577,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         let fresh = pendingMediaCmds.filter { now.timeIntervalSince($0.1) < cmdTTL($0.0) }
         pendingMediaCmds = []
         var last: String? = nil
-        for (cmd, _, pid) in fresh {
+        for (cmd, at, pid) in fresh {
             if (cmd == "play" || cmd == "pause"), cmd == last { continue }
             last = cmd
-            execMediaCommand(cmd, pressId: pid)
+            execMediaCommand(cmd, pressId: pid, originalAt: at)
         }
     }
 
-    private func execMediaCommand(_ cmd: String, pressId: String = "") {
+    private func execMediaCommand(_ cmd: String, pressId: String = "", originalAt: Date? = nil) {
         // Online el comando se ejecuta en JS. Se intenta TAMBIEN en segundo
         // plano (Lock Screen): si el WebContent esta vivo, se ejecuta al
         // momento; si esta suspendido, evaluate responde error y el comando
@@ -596,7 +600,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             self?.webView.evaluateJavaScript(js) { [weak self] _, error in
                 answered = true
                 guard let self, error != nil else { return }
-                self.enqueueMediaCmd(cmd, pressId: pid)
+                self.enqueueMediaCmd(cmd, at: originalAt ?? Date(), pressId: pid)
                 if UIApplication.shared.applicationState == .active {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
                 }
@@ -607,7 +611,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             // evaluate original despierta despues.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self, !answered else { return }
-                self.enqueueMediaCmd(cmd, pressId: pid)
+                self.enqueueMediaCmd(cmd, at: originalAt ?? Date(), pressId: pid)
                 if UIApplication.shared.applicationState == .active {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
                 }
@@ -727,7 +731,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             if let safe = MusSchemeHandler.safeName(s(0)) {
                 pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
                 pendingMediaCmds.removeAll()
-                player.play(fileName: safe, startMs: n(1))
+                player.play(fileName: safe, startMs: n(1), durationMs: n(2))
             }
         case "setNextLocal":
             player.setNextLocal(file: s(0), repeatTrack: s(1) == "1")

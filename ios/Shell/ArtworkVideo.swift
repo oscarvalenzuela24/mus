@@ -3,14 +3,19 @@ import UIKit
 import Vision
 
 // Genera el clip de vídeo local que pide MPMediaItemAnimatedArtwork (iOS 26+)
-// desde la portada estática. En vertical la portada va pegada abajo y arriba se
-// extiende con un fade detallado de sus propias filas superiores: exacto en la
-// costura y disolviéndose con desenfoque progresivo (más difuso cuanto más lejos), colores
-// que siguen la paleta de la portada y oscurecido hacia arriba para que el reloj
-// se lea limpio (el sistema muestra el clip a pantalla completa en el Lock). El
-// bucle (e = 0→1→0) cierra sin salto. Se genera una vez por portada y se cachea:
-//   art-<hash>_1x1v3.mp4  (720x720)
-//   art-<hash>_3x4v3.mp4  (720x960)
+// desde la portada estática. Diseño quirúrgico (canvas unificado, v11):
+// una sola decisión por portada, sin elegir A/B a mano. Si el recorte B es
+// seguro (smartCrop), el lienzo va a sangre completa y estático. Si no, se
+// reconstruye UNA imagen 720x960: fondo = la propia portada a pantalla
+// completa con un giro suave (CITwirlDistortion) + desenfoque fuerte, y
+// encima la portada nítida pegada abajo fundiéndose con una máscara
+// smoothstep larga (~30% del alto): el fondo contiene los mismos colores y
+// texturas que la capa nítida, así que no hay costura visible. Oscurecido
+// adaptativo arriba para el reloj. El clip tall es ESTÁTICO (sin Ken Burns
+// ni cambios de brillo, decisión de producto): el primer fotograma es el
+// lienzo y el bucle no salta. Se genera una vez por portada y se cachea:
+//   art-<hash>_1x1v3.mp4   (720x720, zoom suave histórico)
+//   art-<hash>_3x4v11a/b.mp4 (720x960, canvas unificado / recorte seguro)
 
 enum ArtworkMode { case square, tall }
 
@@ -26,24 +31,20 @@ enum ArtworkComposer {
         return c
     }()
     private static let layersLock = NSLock()
-    private static var layersInFlight: [String: Layers] = [:]
     static func memoizedLayers(for image: UIImage, size: CGSize, soft: Bool, fullBleed: Bool, hash: String) -> Layers? {
         let key = "\(hash)|\(Int(size.width))x\(Int(size.height))|\(soft ? "s" : "h")|\(fullBleed ? "b" : "a")"
         if let hit = layersCache.object(forKey: key as NSString) as? _LayersBox { return hit.v }
-        layersLock.lock()
-        if let hit = layersInFlight[key] { layersLock.unlock(); return hit }
-        layersLock.unlock()
         let wasBg = isBackgrounded
         guard let L = layers(for: image, size: size, soft: soft, fullBleed: fullBleed) else { return nil }
-        layersLock.lock()
         // Sin Vision (background al entrar O al salir): NO memoizar — la
         // entrada envenenaria la regeneracion en primer plano (recorte .nv
-        // rehecho devolveria el recorte pobre cacheado).
+        // rehecho devolveria el recorte pobre cacheado). Solo layersCache
+        // (NSCache con countLimit): nada de retener capas 720x960 a mano.
         if !wasBg && !isBackgrounded {
-            layersInFlight[key] = L
+            layersLock.lock()
             layersCache.setObject(_LayersBox(L), forKey: key as NSString)
+            layersLock.unlock()
         }
-        layersLock.unlock()
         return L
     }
     private final class _LayersBox: NSObject { let v: Layers; init(_ v: Layers) { self.v = v } }
@@ -176,11 +177,12 @@ enum ArtworkComposer {
                 if dec.useFull, let fb = aspectFill(cg, size: size, offX: dec.offX, offY: dec.offY) {
                     return Layers(cover: fb, ext: fb, extSoft: nil, fullBleed: true, anchorX: dec.ax, anchorY: dec.ay, zoomFactor: dec.zoom)
                 }
-                guard let pair = ambientTall(cg, size: size, soft: false, neutral: true) else { return nil }
+                let pair = unifiedTall(cg, size: size, soft: soft, neutral: true) ?? ambientTall(cg, size: size, soft: false, neutral: true)
+                guard let pair else { return nil }
                 return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
             }
             // Sin composicion vertical valida: nil (antes se devolvia la portada cuadrada y se estiraba a 3:4).
-            guard let pair = ambientTall(cg, size: size, soft: soft) else { return nil }
+            guard let pair = unifiedTall(cg, size: size, soft: soft) ?? ambientTall(cg, size: size, soft: soft) else { return nil }
             return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
         }
         return Layers(cover: cg, ext: cg, extSoft: nil, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
@@ -319,6 +321,95 @@ enum ArtworkComposer {
             if alphaT > 0, let mTopBand = vMask(W, bandH, stops: [(0, 0), (0.35, alphaT * 0.45), (1, alphaT)]) {
                 ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: seamY, width: W, height: bandH), mask: mTopBand)
                 ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: seamY, width: W, height: bandH))
+                ctx.restoreGState()
+            }
+        }
+        guard let img = ctx.makeImage() else { return nil }
+        return (img, soft ? img : nil)
+    }
+
+    /// Canvas unificado quirúrgico (v11): UNA imagen 720x960 sin costura.
+    /// Fondo = la propia portada a pantalla completa con giro suave
+    /// (CITwirlDistortion, como el fondo de Apple Music: copias de la misma
+    /// imagen transformadas) + desenfoque fuerte a media resolución; encima,
+    /// la portada nítida pegada abajo con máscara smoothstep larga en su
+    /// borde superior (~32% de su alto, topada a 280 px): se funde EN el
+    /// fondo porque el fondo ya contiene sus colores/texturas. Sin franja de
+    /// costura ni cornerMean (el bug de la Y invertida desaparece con la
+    /// técnica). Oscurecido adaptativo medido sobre la banda SUPERIOR real
+    /// (recorte geométrico, no filas del búfer del lienzo). Estático: las
+    /// dos variantes son la misma imagen (sin respiro ni zoom en tall).
+    private static func unifiedTall(_ cg: CGImage, size: CGSize, soft: Bool, neutral: Bool = false) -> (ext: CGImage, soft: CGImage?)? {
+        let W = Int(size.width), H = Int(size.height)
+        let coverH = Int((CGFloat(cg.height) * CGFloat(W) / CGFloat(max(1, cg.width))).rounded())
+        guard coverH >= 2 else { return nil }
+        let bot = 8
+        let bandH = H - coverH - bot
+        if bandH < 48 || coverH >= H - 8 {
+            guard let af = aspectFill(cg, size: size) else { return nil }
+            return (af, soft ? af : nil)
+        }
+        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
+        let ciCtx = isBackgrounded ? ciSoft : ci
+        ctx.interpolationQuality = .high
+        ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        // 1) Fondo torcido: aspect-fill a media resolución + twirl suave +
+        //    gaussiano fuerte; al ampliarlo con interpolación alta el blur
+        //    cubre igual y cuesta ~1/4. Si el filtro falla, el aspect-fill
+        //    ampliado sin torcer (mismos colores, sin costura posible).
+        let W2 = max(2, W / 2), H2 = max(2, H / 2)
+        let smallRect = CGRect(x: 0, y: 0, width: W2, height: H2)
+        let bgSmall = aspectFill(cg, size: CGSize(width: W2, height: H2)) ?? cg
+        var bgImg: CGImage?
+        let twirled = CIImage(cgImage: bgSmall).clampedToExtent()
+            .applyingFilter("CITwirlDistortion", parameters: [
+                kCIInputCenterKey: CIVector(x: Double(W2) / 2, y: Double(H2) / 2),
+                kCIInputRadiusKey: Double(max(W2, H2)) * 0.55,
+                kCIInputAngleKey: 0.45])
+            .applyingGaussianBlur(sigma: 16)
+            .cropped(to: smallRect)
+        bgImg = ciCtx.createCGImage(twirled, from: smallRect, format: .BGRA8, colorSpace: srgb)
+        let bgFull = bgImg ?? bgSmall
+        ctx.draw(bgFull, in: CGRect(x: 0, y: 0, width: W, height: H))
+        // 2) Portada nítida abajo con fundido smoothstep largo (su propia
+        //    máscara: opaca salvo los fadePx superiores, que se disuelven
+        //    en el fondo torcido con curva suave, sin línea ni reflejo).
+        let fadePx = min(280, max(36, Int(Double(coverH) * 0.32)))
+        let fadeFrac = CGFloat(fadePx) / CGFloat(max(1, coverH))
+        var stops: [(CGFloat, CGFloat)] = [(0, 1), (1 - fadeFrac, 1)]
+        for u in [0.25, 0.5, 0.75, 1.0] {
+            let sm = u * u * (3 - 2 * u)
+            stops.append((1 - fadeFrac + CGFloat(u) * fadeFrac, CGFloat(1 - sm)))
+        }
+        if let mCov = vMask(W, coverH, stops: stops) {
+            ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: bot, width: W, height: coverH), mask: mCov)
+            ctx.draw(cg, in: CGRect(x: 0, y: bot, width: W, height: coverH))
+            ctx.restoreGState()
+        } else {
+            ctx.draw(cg, in: CGRect(x: 0, y: bot, width: W, height: coverH))
+        }
+        // 3) Oscurecido adaptativo superior (reloj legible), salvo neutro.
+        //    Lb se mide recortando la zona superior YA COMPUESTA (donde va
+        //    el reloj): geometría explícita, sin depender del orden de
+        //    filas del búfer del lienzo.
+        if !neutral, bandH > 0, let snap = ctx.makeImage() {
+            let stripH = max(1, H / 3)
+            var Lb = 110.0
+            if let strip = snap.cropping(to: CGRect(x: 0, y: 0, width: W, height: stripH)),
+               let sd = strip.dataProvider?.data as CFData?,
+               CFDataGetLength(sd) >= strip.bytesPerRow * strip.height, strip.bytesPerRow >= strip.width * 4 {
+                let bp = CFDataGetBytePtr(sd)!
+                var sAcc = 0.0, n = 0
+                for yy in 0..<strip.height { for xx in Swift.stride(from: 0, to: strip.width, by: 4) {
+                    let idx = yy * strip.bytesPerRow + xx * 4
+                    sAcc += 0.299 * Double(bp[idx + 2]) + 0.587 * Double(bp[idx + 1]) + 0.114 * Double(bp[idx]); n += 1
+                } }
+                if n > 0 { Lb = sAcc / Double(n) }
+            }
+            let alphaT = CGFloat(max(0, min(0.75, 1 - 42 / max(Lb, 1))))
+            if alphaT > 0, let mTopBand = vMask(W, bandH, stops: [(0, 0), (0.35, alphaT * 0.45), (1, alphaT)]) {
+                ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: bot + coverH, width: W, height: bandH), mask: mTopBand)
+                ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: bot + coverH, width: W, height: bandH))
                 ctx.restoreGState()
             }
         }
@@ -1132,7 +1223,7 @@ enum ArtworkVideoMaker {
             resolved = ArtworkComposer.resolvedFullBleed(cg: cg0, preferFull: fullBleed)
         } else { resolved = fullBleed }
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: resolved,
-               out: dir.appendingPathComponent("art-\(hash)_3x4v8\(resolved ? "b" : "a").mp4"))
+               out: dir.appendingPathComponent("art-\(hash)_3x4v11\(resolved ? "b" : "a").mp4"))
         onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
         if ArtworkComposer.isBackgrounded { return }
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,

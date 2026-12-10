@@ -404,6 +404,13 @@ enum Innertube {
                 let task = URLSession.shared.downloadTask(with: req) { loc, r, error in
                     if let error { failure = error }
                     var saved: URL?
+                    // Si expiró por cancelación/timeout, NO copiar el temporal:
+                    // dejaría un .tmp huérfano y un chunk a medias como bueno.
+                    if shouldCancel?() == true {
+                        result = ((r as? HTTPURLResponse)?.statusCode ?? -1, nil, r as? HTTPURLResponse)
+                        sem.signal()
+                        return
+                    }
                     if let loc {
                         let dest = FileManager.default.temporaryDirectory.appendingPathComponent("mus-chunk-\(UUID().uuidString).tmp")
                         if (try? FileManager.default.copyItem(at: loc, to: dest)) != nil { saved = dest }
