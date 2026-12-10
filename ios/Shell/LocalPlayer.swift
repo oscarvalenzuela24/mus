@@ -105,10 +105,10 @@ final class LocalPlayer: NSObject {
     }
 
     /// UNICO sitio con el nombre del JPEG tall: se nombra por la decision
-    /// RESUELTA (auto A/B por portada), no por la preferencia. v8 rehecha
-    /// todo (composicion ambiente nueva). Si un sitio queda con el nombre
+    /// RESUELTA (Smart Crop v12 automático por portada). v12 rehecha
+    /// todo (ventana conjunta + canvas de geometría única). Si un sitio queda con el nombre
     /// viejo, falla en silencio (caché servida para siempre).
-    func tallJpegName(_ hash: String) -> String { "art-\(hash)_tall11\(resolvedFullBleedNow() ? "b" : "a").jpg" }
+    func tallJpegName(_ hash: String) -> String { "art-\(hash)_tall12\(resolvedFullBleedNow() ? "b" : "a").jpg" }
     /// Decision resuelta para la portada actual (una por portada: se cachea
     /// por hash+preferencia; sin esto, cada publish repetía la miniatura
     /// de decisión hasta 10 veces por tick).
@@ -1199,13 +1199,15 @@ final class LocalPlayer: NSObject {
         }
     }
 
-    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v11\(resolvedFullBleedNow() ? "b" : "a").mp4" }
+    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v12\(resolvedFullBleedNow() ? "b" : "a").mp4" }
 
     /// Modo de portada elegido en la app (A entera / B pantalla completa):
     /// regenera tall/clips del tema actual en el nuevo modo.
     func setArtMode(_ mode: String) {
-        artFullBleed = (mode == "full")
-        UserDefaults.standard.set(artFullBleed, forKey: "musArtFullBleed")
+        _ = mode // Smart Crop v12: la decisión es automática por portada; esto ya no elige nada
+        artFullBleed = false
+        UserDefaults.standard.removeObject(forKey: "musArtFullBleed")
+        resolvedCache = nil
         if artworkImage != nil { ensureTallJpeg(); ensureAnimatedClips(); publish() }
     }
 
@@ -1370,17 +1372,25 @@ final class LocalPlayer: NSObject {
                 let key = id as NSString
                 if let hit = Self.previewCache.object(forKey: key) { return hit }
                 let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
+                let wantRatio = tall ? 0.75 : 1.0
+                func ratioOk(_ ui: UIImage) -> Bool { abs(ui.size.width / max(1, ui.size.height) - wantRatio) < 0.01 }
                 if tall, let data = try? Data(contentsOf: MusSchemeHandler.musDir.appendingPathComponent(tjName)),
-                   let ui = UIImage(data: data) {
+                   let ui = UIImage(data: data), ratioOk(ui) {
                     Self.previewCache.setObject(ui, forKey: key)
                     return ui
                 }
-                if !ArtworkComposer.isBackgrounded, let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fb),
-                   let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square) {
+                // Primer fotograma con la MISMA composición (layers usa ciSoft en
+                // background: se calcula igualmente, es un único frame bajo demanda).
+                if let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fb),
+                   let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square), ratioOk(f) {
                     Self.previewCache.setObject(f, forKey: key)
                     return f
                 }
-                return img },
+                // Nunca la imagen cuadrada original para la variante 3:4: el sistema
+                // puede descartar el arte animado si la preview no respeta el ratio.
+                let filled = ArtworkComposer.fillPreview(img, size: size)
+                Self.previewCache.setObject(filled, forKey: key)
+                return filled },
             videoAssetFileURLRequestHandler: { @Sendable _ in videoURL })
         if animCache.count > 6 { animCache.removeAll() }
         animCache[id] = a

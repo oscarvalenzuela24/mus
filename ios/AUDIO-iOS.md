@@ -2046,3 +2046,51 @@ revalidar STARBOY), sondeo tall en `pushMedia` con sufijo en `metaKey`
 (retirado en §30; además su JS sondea pero solo ofrece la cuadrada),
 renombres tall9/3x4v9 (churn sin ganancia), y la capa UI exclusiva para
 iOS en `ios/web` (rompe la fuente única web; el hub ya se pulió en §CSS).
+
+## §33 Smart Crop Hybrid v12 integrado (motor nuevo, decisión automática)
+
+Integrado sobre el repo completo (HEAD), conservando §30/§31. Fichero nuevo
+`ios/Shell/ArtworkHybridV12.swift` (incluido por carpetas en project.yml).
+
+Cambios estructurales adoptados del v12:
+- **Ventana 2D conjunta**: `smartCrop` delega en `ArtworkHybridV12.analyze`
+  (imagen integral, búsqueda completa de la ventana; fuera la optimización
+  por ejes `pickAxis` y la retención con ancho topado). Cobertura por región
+  sobre el área completa de la caja; mínimos críticos cara 0,96 / texto 0,94
+  (sobre cajas expandidas), cobertura ponderada ≥0,91, pérdida ≤0,215.
+- **Saliency con fuerza absoluta**: normalización por percentil p95 con
+  amplitud/contraste; mapas planos/débiles se descartan como señal (las
+  cajas de caras/texto siguen guiando vía regiones). Fuera la normalización
+  por máximo y el suelo que la amplificaba.
+- **Rejilla 160 por el lado largo** conservando aspecto (antes 96 fijo en
+  ancho) e **identidad por contenido FNV sobre todos los RGBA** + aspecto +
+  revisión (fuera la clave dispersa por luminancia).
+- **Decisión automática sin preferencia**: `resolvedFullBleed` devuelve
+  `analyze(...).useCrop` (fail-closed: sin Vision en background, ambiental);
+  `preferFull` queda por compatibilidad y se ignora. `setArtMode` pasa a
+  puente no-op. Fuera el botón A/B de la UI (`homeArt`, `cycleArtMode`,
+  `sp_artmode`) y su sincronización al arrancar.
+- **Canvas ambiental de geometría única**: `unifiedTall` rehace el fondo
+  desde el MISMO bitmap escalado (clamp + blur a media resolución) en vez
+  del fondo aspect-fill torcido v11; frente nunca recortado (aspect-fit en
+  fuentes ya verticales). Se mantiene nuestro fundido smoothstep largo y
+  el oscurecido adaptativo (alphaT). Nombres `_tall12a/b`, `_3x4v12a/b`.
+- **Preview con ratio estricto**: la034preview 3:4 nunca devuelve la imagen
+  cuadrada original (JPEG tall verificado → primer fotograma → `fillPreview`
+  con el ratio destino); la cerradura de background ya no deja la cuadrada.
+- Conservado de §31: texto en `.fast`, warm-up de Vision, guarda online
+  (sin tall/clips en fuente web), una pasada Vision principal + texto aparte.
+  El motor v12 traía `.accurate`: se mantiene `.fast` (pendiente STARBOY).
+
+Borrado (un solo motor): `visionMaps`/`heatGrid` antiguos, `pickAxis` y la
+fusión de importancia anterior dentro de `smartCrop`, `seamStructure`,
+`seamCacheKey`, `seamDecCache` y `cropCache`. `ambientTall` antiguo queda
+solo como fallback si `unifiedTall` no crea contexto.
+
+Pendiente de dispositivo (matriz §11 obligatoria): Type Shit (sin línea
+gris), STARBOY (texto completo, sin fantasma), Out of Time (cara+margen),
+Adore You (sin columna de color), Sign (sin cortar cabeza), TU VAS SIN
+(sin alterar), Abbey Road (todas las caras). Ojo a la orientación Y de las
+cajas (se conserva la convención validada del motor anterior; si una cara
+sale desplazada al lado opuesto, es ahí). Logs: `seamdec smart12 crop=…
+conf=… reason=…`.
