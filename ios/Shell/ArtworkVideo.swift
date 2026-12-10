@@ -657,8 +657,8 @@ enum ArtworkComposer {
         if !soft { return (normal, nil) }
         // La pluma usa SIEMPRE levels[0] (sigma 10 base): misma imagen en
         // ambas variantes para que el respiro no pulse la portada.
-        let softImg = tallComposition(cg, stretched: stretched, sigmas: blurSigmas.map { $0 * 1.6 }, featherSigmaBase: true,
-                                      W: W, H: H, coverH: coverH, bot: bot, bandH: bandH, neutral: neutral)
+        let softImg = tallComposition(cg, stretched: stretched, sigmas: blurSigmas.map { $0 * 1.6 },
+                                      W: W, H: H, coverH: coverH, bot: bot, bandH: bandH, neutral: neutral, featherSigmaBase: true)
         return (normal, softImg)
     }
 

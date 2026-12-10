@@ -124,7 +124,7 @@ final class LocalPlayer: NSObject {
                 if item.status == .failed, !self.failedNotified {
                     self.failedNotified = true
                     self.markPlaying(false)
-                    self.onError?(item.error?.localizedDescription ?? "no se pudo reproducir el archivo")
+                    self.onError?(item.error?.localizedDescription ?? "no se pudo reproducir el archivo", self.currentFile)
                 } else if item.status == .readyToPlay, !self.readyNotified {
                     self.readyNotified = true
                     if self.durationSec <= 0, !self.currentFile.isEmpty, item.duration.seconds.isFinite, item.duration.seconds > 0 { self.durationSec = item.duration.seconds }
