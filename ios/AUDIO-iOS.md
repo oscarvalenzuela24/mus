@@ -2244,3 +2244,46 @@ pausa al bloquear sin corte, DJ intacto (sigue SDK), Connect externo intacto,
 caída a SDK con el toggle OFF. Limitación conocida: si el WebContent está
 dormido al terminar un tema stream, el avance depende del callback de fin
 (sin espejo nativo); al volver a primer plano se reconcilia por localState.
+
+## §37 Lock sin «Spotify Embedded»: desarme web + JS diferido + commit atómico + precalentamiento (Texto 12)
+
+Síntoma: al tocar controles en el Lock se perdía el extendido 3:4 y aparecía
+«Spotify Embedded» como título, en online y offline. Causa: WebContent y el
+nativo competían por NowPlaying/MediaRemote. Parche de Gemini verificado con
+2 agentes (contextos exactos casi todos; símbolos nuevos creados) e integrado
+con adaptaciones:
+
+- **JS**: `clearWebMediaSession`/`disarmWebMediaForNative`/`rearmWebMediaForSdk`.
+  Al entrar en local/streaming se pausa el guardián, todo audio/video del DOM
+  (salvo `localAudio`), se pausa el SDK y se anulan metadata/handlers web;
+  `pushMedia` en `localMode` no publica sesión web (solo nativo) y acepta
+  `force` para reaplicar en online SDK; `registerMediaSessionHandlers` y los
+  `setPositionState` de tick/visibility se silencian en local. **No** se
+  blankea el iframe ni se hace disconnect(): el iframe es del SDK (sin handle
+  nuestro; blankearlo destruye el reproductor) — verificado Texto 12.
+  El rearm es solo de handlers (inocuo en los 11 call-sites de stopLocalAudio).
+- **WebShell**: en offline bloqueado no se despierta WebContent — `onEnded`/
+  `onError` van a `pending*` hasta `didBecomeActive` (los streams no se
+  difieren: JS avanza su cola), `onTallReady` solo en foreground sin nativo,
+  y `push()` guarda sin evaluar en background para telemetría, offline y
+  localState nativo (`replayPending` lo reenvía al desbloquear). Tras un
+  comando remoto online exitoso, `reassertTopSession(true,true)` con debounce
+  de 220 ms para pisar el pulso del iframe de la misma pista.
+- **LocalPlayer**: `deferPublish` (commit único en playMirror/fallbacks/
+  playOnlineStream/setMediaInfo: nada de publicar metadatos desnudos a mitad
+  de transición); `syncModel27` en gate reutiliza también `tjURL` y
+  `fullBleed` de la última foto buena (`lastGoodFullBleed`); centro clásico
+  conserva los clips animados de la última foto buena durante el hueco de
+  carga y, si bloqueado falta el .mp4, sirve el `_tall12` estático en disco;
+  `scheduleRemoteReassert` (220 ms) tras todo comando del Lock;
+  `requestPrimary27(force)` intenta también bloqueado; no se codifica .mp4
+  en background (`ensureAnimatedClips`/`generateClipsDetached`, el tall
+  estático sí se escribe siempre); `preheatNeighborsInForeground` genera en
+  artQueue los clips de N+1/N−1 (espejo offline y vecinos online §36).
+- **NowPlayingModel**: sin clip animado pero con `_tall12` en disco, la
+  portada base es el tall estático (id `-ts` cacheado aparte).
+
+Pendiente en dispositivo: offline bloqueado (play/pause/next/prev/scrubber
+sin perder 3:4 ni ver «Spotify Embedded»), streaming online bloqueado, salto
+a pista sin .mp4 (debe caer a tall estático sin colgar), y vuelta a DJ /
+Connect externo con el SDK reconectando limpio.

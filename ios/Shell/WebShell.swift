@@ -430,6 +430,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             guard let self else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                // Offline bloqueado: no despertar WebContent; se entrega en didBecomeActive.
+                if UIApplication.shared.applicationState != .active, !endedFile.hasPrefix("stream:") {
+                    self.pendingEndedFile = endedFile
+                    self.pendingLocalEnded = true
+                    return
+                }
                 self.webView.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(endedFile)))") { [weak self] _, error in
                     guard let self, error != nil else { return }
                     self.pendingEndedFile = endedFile
@@ -450,6 +456,10 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             let js = "window.__localNativeError && window.__localNativeError(\(jsQuote(msg)), \(jsQuote(failedFile)))"
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                if UIApplication.shared.applicationState != .active, !failedFile.hasPrefix("stream:") {
+                    self.pendingLocalError = (msg, failedFile)
+                    return
+                }
                 self.webView.evaluateJavaScript(js) { [weak self] _, error in
                     guard let self, error != nil else { return }
                     self.pendingLocalError = (msg, failedFile)
@@ -473,7 +483,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             self.flushDebugRing(force: false)
         }
         player.onTallReady = { [weak self] hash in
-            self?.webView?.evaluateJavaScript("window.__tallReady && window.__tallReady(\(jsQuote(hash)))", completionHandler: nil)
+            DispatchQueue.main.async { [weak self] in
+                // En nativo manda el disco (no despertar WebContent); en SDK solo en foreground.
+                guard let self, UIApplication.shared.applicationState == .active, !self.player.isNativeActive else { return }
+                self.webView?.evaluateJavaScript("window.__tallReady && window.__tallReady(\(jsQuote(hash)))", completionHandler: nil)
+            }
         }
         downloader.onStatus = { [weak self] id, status in self?.push(cacheKey: "dl:\(id)", value: status) }
         downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
@@ -486,12 +500,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     func teardownBridge() {
+        webReassertWork?.cancel(); webReassertWork = nil
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "musBridge")
         for t in shellTokens { NotificationCenter.default.removeObserver(t) }
         shellTokens.removeAll()
     }
 
     deinit {
+        webReassertWork?.cancel()
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "musBridge")
     }
 
@@ -550,6 +566,19 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var lastRecoverAt: Date = .distantPast
     private var recoverAttempts = 0
     private var recoverScheduled = false
+    private var webReassertWork: DispatchWorkItem?
+
+    /// Debounce 220 ms tras un comando remoto online (SDK): reaplica sesión web
+    /// con force para pisar un pulso "Spotify Embedded" del iframe de la misma pista.
+    private func scheduleWebMediaReassert() {
+        webReassertWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.player.isNativeActive else { return }
+            self.webView?.evaluateJavaScript("window.reassertTopSession && window.reassertTopSession(true, true)", completionHandler: nil)
+        }
+        webReassertWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: work)
+    }
 
     private func push(cacheKey: String, value: String, force: Bool = false) {
         DispatchQueue.main.async { [weak self] in
@@ -557,6 +586,13 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             // Sin cambios no hay que despertar al WebContent (localState/debug se empujaban 0,5-2 s sin parar).
             if !force, self.pendingCache[cacheKey] == value { return }
             self.pendingCache[cacheKey] = value
+            // Bloqueado: guardar sin despertar WKWebView en offline/nativo ni telemetría pasiva.
+            if UIApplication.shared.applicationState != .active {
+                let passive = (cacheKey == "nowPlayingDebug" || cacheKey == "debugRing" || cacheKey == "lowPower" || cacheKey == "downloads")
+                if passive || self.player.isOfflineNativeActive || (cacheKey == "localState" && self.player.isNativeActive) {
+                    return
+                }
+            }
             let js = "window.__bridgePush && window.__bridgePush(\(jsQuote(cacheKey)), \(jsQuote(value)))"
             self.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
@@ -628,11 +664,15 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             var answered = false
             self?.webView.evaluateJavaScript(js) { [weak self] _, error in
                 answered = true
-                guard let self, error != nil else { return }
-                self.enqueueMediaCmd(cmd, at: originalAt ?? Date(), pressId: pid)
-                if UIApplication.shared.applicationState == .active {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
+                guard let self else { return }
+                if error != nil {
+                    self.enqueueMediaCmd(cmd, at: originalAt ?? Date(), pressId: pid)
+                    if UIApplication.shared.applicationState == .active {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
+                    }
+                    return
                 }
+                if !self.player.isNativeActive { self.scheduleWebMediaReassert() }
             }
             // Watchdog 2 s: con el WebContent suspendido el callback puede no
             // volver nunca (ni exito ni error) y el toque se perderia: encolar
@@ -756,6 +796,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
         case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)), expectedMs: n(3))
         case "playOnlineStreamNative":
+            webReassertWork?.cancel(); webReassertWork = nil
             pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
             pendingMediaCmds.removeAll()
             player.playOnlineStream(query: s(0), title: s(1), artist: s(2), cover: s(3),
@@ -770,6 +811,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             refreshDownloadsCache()
         case "playLocalFileNative":
             if let safe = MusSchemeHandler.safeName(s(0)) {
+                webReassertWork?.cancel(); webReassertWork = nil
                 pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
                 pendingMediaCmds.removeAll()
                 player.play(fileName: safe, startMs: n(1), durationMs: n(2))

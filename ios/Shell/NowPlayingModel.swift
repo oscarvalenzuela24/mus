@@ -85,6 +85,8 @@ final class NowPlayingModel: MediaSessionRepresentable {
         let animID = animatedArtworkID.isEmpty ? "mus-anim-\(artID)" : animatedArtworkID
         let fb = artFullBleed
         let tj = tallJpegURL
+        let hasAnimated = (sq != nil || tall != nil)
+        let hasTallStatic = !hasAnimated && (tj.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
         return MusicContent(
             id: "mus-\(LocalPlayer.stableHash(title + "|" + artist))",
             songTitle: title,
@@ -92,7 +94,17 @@ final class NowPlayingModel: MediaSessionRepresentable {
             albumName: "",
             type: .audio,
             duration: .finite(max(0, durationSec)),
-            artwork: Artwork(id: artID) { _ in
+            artwork: Artwork(id: hasTallStatic ? "\(artID)-ts" : artID) { _ in
+                if hasTallStatic, let tj {
+                    let tallKey = "\(artID)|tallstatic" as NSString
+                    if let hit = Self.previewCache.object(forKey: tallKey) {
+                        return try ArtworkRepresentation(data: hit as Data)
+                    }
+                    if let d = try? Data(contentsOf: tj), !d.isEmpty {
+                        Self.previewCache.setObject(d as NSData, forKey: tallKey, cost: d.count)
+                        return try ArtworkRepresentation(data: d)
+                    }
+                }
                 let baseKey = "\(artID)|base" as NSString
                 if let hit = Self.previewCache.object(forKey: baseKey) {
                     return try ArtworkRepresentation(data: hit as Data)
@@ -105,7 +117,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
                 // cachearia el placeholder bajo este artID para siempre).
                 throw NSError(domain: "mus", code: 2, userInfo: [NSLocalizedDescriptionKey: "arte aun no disponible"])
             },
-            animatedArtwork: (sq == nil && tall == nil) ? nil : AnimatedArtwork(
+            animatedArtwork: !hasAnimated ? nil : AnimatedArtwork(
                 id: animID,
                 supportedAspectRatios: ((tall != nil) ? [.tall] as [AnimatedArtwork.AspectRatio] : []) + ((sq != nil) ? [.square] : []),
                 preview: { _, ratio in
