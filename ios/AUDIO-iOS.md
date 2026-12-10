@@ -855,6 +855,61 @@ detección con la IPA sin probar haría indistinguibles los resultados.
 bloqueando al instante y offline. Sin esa matriz no se toca la
 detección (es lo más delicado del proyecto, ver §7–§9).
 
+## 18. Aplicado: fixes offline de §17 (esta build)
+
+En el orden del plan §17, sin reabrir lo verificado en §0:
+
+- **Una línea**: `durationSec=0` al cambiar de identidad (título/
+  fichero) antes del `>0`; `artworkImage=nil` antes del publish
+  temprano de `setMediaInfo`; `__localErrSkips=0` al cursar play
+  con éxito y en el primer sync con estado firme; `pauseSpotifyFirst`
+  solo si sonaba Spotify (fuera los 700 ms muertos local→local);
+  `__dlSkipHistPush` consumido también en la salida WebM; guarda
+  `localMode` en el ciclo de `reassertTopSession`; `clearMedia`
+  ya reseteaba `coverBase` (§14c).
+- **Cola**: si había ended/error pendiente al volver, next/prev/
+  toggle encolados se descartan antes del flush (eran consumidos
+  por el avance natural); TTL por tipo (60 s estado/tiempo, 300 s
+  next/prev/toggle) con fecha ORIGINAL al reencolar; `togglePlayPause`
+  fuera del colapso de duplicados; purga TOTAL de la cola al
+  reproducir un fichero a mano; retry de ended con guarda de
+  identidad; entrega foreground con completion (solo limpia si
+  llegó); `failedNotified` también en la notificación de fallo.
+- **Identidad**: ended/error con nombre distinto se ignoran
+  aunque `localFile` esté vacío (tras stopLocalAudio).
+- **Fin de tema**: el observer republica la foto honesta (pausa a
+  0) antes de soltar el item (framework y clásico dejan de
+  divergir). **Espejo de siguiente pista** (`setNextLocal`):
+  JS publica la siguiente ya resuelta al reproducir; si el
+  WebContent está dormido al terminar, Swift reproduce la
+  siguiente o repite — sin hueco hasta desbloquear. JS reconcilia
+  por `localState` al despertar (el ended tardío se ignora por
+  identidad). Solo para la ruta nativa de iOS; Android intacto.
+- **Reanudación en frío**: el seek pendiente viaja como argumento
+  al play nativo (`play(fileName:startMs:)`, seek en el item antes
+  de play) y se reaplica en el primer sync firme como respaldo;
+  `__localNativeReady(durMs,file)` ya no sobrescribe `M.dur`.
+- **mediaServicesWereReset**: posición capturada ANTES de
+  reemplazar el item (ya no busca siempre a 0).
+- **Hash canónico offline**: `prepareArtwork` usa el nombre plano
+  (`stableHash(name)`); el JS sondea/anuncia el tall con
+  `musCoverBaseJS(coverUrl)` (mismo djb2 que Swift) y acepta
+  `__tallReady` con esa forma. Online no cambia. Tall A pasa a
+  **A7** (barrido V19 incluye `_tallA6.jpg`).
+- **Previews**: firma tamaño+mtime del JPEG tall en `animID` y en
+  el id clásico (regenerar el tall invalida la preview cacheada).
+  Pareja elapsed/timestamp capturada junta en `syncModel27`.
+- **Detección/composición**: marco exige escalón entre filas
+  consecutivas (el degradado suave ya no es falso marco); gate
+  de texto medido desde `frameY0`; suelo `vw` también con
+  salientObjects; `memoizedLayers` no cachea si entró o salió
+  en background.
+
+**Sin aplicar a propósito**: veto por caja individual y bandas
+híbridas (exigen la matriz de §17: grupo/cielo claro en A y B);
+gate `localMode` ya aplicado arriba sustituye la parte segura;
+`goLocalDJ` sí sube `__ytToken` y para el local en éxito.
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

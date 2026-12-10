@@ -2285,7 +2285,7 @@ function prefetchNextArt(st){
 /* Mismo djb2 que Swift stableHash (URLs ASCII): localiza el JPEG vertical
    art-<hash>_tall.jpg que genera el shell para ofrecerlo como artwork alto
    (720x960, fade extendido) en la metadata de WebKit. */
-function startLocalSyncOnce(){ if (window.__pendingLocalSeek && localFile) { var ps = window.__pendingLocalSeek; window.__pendingLocalSeek = 0; try { if (localNativeOn && NativeBridge.seekLocalNative) NativeBridge.seekLocalNative(Math.round(ps)); else if (localAudio) localAudio.currentTime = ps / 1000; } catch (e) {} } }
+function startLocalSyncOnce(){ if (window.__pendingLocalSeek && localFile) { var ps = window.__pendingLocalSeek; window.__pendingLocalSeek = 0; try { if (localAudio && !localNativeOn) localAudio.currentTime = ps / 1000; else window.__seekToApplyOnReady = ps; } catch (e) {} } }
 function musDjb2(s){ var h = 5381n; var m = (1n << 64n) - 1n; var b; s = String(s); try { b = new TextEncoder().encode(s); } catch (e) { b = []; for (var j = 0; j < s.length; j++) b.push(s.charCodeAt(j) & 255); } for (var i = 0; i < b.length; i++) { h = (((h << 5n) + h) + BigInt(b[i])) & m; } return h.toString(16); }
 function probeTallArt(cover){
   if (!window.__musIOS || !cover) return;
@@ -2297,14 +2297,14 @@ function probeTallArt(cover){
     var im = new Image();
     im.onload = function(){ window.__tallProbing[cover] = 0; window.__tallArtOk[cover] = 1; mediaEpoch++; };
     im.onerror = function(){ if (tries < delays.length) setTimeout(probe, delays[tries++]); else window.__tallProbing[cover] = 0; /* no bloquear para siempre (A1); backoff corto al principio: la generacion en primer plano tarda <2 s */ };
-    im.src = ORIGIN + '/local/art-' + musDjb2(cover) + '_tall' + tallSuffix() + '.jpg?t=' + tries + '&v=' + (window.__tallVer || 0);
+    im.src = ORIGIN + '/local/art-' + musDjb2(musCoverBaseJS(cover)) + '_tall' + tallSuffix() + '.jpg?t=' + tries + '&v=' + (window.__tallVer || 0);
   })();
 }
 /* Swift avisa al escribir art-<hash>_tall.jpg: relanza el sondeo si la portada actual es esa. */
 window.__tallReady = function(hash){
   try {
     var cu = M && M.coverUrl;
-    if (cu && musDjb2(cu) === hash) {
+    if (cu && musDjb2(musCoverBaseJS(cu)) === hash) {
       var wasOk = window.__tallArtOk && window.__tallArtOk[cu];
       if (wasOk) { /* regenerado (p. ej. B sin Vision rehecho en primer plano): forzar relectura, no servir el cacheado */
         window.__tallArtOk[cu] = 0; window.__tallVer = (window.__tallVer || 0) + 1; mediaEpoch++;
@@ -2877,7 +2877,8 @@ function cycleQuality(){
 }
 /* Modo de portada del Lock: "entera" (A: album completo con fade) o "full" (B: pantalla completa). */
 function artMode(){ try { return localStorage.getItem('sp_artmode') === 'full' ? 'full' : 'entera'; } catch (e) { return 'entera'; } }
-function tallSuffix(){ return artMode() === 'full' ? 'B7' : 'A6'; }
+function tallSuffix(){ return artMode() === 'full' ? 'B7' : 'A7'; }
+function musCoverBaseJS(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) return decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (u.indexOf('musapp://') === 0) return u.split('/').pop(); return u; } catch (e) { return String(c || ''); } }
 function updateArtBtn(){ var b = $('homeArt'); if (b) b.textContent = 'Portada: ' + (artMode() === 'full' ? 'Completa' : 'Entera'); }
 function cycleArtMode(){
   var m = artMode() === 'full' ? 'entera' : 'full';
@@ -3041,6 +3042,8 @@ function playDJ(force){
     return spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId), { method: 'PUT', json: { context_uri: DJ_URI } }).then(function(r){
       if (r.status >= 200 && r.status < 300) {
         window.__musDJ = true; window.__preferLocal = true; expectTrack = null; lastPollTrack = null; localActive = true;
+        window.__ytToken = (window.__ytToken || 0) + 1;
+        try { stopLocalAudio(); } catch (e) {}
         if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false);
         toast('Suena el DJ de Spotify'); pollSoon(); return true;
       }
@@ -3482,6 +3485,8 @@ function startLocalSync(){
         nativePos = parseInt(p[1], 10) || 0;
         var dur = parseInt(p[2], 10) || 0;
         if (dur > 0 && M && M.dur && Math.abs(dur - M.dur) / M.dur < 0.2) M.dur = dur; /* sin meta.dur de referencia no se adopta el item.duration (da ~2x) */
+        window.__localErrSkips = 0;
+        if ((window.__seekToApplyOnReady || window.__pendingLocalSeek) && pl && nativePos >= 0) { var _ps = window.__seekToApplyOnReady || window.__pendingLocalSeek; window.__seekToApplyOnReady = 0; window.__pendingLocalSeek = 0; try { if (NativeBridge.seekLocalNative) NativeBridge.seekLocalNative(Math.round(_ps)); } catch (e) {} }
         resync(nativePos, pl);
         syncKeepAwake(pl);
         if (pl && M && M.dur && nativePos >= M.dur - 250 && !window.__localEndFired) { advanceAfterLocalEnded(); }
@@ -3537,7 +3542,7 @@ function resumeSpotifyAfterLocal(){
   try { spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId), { method: 'PUT' }).catch(function(){}); } catch (e) {}
 }
 function playLocalFile(fname, groupName){
-  if (window.__musIOS && /\.webm$/i.test(fname)) { toast('Este archivo es WebM y iOS no puede reproducirlo aqui; se usa Spotify', 4500, true); return; }
+  if (window.__musIOS && /\.webm$/i.test(fname)) { toast('Este archivo es WebM y iOS no puede reproducirlo aqui; se usa Spotify', 4500, true); window.__dlSkipHistPush = false; return; }
   /* Historial para el «anterior» en aleatorio local: cada cambio de pista
      (manual, siguiente o fin de tema) deja la saliente en la pila. */
   try { if (window.__dlSkipHistPush) { window.__dlSkipHistPush = false; } else if (localMode && localFile && localFile !== fname) { window.__dlHist = window.__dlHist || []; window.__dlHist.push(localFile); if (window.__dlHist.length > 100) window.__dlHist.shift(); } } catch (e) {}
@@ -3556,7 +3561,7 @@ function playLocalFile(fname, groupName){
     localNativeOn = true;
     nativePaused = false;
     enterLocalMode(fname);
-    (async function(){ await pauseSpotifyFirst(wasSpN); if (myGen !== window.__localGen || localFile !== fname) return; NativeBridge.playLocalFileNative(fname); })();
+    (async function(){ if (wasSpN) await pauseSpotifyFirst(wasSpN); if (myGen !== window.__localGen || localFile !== fname) return; NativeBridge.playLocalFileNative(fname, window.__seekToApplyOnReady || 0); window.__localErrSkips = 0; publishNextLocalMirror(); })();
     setPanelNote('Sonando en este equipo: ' + fname);
     return;
   }
@@ -3567,7 +3572,7 @@ function playLocalFile(fname, groupName){
   localFile = fname;
   localMode = true;
   enterLocalMode(fname);
-  (async function(){ await pauseSpotifyFirst(wasSpA); if (myGen !== window.__localGen || localFile !== fname) return; a.play().then(function(){ refreshLocalBadges(); setPanelNote('Sonando en este equipo: ' + fname); }).catch(function(){ toast('No se pudo reproducir el archivo', 3500, true); }); })();
+  (async function(){ if (wasSpA) await pauseSpotifyFirst(wasSpA); if (myGen !== window.__localGen || localFile !== fname) return; a.play().then(function(){ window.__localErrSkips = 0; refreshLocalBadges(); setPanelNote('Sonando en este equipo: ' + fname); }).catch(function(){ toast('No se pudo reproducir el archivo', 3500, true); }); })();
 }
 function fmtSize(b){
   if (b < 1024) return b + ' B';
@@ -3791,14 +3796,33 @@ async function playYouTubeInstead(track, learn){
   }
 }
 /* Notificación multimedia del sistema (carátula + controles en bloqueo) */
-window.__localNativeReady = function(durMs){ window.__localErrSkips = 0; if (M && durMs > 0) M.dur = durMs; if (window.__pendingLocalSeek) { var ps = window.__pendingLocalSeek; window.__pendingLocalSeek = 0; try { if (localNativeOn && NativeBridge.seekLocalNative) NativeBridge.seekLocalNative(Math.round(ps)); else if (localAudio) localAudio.currentTime = ps / 1000; } catch (e) {} } };
+window.__localNativeReady = function(durMs, file){
+  window.__localErrSkips = 0;
+  if (file && localFile && file !== localFile) return;
+  var ps = window.__seekToApplyOnReady || window.__pendingLocalSeek || 0;
+  if (ps) { window.__seekToApplyOnReady = 0; window.__pendingLocalSeek = 0; try { if (localNativeOn && NativeBridge.seekLocalNative) NativeBridge.seekLocalNative(Math.round(ps)); else if (localAudio) localAudio.currentTime = ps / 1000; } catch (e) {} }
+};
+/* Espejo minimo de la siguiente pista para avance NATIVO al fin de tema
+   (con el WebContent dormido en Lock): se publica en cada play local. */
+function publishNextLocalMirror(){
+  try {
+    if (!localFile || !(window.NativeBridge && NativeBridge.setNextLocal)) return;
+    var nextF = null, repTrack = (curRepeat === 'track');
+    if (!repTrack) {
+      refreshDownloads();
+      var qN = localQueueNames(), li2 = qN.indexOf(localFile);
+      if (li2 >= 0) nextF = localShuffle ? qN[pickNextInQueue(qN, localFile)] : (qN[li2 + 1] || (curRepeat === 'context' ? qN[0] : null));
+    }
+    NativeBridge.setNextLocal(nextF || '', repTrack ? '1' : '0');
+  } catch (e) {}
+}
 function advanceAfterLocalEnded(endedFile){
-  if (endedFile && localFile && endedFile !== localFile) return; /* ended de otra pista (evaluate encolado mientras cambiabas): ignorar */
+  if (endedFile && endedFile !== localFile) return; /* ended de otra pista (evaluate encolado mientras cambiabas o tras stop): ignorar */
   if (window.__localEndFired) return;
   window.__localEndFired = 1;
   if (curRepeat === 'track') {
-    if (localNativeOn) { try { NativeBridge.playLocalFileNative(localFile); } catch (e) {} nativePaused = false; window.__localEndFired = 0; }
-    else if (localAudio) { try { localAudio.currentTime = 0; localAudio.play().catch(function(){}); } catch (e) {} }
+    if (localNativeOn) { try { NativeBridge.playLocalFileNative(localFile); publishNextLocalMirror(); } catch (e) {} nativePaused = false; window.__localEndFired = 0; }
+    else if (localAudio) { try { localAudio.currentTime = 0; localAudio.play().catch(function(){}); window.__localEndFired = 0; } catch (e) {} }
     return;
   }
   refreshDownloads();
@@ -3829,7 +3853,7 @@ function advanceAfterLocalError(failedName){
 }
 window.__localNativeError = function(msg, failedFile){
   var failedName = failedFile || localFile;
-  if (failedFile && localFile && failedFile !== localFile) return; /* error de otra pista (cambio posterior): no cortar lo que suena */
+  if (failedFile && failedFile !== localFile) return; /* error de otra pista (cambio posterior o tras stop): no cortar lo que suena */
   toast('No se pudo reproducir el archivo (' + msg + '); salto al siguiente…', 4000, true);
   syncKeepAwake(false);
   try { stopLocalAudio(); } catch (e) {}
@@ -3874,7 +3898,7 @@ function pushMedia(){
           artwork: (function(){
             var arts = [];
             if (M.coverUrl) arts.push({ src: M.coverUrl, sizes: '512x512', type: 'image/jpeg' });
-            if (M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl]) arts.push({ src: ORIGIN + '/local/art-' + musDjb2(M.coverUrl) + '_tall' + tallSuffix() + '.jpg?v=' + (window.__tallVer || 0), sizes: '720x960', type: 'image/jpeg' });
+            if (M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl]) arts.push({ src: ORIGIN + '/local/art-' + musDjb2(musCoverBaseJS(M.coverUrl)) + '_tall' + tallSuffix() + '.jpg?v=' + (window.__tallVer || 0), sizes: '720x960', type: 'image/jpeg' });
             return arts;
           })()
         });

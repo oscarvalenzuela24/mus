@@ -36,10 +36,10 @@ enum ArtworkComposer {
         let wasBg = isBackgrounded
         guard let L = layers(for: image, size: size, soft: soft, fullBleed: fullBleed) else { return nil }
         layersLock.lock()
-        // Sin Vision (background al entrar o fallo): NO memoizar — la entrada
-        // envenenaria la regeneracion en primer plano (recorte .nv rehecho
-        // devolveria el recorte pobre cacheado).
-        if !wasBg {
+        // Sin Vision (background al entrar O al salir): NO memoizar — la
+        // entrada envenenaria la regeneracion en primer plano (recorte .nv
+        // rehecho devolveria el recorte pobre cacheado).
+        if !wasBg && !isBackgrounded {
             layersInFlight[key] = L
             layersCache.setObject(_LayersBox(L), forKey: key as NSString)
         }
@@ -300,7 +300,7 @@ enum ArtworkComposer {
             // Suelo 0.3 cuando Vision encontro cajas: sus suelos (caras/texto/
             // cuerpos, detectores independientes) conservan peso aunque el
             // heatmap de saliency sea plano (retratos oscuros).
-            let vw: Float = vm.heatMax < 0.08 ? (vm.boxesX.isEmpty ? 0 : 0.3) : max(0.3, 0.65 * min(1, vm.heatMax / 0.3))
+            let vw: Float = vm.heatMax < 0.08 ? ((vm.boxesX.isEmpty && vm.salBoxes.isEmpty) ? 0 : 0.3) : max(0.3, 0.65 * min(1, vm.heatMax / 0.3))
             for i in imp.indices { imp[i] = vw * (vm.grid[i] / vMax) + (1 - vw) * (imp[i] / gMax) }
             prioBoxesX = vm.boxesX
             salPenBoxes = vm.salBoxes
@@ -515,10 +515,14 @@ enum ArtworkComposer {
             let (m8, _) = rowLumVar(y8d)
             let sd0 = sqrt(max(0, v0))
             if sd0 < 12, abs(m8 - m0) > 30 {
+                // Exigir ESCALON entre filas consecutivas (un degradado suave
+                // acumula >30 sin saltar y no es un marco).
                 var y = 1
+                var prevM = m0
                 while y < coverH * 15 / 100 {
                     let (my, vy) = rowLumVar(y)
-                    if sqrt(max(0, vy)) >= 12 || abs(my - m0) > 18 { break }
+                    if sqrt(max(0, vy)) >= 12 || abs(my - prevM) > 18 { break }
+                    prevM = my
                     y += 1
                 }
                 if y > 1 && y < coverH * 15 / 100 { frameY0 = y }
@@ -550,7 +554,7 @@ enum ArtworkComposer {
         // pendiente desde la costura con decaimiento en vez de replicar filas.
         var topEdgeEnergy2 = 0.0
         var topEdgeCnt2 = 0
-        for y in 0..<topRows {
+        for y in frameY0..<min(coverH, frameY0 + topRows) {
             for x in 0..<(W - 1) {
                 let i0 = y * stride + x * 4, i1 = i0 + 4
                 let l0 = 0.299 * Double(cp[i0 + 2]) + 0.587 * Double(cp[i0 + 1]) + 0.114 * Double(cp[i0])

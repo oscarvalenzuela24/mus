@@ -55,7 +55,8 @@ if (!window.NativeBridge) {
     ytDownload: function(v, b){ var id = ++__seq; call('ytDownload', [v, b, id]); return id; },
     downloadStatus: function(id){ return __cache['dl:' + id] || 'working'; },
     deleteDownload: function(f){ call('deleteDownload', [f]); },
-    playLocalFileNative: function(f){ call('playLocalFileNative', [f]); },
+    playLocalFileNative: function(f, s){ call('playLocalFileNative', [f, s || 0]); },
+    setNextLocal: function(f, r){ call('setNextLocal', [f, r]); },
     pauseLocalNative: function(){ call('pauseLocalNative'); },
     resumeLocalNative: function(){ call('resumeLocalNative'); },
     seekLocalNative: function(ms){ call('seekLocalNative', [ms]); },
@@ -369,16 +370,25 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             // iOS cierra los sockets de escucha al suspender la app: revivir el servidor local.
             LocalServer.shared.ensureRunning()
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
-            // El fin de tema pendiente va ANTES que los comandos encolados: un next
-            // previo en Lock no debe ejecutarse contra la pista ya terminada.
-            if let self, self.pendingLocalEnded {
-                self.pendingLocalEnded = false
-                let f = self.pendingEndedFile; self.pendingEndedFile = ""
-                self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(f)))", completionHandler: nil)
-            }
-            if let self, let err = self.pendingLocalError {
-                self.pendingLocalError = nil
-                self.webView?.evaluateJavaScript("window.__localNativeError && window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1)))", completionHandler: nil)
+            // El fin/error pendiente va ANTES que los comandos Y solo se limpia
+            // si la entrega tiene exito; si lo hubo, los next/prev/toggle
+            // encolados se descartan (ya fueron consumidos por el avance).
+            if let self, self.pendingLocalEnded || self.pendingLocalError != nil {
+                let wasEnded = self.pendingLocalEnded
+                let f = self.pendingEndedFile
+                let err = self.pendingLocalError
+                self.pendingMediaCmds.removeAll { $0.0 == "next" || $0.0 == "prev" || $0.0 == "togglePlayPause" }
+                if wasEnded {
+                    self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(f)))") { [weak self] _, e in
+                        guard let self, e == nil, self.pendingEndedFile == f else { return }
+                        self.pendingLocalEnded = false; self.pendingEndedFile = ""
+                    }
+                }
+                if let err {
+                    self.webView?.evaluateJavaScript("window.__localNativeError && window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1)))") { [weak self] _, e2 in
+                        if e2 == nil, self?.pendingLocalError?.1 == err.1 { self?.pendingLocalError = nil }
+                    }
+                }
             }
             self?.flushPendingMediaCmds()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
@@ -406,7 +416,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                         DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
                             guard let self, self.pendingLocalEnded else { return }
                             self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(endedFile)))") { [weak self] _, e2 in
-                                if e2 == nil { self?.pendingLocalEnded = false; self?.pendingEndedFile = "" }
+                                if e2 == nil, self?.pendingEndedFile == endedFile { self?.pendingLocalEnded = false; self?.pendingEndedFile = "" }
                             }
                         }
                     }
@@ -533,21 +543,27 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    private func enqueueMediaCmd(_ cmd: String) {
+    private func enqueueMediaCmd(_ cmd: String, at: Date = Date()) {
         if cmd.hasPrefix("seek:") { pendingMediaCmds.removeAll { $0.0.hasPrefix("seek:") } }
-        pendingMediaCmds.append((cmd, Date()))
+        pendingMediaCmds.append((cmd, at))
         if pendingMediaCmds.count > 8 { pendingMediaCmds.removeFirst(pendingMediaCmds.count - 8) }
+    }
+
+    private func cmdTTL(_ cmd: String) -> TimeInterval {
+        // Intenciones de estado/tiempo: caducidad corta (evita ejecutarlas
+        // contra otra pista al desbloquear mucho despues). next/prev: mas
+        // amplios (son el gesto principal en Lock).
+        if cmd == "next" || cmd == "prev" || cmd == "togglePlayPause" { return 300 }
+        return 60
     }
 
     private func flushPendingMediaCmds() {
         let now = Date()
-        // TTL por tipo: intenciones (play/pause/next/prev/toggle/seek) no caducan a los 15 s;
-        // los seeks ya se coalescen en enqueue. Se conserva un tope amplio por seguridad.
-        let fresh = pendingMediaCmds.filter { now.timeIntervalSince($0.1) < 300 }
+        let fresh = pendingMediaCmds.filter { now.timeIntervalSince($0.1) < cmdTTL($0.0) }
         pendingMediaCmds = []
         var last: String? = nil
         for (cmd, _) in fresh {
-            if (cmd == "play" || cmd == "pause" || cmd == "togglePlayPause"), cmd == last { continue }
+            if (cmd == "play" || cmd == "pause"), cmd == last { continue }
             last = cmd
             execMediaCommand(cmd)
         }
@@ -684,9 +700,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "playLocalFileNative":
             if let safe = MusSchemeHandler.safeName(s(0)) {
                 pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
-                pendingMediaCmds.removeAll { $0.0 == "next" || $0.0 == "prev" || $0.0 == "togglePlayPause" }
-                player.play(fileName: safe)
+                pendingMediaCmds.removeAll()
+                player.play(fileName: safe, startMs: n(1))
             }
+        case "setNextLocal":
+            if let safe = MusSchemeHandler.safeName(s(0)), safe != s(0) { break }
+            player.setNextLocal(file: s(0), repeatTrack: s(1) == "1")
         case "pauseLocalNative": player.pause()
         case "resumeLocalNative": player.resume()
         case "seekLocalNative": player.seek(milliseconds: n(0))
