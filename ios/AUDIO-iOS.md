@@ -854,3 +854,213 @@ detección con la IPA sin probar haría indistinguibles los resultados.
 «Adore You» + 2–3 que antes recortaran bien en B, probando online
 bloqueando al instante y offline. Sin esa matriz no se toca la
 detección (es lo más delicado del proyecto, ver §7–§9).
+
+## 14. Investigación completa (6 agentes, HEAD `022c39d`)
+
+Foto fija del sistema + plan rankeado. **Nada aplicado aún**: la IPA
+`1de9cb9` sigue sin probar y mezclar fixes de detección con esa
+prueba los haría indistinguibles (§13).
+
+### Verificado por lectura directa (load-bearing)
+
+- **Bug del fallback de fin de tema local**: `index.html:3422` pone
+  `__localEndFired=1` y llama a `advanceAfterLocalEnded()`, que
+  retorna en su primera línea (`:3730`) por ese mismo flag. Si el
+  evento nativo `ended` se pierde (WebContent suspendido en Lock),
+  el avance nunca ocurre y el flag queda a 1 hasta el próximo
+  `playLocalFile`. Fix de una línea: no poner el flag antes de
+  llamar (la función ya lo pone; el guard anti-doble-avance queda).
+- **`sdkWatch` dedupe sin refrescar `__sdkStateAt`** (`:2435-2439`):
+  tras 12 s el gate expira aunque el SDK esté sano y el poll pisa.
+  Era decisión deliberada §11 (anti-supresión-deslizante); el frente
+  de controles propone refrescarlo solo si el estado está fresco y
+  con prueba en dispositivo. Sin aplicar hasta esa prueba.
+- **Orden al volver a primer plano** (`WebShell.swift:363-369`):
+  se vacían comandos y solo a +1,2 s se entrega `pendingLocalEnded`
+  → un next viejo puede ejecutar primero y el ended avanzar otra
+  vez (doble salto). Candidato: entregar ended antes que comandos.
+
+### Online (frente 1)
+
+- `onState` no llama a `pushMedia` (espera al tick ≤1 s en hub); los
+  caminos SDK sí lo fuerzan vía `reassertTopSession(true)`.
+- `play/pause` del Lock van a `spotifyControl` sin el optimismo
+  `pending` que sí tiene el botón de la app → icono/tasa tardan
+  hasta evento SDK/poll aunque el audio obedezca. Fix: reutilizar
+  el click optimista con guarda absoluta.
+- Confirmación tras comando = un solo `pollSoon` (700 ms); si
+  Spotify aún no registró, siguiente oportunidad = cadencia
+  8/12/15 s. Fix: una confirmación tardía a ~2,5 s (patrón ya usado
+  en `playTrackSmart`).
+- Cadencias: sonando externo oculto 12 s, local (no-DJ) 15 s, DJ 8 s,
+  pausado 15 s. No bajarlas sin más: un 429 alimenta buckets con
+  esperas hasta 90 s y alarga el peor caso.
+- Cola nativa: si el WebContent suspendido no responde ni bien ni
+  mal, el comando no se ejecuta ni se encola (caso B9 abierto);
+  fix con press-id + watchdog (~2 s) en ambas rutas.
+- Con la app suspendida, **ningún mecanismo nativo refresca datos
+  online**: poll/sdkWatch/pushMedia viven en el WebContent; el
+  timer nativo de 2 s solo reescribe el centro clásico, que con la
+  sesión WebKit primaria no pinta. Confirmado, no es regresión.
+
+### Offline (frente 2)
+
+- Play/pause/seek con fichero son 100 % nativos (inmunes a la
+  suspensión); **next/prev siempre pasan por JS** y en Lock con
+  WebContent dormido dependen de la cola (TTL 15 s) → se pierden.
+- Fin de tema en Lock: el observer deja item a nil (sin hueco
+  sonoro), el silencio dura hasta que algo despierte al WebContent;
+  al desbloquear avanza (pending a +1,2 s). Sin avance nativo.
+- `onError` no tiene red de reintentos (se pierde en suspensión),
+  a diferencia de `pendingLocalEnded`. Espejo barato.
+- `__localNativeReady` sigue sin llamarse desde Swift (la
+  reanudación en frío con seek pendiente no aplica la posición).
+- Prev-en-shuffle **oscila**: `playLocalFile` apila la saliente
+  también cuando viene de un prev-por-historial → A↔B sin caminar
+  atrás. Fix: flag de un solo uso que consuma el empuje.
+- `playLocalFile` anula `__localGroup` si no le pasan grupo y se
+  re-deriva de `meta.pl`; sin `pl`, la cola pasa a toda la lista.
+- Fallbacks de duración a `item.duration` sin guarda ±20 % en
+  varios sitios Swift (`syncModel27`, clásico, `pushLocalState`,
+  clamp de seek): pueden reintroducir el 2× si `meta.dur=0`.
+- Fase 2 posible: avance nativo al fin de tema con espejo mínimo de
+  cola JS→Swift (tras identidad de fichero en el ended).
+
+### Controles/estado (frente 6); hub secundario
+
+- Órdenes absolutas play/pause del Lock se convierten a toggle con
+  foto `M` posiblemente rancia → inversión/no-op. Fix: endpoints
+  absolutos sin foto (el toggle del widget sí con foto síncrona).
+- Seek/pausa/play/repeat ante 404 **no reintentan** (solo prev/next
+  vía `on404Retry`): orden perdida. Unificar con cuidado (seek/play
+  sí; pausa con cautela: `recoverLocal` puede reanudar antes).
+- Gate anti-spam 700 ms descarta en silencio y, al vaciar la cola,
+  come ráfagas legítimas. Fix: intención pendiente o juzgar por
+  tiempo de toque, no de ejecución.
+- `__musDJ` parpadea a false con estados sin ctx (poll) y queda
+  pegado a true tras play DJ fallido: es la única barrera del
+  «DJ nunca YouTube». Fix: solo bajar a false con ctx presente
+  y ≠DJ; reset en vacío sostenido/204.
+- `curRepeat` compartida online/local (se hereda entre modos);
+  `curShuffle` sin guarda pendiente frente a un poll en vuelo.
+- Repeat online sin optimismo ni retry; shuffle ya optimista.
+- Cola de 1 con shuffle: next = pausa (mismo fichero) en vez de
+  reinicio. Menor.
+- Hub: tabs de acción vestidas de tabs, acciones de playlist con el
+  mismo peso que las pistas, sección descargada plana (máx. 6) vs
+  panel agrupado, volumen tras el diagnóstico. Solo CSS donde se
+  indica; el reagrupado de home y la atenuación de cola no son
+  CSS-only.
+
+### Detección — el frente grande (frentes 3 y 5, de acuerdo)
+
+La regresión tiene **tres causas independientes** (ninguna en
+`8e6695f`), verificadas con réplica numérica de la lógica:
+
+1. **Puerta `retainedX ≥ 0.85` aritméticamente imposible** en casos
+   frecuentes: ventana = 75 % del ancho; una caja de texto de ancho
+   0,92 da retención máxima 0,815 < 0,85 → caída a A **siempre**.
+   Grupo de 4 caras + 4 cuerpos: 0,819 (las caras⊂cuerpos cuentan
+   dos veces en el denominador). Cara al borde + texto opuesto:
+   0,773. Además la puerta solo existe en X: en fuentes verticales
+   es vacua justo donde el riesgo es vertical.
+2. **`vw` de saliency escalado**: con `heatMax<0.08`, se ignora
+   también la rejilla con los suelos de caras (las cajas siguen
+   penalizando, pero el mapa ya no empuja). En retratos oscuros con
+   cara detectada, la saliency plana renormalizada de `8e6695f`
+   era lo que salvaba el encuadre; Apple documenta que su heatmap
+   plano ya lleva sesgo al centro.
+3. **JPEG tall B fijado en background**: sin Vision se escribe el
+   recorte pobre, `fileExists` lo congela, y ni el handler de
+   foreground lo regenera. Fingerprint online+B.
+
+Estructurales: los suelos rasterizados dominan el término Vision
+(máx post-suelos normaliza la cara a 1,0 y comprime el pico real);
+las mismas cajas cuentan 3 veces (suelo + `pen` + puerta); `pen`
+sin normalizar supera 1 (grupo: 1,43) y monopoliza la ventana;
+`pen` optimiza sin peso de ancho pero la puerta pondera por ancho
+(desajuste de objetivos); `axisZoom` 0.3 y anclas están **muertos**
+(nadie los lee; si se cablearan, encogerían: semántica invertida);
+`cropCache` por nibbles cada 16 celdas colisiona en portadas
+oscuras y puede memoizar una decisión sin-Vision si la app vuelve a
+primer plano a mitad de cálculo. Texto: `.accurate` es correcto
+(solo importan las cajas); `VNGenerateForegroundInstanceMask`
+queda experimental en handler separado, solo si la matriz lo pide.
+
+**Fixes de detección ordenados** (con la matriz §13, nunca los tres
+a la vez sin prueba): F1 no fijar el JPEG B sin Vision (+ bump de
+versión de fichero B6→B7 para invalidar los ya escritos) → F6
+consistencia de memoización (capturar background al entrar) → F2
+puerta sana (ancho de caja efectivo topado a la ventana, umbral
+0,75, simetría Y) → F3 suelo de `vw` 0,3 cuando hay cajas → F4
+`pen` normalizado por nº de cajas → F5 salientObjects como cajas
+solo-pen (nunca de puerta) con conf ≥0,5. Harness sin dispositivo:
+puro en CI Linux (extraer pickAxis/retención a función sobre
+`[Float]`, con las simulaciones de arriba como tests) + humo Vision
+en CI macOS simulador por **modo de decisión**, nunca píxel a píxel.
+
+### Composición A/B (frente 4)
+
+- Safe real 3:4 (plantilla Apple medida): UI superior 16,7 %,
+  inferior 37,7 %, laterales 2,5 %. En A 1:1 la portada tiene 50 %
+  bajo la zona UI inferior; en 16:9 solo 43 px sobre ella.
+- Oscurecido fijo 0,40 insuficiente en cielos claros (reloj ~3:1);
+  paleta 18 % fija grisácea sobre cielo. Propuesta adaptativa por
+  luminancia `Lb` de la banda: paleta 0,08–0,24 y oscurecido
+  `clamp(1−42/Lb, 0, 0.75)` con rampa ~t^0.7. Fácil y acotado.
+- Marco sólido contamina `far`, pendiente y paleta (que aplasta la
+  portada entera incluida la media del marco). Detección de marco
+  por varianza intra-fila + escalón >30 niveles.
+- Texto arriba: el gate por media (>16) no dispara con un título
+  disperso sobre cielo (~7) → fantasma. Gate por fracción caliente
+  (>2 % de píxeles |Δx|>40) + crecer L ×1,8 cerca de la costura.
+- Tendencia: pendiente desde 2 filas (ruido JPEG ±10 → ±69 niveles
+  de asíntota); mejor regresión sobre el 10 % superior, cap ±2/px,
+  τ=80, `trendW` hasta 160. Levantado `<46` discontinuo (salto en
+  el umbral) y hacia media global: continuo hacia media local.
+- Bandas blur por % de `bandH`: en 16:9 la σ10 ocupa 197 px;
+  anclar en px desde la costura. `bot=8` repite 1 fila: si difiere
+  mucho de la fila −4, usar media. Sliver `bandH<48`: aspectFill
+  centrado ciego → offset por importancia. Pluma pulsa con el
+  respiro (levels[0] σ16 en variante soft): usar σ10 en ambas.
+- **No anclar A por sujeto** como régimen: rompe el invariante
+  (hueco negro abajo), el censo de cajas mezcla texto, y no saca
+  rostros de la zona UI inferior en 1:1. Vision en A = suprimir
+  (marco/texto) y derivar 16:9 a B.
+
+### Pipeline de portadas (frente 5)
+
+- La cuadrada gana siempre en WebKit (1,0 vs 0,4): el tall online
+  sigue sin elegirse; experimento en dispositivo pendiente.
+- Hash divergente: URL 640 vs `musapp://` vs `127.0.0.1/local/` vs
+  legacy 300 px = hasta 4 cachés por álbum. Canonicalizar la clave.
+- Previews: memoria se consulta antes que disco (una preview vieja
+  sombrea el JPEG nuevo); clave clásica sin mtime de JPEG ni modo.
+- Poda: protege solo un prefetch, LRU por creación (no toca mtime
+  en aciertos), síncrona en main; si borra un tall anunciado, JS
+  conserva `__tallArtOk=1` apuntando a 404.
+- `layers()` se recompone hasta 3 veces por portada (JPEG + clip +
+  preview): memoizar `Layers` por hash+modo+size con single-flight.
+- `Thread.sleep` en render: ~60 ms/clip, despreciable; el coste es
+  ocupar la cola serial. No prioritario.
+- Fix estrella combinado: JPEG B en background marcado (`.nv`),
+  regenerado al foreground si sigue la pista, con versión de URL
+  en JS para no servir el viejo cacheado `immutable`. Modo A
+  intacto (no usa Vision).
+
+### Plan de aplicación (cuando el usuario pruebe `1de9cb9`)
+
+1. **Una línea primero**: flag de fin de tema local (`:3422`) +
+   orden ended-antes-que-comandos al volver. Bajos riesgo.
+2. **Confirmación tardía** tras comandos (2,5 s) + play/pause
+   optimistas del Lock. Bajos riesgo.
+3. **F1+F6 detección** (no fijar JPEG B sin Vision + bump B7 +
+   memoización consistente). Riesgo ~0; valida el sospechoso 3.
+4. **F2+F3 detección** (puerta sana + suelo vw) con matriz §13.
+5. Defensa de duración ±20 % en fallbacks Swift + identidad de
+   fichero en ended/error con `pendingLocalError`.
+6. Bandas blur en px + oscurecido/paleta adaptativos (composición).
+7. Prev sin oscilación, grupo no anulado, `__musDJ` sin parpadeo.
+8. Press-id + TTL-por-tipo en la cola de comandos (toca ambas
+   rutas; probar matriz de bloqueo/desbloqueo).
+9. Fase 2 (opcional): next/prev y fin de tema nativos offline.
