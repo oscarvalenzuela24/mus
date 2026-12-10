@@ -16,12 +16,12 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner macOS (xcode-27 = SDK 27/framework NowPlaying; macos-26 = SDK 26, ruta clasica iOS 26)"
+        description: "Runner macOS (macos-26 = estandar GitHub, ruta clasica iOS 26; xcode-27 = SDK 27/framework NowPlaying, solo si hay runner etiquetado)"
         type: choice
         options:
-          - xcode-27
           - macos-26
-        default: xcode-27
+          - xcode-27
+        default: macos-26
         required: true
   push:
     branches: [main]
@@ -40,9 +40,9 @@ on:
 
 jobs:
   build:
-    # Push -> xcode-27 (SDK 27 weak-linkea NowPlaying: mismo minimo iOS 17 y
-    # compila la ruta iOS 27 que usa el iPhone; macos-26 sigue via dispatch).
-    runs-on: ${{ inputs.runner || 'xcode-27' }}
+    # Push -> macos-26 (estandar GitHub, gratis en publico). xcode-27 solo
+    # via dispatch si hay runner etiquetado (compila la ruta iOS 27).
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
@@ -102,7 +102,7 @@ jobs:
       - name: Subir el IPA como artefacto
         uses: actions/upload-artifact@v5
         with:
-          name: mus-ios-${{ inputs.runner || 'xcode-27' }}-sin-firmar
+          name: mus-ios-${{ inputs.runner || 'macos-26' }}-sin-firmar
           path: ios/mus-unsigned.ipa
           if-no-files-found: error
           retention-days: 7
