@@ -52,7 +52,7 @@ if (!window.NativeBridge) {
     saveFile: function(f, b){ call('saveFile', [f, b]); return true; },
     ytSearchAsync: function(q){ var id = ++__seq; call('ytSearchAsync', [q, id]); return id; },
     ytSearchResult: function(id){ return __cache['search:' + id] || ''; },
-    ytDownload: function(v, b){ var id = ++__seq; call('ytDownload', [v, b, id]); return id; },
+    ytDownload: function(v, b, d){ var id = ++__seq; call('ytDownload', [v, b, id, d || 0]); return id; },
     downloadStatus: function(id){ return __cache['dl:' + id] || 'working'; },
     deleteDownload: function(f){ call('deleteDownload', [f]); },
     playLocalFileNative: function(f, s, d){ call('playLocalFileNative', [f, s || 0, d || 0]); },
@@ -394,6 +394,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                     }
                 }
             }
+            self?.flushDebugRing(force: true)
             self?.flushPendingMediaCmds()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 self?.flushPendingMediaCmds()
@@ -451,8 +452,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             guard let self else { return }
             self.debugRing.append("[\(Date())] \(s)")
             if self.debugRing.count > 300 { self.debugRing.removeFirst(self.debugRing.count - 300) }
-            self.push(cacheKey: "nowPlayingDebug", value: s)
-            self.push(cacheKey: "debugRing", value: self.debugRing.joined(separator: "\n"), force: true)
+            self.push(cacheKey: "nowPlayingDebug", value: s) // deduplicado por push()
+            self.flushDebugRing(force: false)
         }
         player.onTallReady = { [weak self] hash in
             self?.webView?.evaluateJavaScript("window.__tallReady && window.__tallReady(\(jsQuote(hash)))", completionHandler: nil)
@@ -572,6 +573,17 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         return 60
     }
 
+    private var lastDebugRingCount = -1
+    /// El anillo completo (300 líneas) solo se empuja en primer plano y solo si
+    /// creció desde el último envío (o forzado al volver a primer plano): antes
+    /// despertaba al WebContent cada 2 s aunque estuviera bloqueado.
+    private func flushDebugRing(force: Bool) {
+        guard UIApplication.shared.applicationState == .active else { return }
+        if !force && debugRing.count == lastDebugRingCount { return }
+        lastDebugRingCount = debugRing.count
+        push(cacheKey: "debugRing", value: debugRing.joined(separator: "\n"), force: true)
+    }
+
     private func flushPendingMediaCmds() {
         let now = Date()
         let fresh = pendingMediaCmds.filter { now.timeIntervalSince($0.1) < cmdTTL($0.0) }
@@ -595,7 +607,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         let pid = pressId.isEmpty ? String(UUID().uuidString.prefix(8)) : pressId
         let js = "window.__mediaCommand ? window.__mediaCommand(\(jsQuote(cmd)), '\(pid)') : (() => { throw new Error('no-handler') })()"
         DispatchQueue.main.async { [weak self] in
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if originalAt == nil { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
             var answered = false
             self?.webView.evaluateJavaScript(js) { [weak self] _, error in
                 answered = true
@@ -721,7 +733,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "listDownloads": refreshDownloadsCache()
         case "saveFile": downloader.saveFile(name: s(0), base64: s(1))
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
-        case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)))
+        case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)), expectedMs: n(3))
         case "deleteDownload":
             if let safe = MusSchemeHandler.safeName(s(0)) {
                 try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(safe))

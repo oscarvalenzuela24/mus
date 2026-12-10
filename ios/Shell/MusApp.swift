@@ -66,6 +66,23 @@ struct MusApp: App {
             }
             UserDefaults.standard.set(true, forKey: "artClipsV20")
         }
+        // v21: barrido consolidado — cualquier art-* que no sea de la generación
+        // vigente (_1x1v3, _3x4v12a/b, _tall12a/b, base art-<hash>.jpg) se borra,
+        // incluidos los olvidados v8 (_tall8*, _3x4v8*) y v11 (_tall11*, _3x4v11*).
+        if !UserDefaults.standard.bool(forKey: "artClipsV21") {
+            let dir = MusSchemeHandler.musDir
+            if let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+                let keepSuffixes = ["_1x1v3.mp4", "_3x4v12a.mp4", "_3x4v12b.mp4", "_tall12a.jpg", "_tall12b.jpg"]
+                for n in names where n.hasPrefix("art-") {
+                    let isBaseCover = n.hasSuffix(".jpg") && !n.contains("_")
+                    let isCurrent = isBaseCover || keepSuffixes.contains(where: { n.hasSuffix($0) })
+                    if !isCurrent {
+                        try? FileManager.default.removeItem(at: dir.appendingPathComponent(n))
+                    }
+                }
+            }
+            UserDefaults.standard.set(true, forKey: "artClipsV21")
+        }
         // Barrer descargas interrumpidas (.part) de sesiones anteriores.
         if let names = try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path) {
             for name in names where name.contains(".part-") {

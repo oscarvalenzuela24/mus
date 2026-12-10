@@ -407,12 +407,14 @@ enum ArtworkHybridV12 {
         text.minimumTextHeight = 0.018
 
         let handler = VNImageRequestHandler(cgImage: source, orientation: .up, options: [:])
-        // One handler pass for all observations instead of performing Vision twice.
+        // Grupo principal en un perform; el OCR (el paso más frágil) aparte:
+        // si lanza, no se pierden saliency/caras/personas ya detectadas.
         do {
-            try handler.perform([attention, objectness, face, person, text])
+            try handler.perform([attention, objectness, face, person])
         } catch {
             return nil
         }
+        try? handler.perform([text])
 
         let attentionMap = (attention.results?.first as? VNSaliencyImageObservation)
             .flatMap { heatGrid($0.pixelBuffer, width: mapWidth, height: mapHeight) }
@@ -571,9 +573,17 @@ enum ArtworkHybridV12 {
         let contrastN = percentileNormalize(contrast, percentile: 0.95)
         let saturationN = percentileNormalize(raster.saturation, percentile: 0.96)
         var result = [Float](repeating: 0, count: luma.count)
-        for i in result.indices {
-            let sal = i < saliency.count ? saliency[i] : 0
-            result[i] = 0.42 * sal + 0.31 * edgeN[i] + 0.16 * contrastN[i] + 0.11 * saturationN[i]
+        // La rejilla de búsqueda es lower-left (saliency/regiones Vision), pero el
+        // raster CGContext va top-down: el componente raster se muestrea espejado
+        // en Y para que las tres señales compartan índice espacial real.
+        for y in 0..<height {
+            let ry = height - 1 - y
+            for x in 0..<width {
+                let i = y * width + x
+                let ri = ry * width + x
+                let sal = i < saliency.count ? saliency[i] : 0
+                result[i] = 0.42 * sal + 0.31 * edgeN[ri] + 0.16 * contrastN[ri] + 0.11 * saturationN[ri]
+            }
         }
         return result
     }

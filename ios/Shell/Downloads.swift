@@ -43,9 +43,15 @@ final class DownloadManager {
     }
 
     @discardableResult func saveFile(name: String, base64: String) -> Bool {
-        guard let data = Data(base64Encoded: base64), data.count <= 2 * 1024 * 1024,
-              let safe = MusSchemeHandler.safeName(name),
-              safe.lowercased().hasSuffix(".jpg") || safe.lowercased().hasSuffix(".jpeg") else { return false }
+        guard let data = Data(base64Encoded: base64),
+              let safe = MusSchemeHandler.safeName(name) else { return false }
+        let lower = safe.lowercased()
+        let maxBytes: Int
+        if lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") { maxBytes = 2 * 1024 * 1024 }
+        else if lower.hasSuffix(".lrc") || lower.hasSuffix(".txt") { maxBytes = 1024 * 1024 }
+        else if lower.hasSuffix(".json") { maxBytes = 512 * 1024 }
+        else { return false }
+        guard data.count <= maxBytes else { return false }
         let dest = MusSchemeHandler.musDir.appendingPathComponent(safe)
         return (try? data.write(to: dest, options: .atomic)) != nil
     }
@@ -68,7 +74,7 @@ final class DownloadManager {
         func take() -> UIBackgroundTaskIdentifier { lock.lock(); defer { lock.unlock() }; let v = id; id = .invalid; return v }
     }
 
-    func download(videoId: String, baseName: String, id: Int) {
+    func download(videoId: String, baseName: String, id: Int, expectedMs: Double = 0) {
         // El handler de expiracion DEBE terminar la tarea: si no, iOS mata la app.
         let box = BGBox()
         box.set(UIApplication.shared.beginBackgroundTask(withName: "mus-download-\(id)") { [weak self, box] in
@@ -89,6 +95,9 @@ final class DownloadManager {
             do {
                 let t = try Innertube.resolveAudio(videoId: videoId, shouldCancel: { [weak self] in self?.isCancelled(id: id, gen: cancelGen) == true })
                 guard !t.mime.contains("webm") else { throw NSError(domain: "mus", code: -3, userInfo: [NSLocalizedDescriptionKey: "audio solo WebM (no playable en iOS)"]) }
+                if expectedMs > 0, t.lengthMs > 0, abs(t.lengthMs - expectedMs) > 20_000 {
+                    throw NSError(domain: "mus", code: -4, userInfo: [NSLocalizedDescriptionKey: "duración no coincide con Spotify (\(Int(t.lengthMs / 1000))s vs \(Int(expectedMs / 1000))s)"])
+                }
                 let out = MusSchemeHandler.musDir.appendingPathComponent(base + Innertube.ext(t.mime))
                 let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + Innertube.ext(t.mime))
                 outURL = part
@@ -115,10 +124,8 @@ enum Innertube {
     private static let visitorLock = NSLock()
 
     struct Cfg {
-        let name, version, ua, origin: String?
         let num: Int
         let fields: [String: String]
-        // origin libre de opcionales en uso: se pasa como String? abajo
         let nameV, versionV, uaV: String
         let originV: String?
     }
@@ -128,18 +135,16 @@ enum Innertube {
         let mime: String
         let bitrate: Int
         let headers: [String: String]
+        let lengthMs: Double
     }
 
     private static let clients: [Cfg] = [
-        Cfg(name: nil, version: nil, ua: nil, origin: nil, num: 6,
+        Cfg(num: 6,
             fields: ["deviceMake": "Apple", "deviceModel": "Apple Vision Pro", "osName": "visionOS", "osVersion": "2.0", "platform": "MOBILE"],
             nameV: "VISIONOS", versionV: "1.02",
             uaV: "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 18_0 like Mac OS X;)", originV: nil),
-        Cfg(name: nil, version: nil, ua: nil, origin: nil, num: 28,
-            fields: ["deviceMake": "Oculus", "deviceModel": "Quest 3", "osName": "Android", "osVersion": "12L", "androidSdkVersion": "32"],
-            nameV: "ANDROID_VR", versionV: "1.65.10",
-            uaV: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", originV: nil),
-        Cfg(name: nil, version: nil, ua: nil, origin: nil, num: 7,
+        // ANDROID_VR 1.65.10 retirado: sirve ~1 min y luego HTTP 403 (verificado oct-nov 2026).
+        Cfg(num: 7,
             fields: ["deviceMake": "Samsung", "deviceModel": "SMART.TV", "osName": "Tizen", "osVersion": "4.0", "platform": "TV"],
             nameV: "TVHTML5", versionV: "7.20260707.07.00",
             uaV: "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
@@ -243,6 +248,9 @@ enum Innertube {
     // MARK: Search
 
     static func search(_ query: String) throws -> String {
+        // YouTube Music primero (filtro Songs: pistas oficiales/Topic, sin clips
+        // en vivo): verificado contra music.youtube.com con WEB_REMIX.
+        if let yt = try? searchMusic(query), !yt.isEmpty { return yt }
         let vd = try ensureVisitorData()
         let c = clients[0]
         let body: [String: Any] = ["context": ["client": buildClient(c, vd)], "query": query]
@@ -253,6 +261,70 @@ enum Innertube {
         collectVideos(root, into: &out, limit: 10)
         let outData = try JSONSerialization.data(withJSONObject: out)
         return String(data: outData, encoding: .utf8) ?? "[]"
+    }
+
+    /// Búsqueda de canciones en YouTube Music (WEB_REMIX + params Songs).
+    /// Mismo formato de salida que la búsqueda general: [{id,title,author,durationSec}].
+    private static func searchMusic(_ query: String) throws -> String {
+        let body: [String: Any] = [
+            "context": ["client": ["clientName": "WEB_REMIX", "clientVersion": "1.20241127.01.00", "platform": "DESKTOP", "clientFormFactor": "UNKNOWN_FORM_FACTOR", "hl": "en", "gl": "US"]],
+            "query": query,
+            "params": "EgWKAQIIAw%3D%3D",
+        ]
+        let resp = try httpPost("https://music.youtube.com/youtubei/v1/search?key=\(apiKey)&prettyPrint=false", body, ["User-Agent": clients[0].uaV])
+        guard let data = resp.data(using: .utf8),
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw err("ytm ilegible") }
+        var out: [[String: Any]] = []
+        collectMusicItems(root, into: &out, limit: 10)
+        if out.isEmpty { throw err("ytm sin resultados") }
+        let outData = try JSONSerialization.data(withJSONObject: out)
+        return String(data: outData, encoding: .utf8) ?? "[]"
+    }
+
+    private static func collectMusicItems(_ el: Any, into out: inout [[String: Any]], limit: Int, depth: Int = 0) {
+        if depth > 64 || out.count >= limit { return }
+        if let dict = el as? [String: Any] {
+            if let item = dict["musicResponsiveListItemRenderer"] as? [String: Any] {
+                if let entry = musicItemEntry(item), !out.contains(where: { ($0["id"] as? String) == entry["id"] as? String }) {
+                    out.append(entry)
+                }
+                return
+            }
+            for (_, v) in dict { collectMusicItems(v, into: &out, limit: limit, depth: depth + 1); if out.count >= limit { return } }
+        } else if let arr = el as? [Any] {
+            for x in arr { collectMusicItems(x, into: &out, limit: limit, depth: depth + 1); if out.count >= limit { return } }
+        }
+    }
+
+    private static func musicItemEntry(_ item: [String: Any]) -> [String: Any]? {
+        guard let flex = item["flexColumns"] as? [[String: Any]], flex.count >= 1,
+              let col0 = flex[0]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any],
+              let runs0 = (col0["text"] as? [String: Any])?["runs"] as? [[String: Any]],
+              let firstRun = runs0.first,
+              let title = firstRun["text"] as? String,
+              let nav = firstRun["navigationEndpoint"] as? [String: Any],
+              let watch = nav["watchEndpoint"] as? [String: Any],
+              let vid = watch["videoId"] as? String, !vid.isEmpty else { return nil }
+        var author = ""
+        var durSec = 0
+        if flex.count >= 2,
+           let col1 = flex[1]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any],
+           let runs1 = (col1["text"] as? [String: Any])?["runs"] as? [[String: Any]] {
+            author = runs1.first?["text"] as? String ?? ""
+            if let lastTxt = runs1.last?["text"] as? String { durSec = parseDurationText(lastTxt) }
+        }
+        return ["id": vid, "title": title, "author": author, "durationSec": durSec]
+    }
+
+    private static func parseDurationText(_ s: String) -> Int {
+        let t = s.trimmingCharacters(in: .whitespaces)
+        guard t.contains(":"), t.allSatisfy({ $0.isNumber || $0 == ":" }) else { return 0 }
+        var sec = 0
+        for part in t.split(separator: ":") {
+            guard let n = Int(part) else { return 0 }
+            sec = sec * 60 + n
+        }
+        return sec
     }
 
     private static func collectVideos(_ el: Any, into out: inout [[String: Any]], limit: Int, depth: Int = 0) {
@@ -338,14 +410,15 @@ enum Innertube {
                     for f in fmts {
                         let mime = f["mimeType"] as? String ?? ""
                         let url = f["url"] as? String ?? ""
-                        guard mime.hasPrefix("audio/"), !url.isEmpty else { continue }
-                        let t = AudioTrack(url: url, mime: mime, bitrate: f["bitrate"] as? Int ?? 0, headers: [:])
+                        guard mime.hasPrefix("audio/"), !url.isEmpty, !mime.contains("webm") else { continue }
+                        let lenMs = (f["approxDurationMs"] as? Any).map { Double(String(describing: $0)) ?? 0 } ?? Double((f["lengthSeconds"] as? Int) ?? 0) * 1000
+                        let t = AudioTrack(url: url, mime: mime, bitrate: f["bitrate"] as? Int ?? 0, headers: [:], lengthMs: lenMs)
                         if best == nil || better(t, best!) { best = t }
                     }
                     if var best {
                         var h = ["User-Agent": c.uaV]
                         if let origin = c.originV { h["Origin"] = origin; h["Referer"] = origin + "/" }
-                        best = AudioTrack(url: best.url, mime: best.mime, bitrate: best.bitrate, headers: h)
+                        best = AudioTrack(url: best.url, mime: best.mime, bitrate: best.bitrate, headers: h, lengthMs: best.lengthMs)
                         return best
                     }
                     lastError = err("\(c.nameV): sin URLs de audio directas")

@@ -108,17 +108,45 @@ final class LocalPlayer: NSObject {
     /// RESUELTA (Smart Crop v12 automático por portada). v12 rehecha
     /// todo (ventana conjunta + canvas de geometría única). Si un sitio queda con el nombre
     /// viejo, falla en silencio (caché servida para siempre).
-    func tallJpegName(_ hash: String) -> String { "art-\(hash)_tall12\(resolvedFullBleedNow() ? "b" : "a").jpg" }
+    func tallJpegName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_tall12\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").jpg" }
     /// Decision resuelta para la portada actual (una por portada: se cachea
     /// por hash+preferencia; sin esto, cada publish repetía la miniatura
     /// de decisión hasta 10 veces por tick).
+    /// Solo lectura de caché: NUNCA corre Vision en el hilo llamante (publish/main).
+    /// Mientras la decisión async no ha llegado, devuelve false (ambiental).
     func resolvedFullBleedNow() -> Bool {
         let h = artHash()
         if let c = resolvedCache, c.hash == h, c.pref == artFullBleed { return c.value }
-        guard let img = artworkImage, let cg = ArtworkComposer.normalizedForDecision(img) else { return artFullBleed }
-        let v = ArtworkComposer.resolvedFullBleed(cg: cg, preferFull: artFullBleed) { [weak self] msg in self?.onDebug?("seamdec \(msg)") }
-        resolvedCache = (h, artFullBleed, v)
-        return v
+        return false
+    }
+
+    private var resolvingFullBleedHash = ""
+
+    /// Resuelve la decisión Smart Crop en artQueue y republica al llegar (solo
+    /// si la portada sigue siendo la actual). Una inferencia por hash en vuelo.
+    func resolveFullBleedAsync(image img: UIImage, hash: String) {
+        let pref = artFullBleed
+        if let c = resolvedCache, c.hash == hash, c.pref == pref { return }
+        guard resolvingFullBleedHash != hash else { return }
+        resolvingFullBleedHash = hash
+        artQueue.async { [weak self] in
+            guard let self else { return }
+            let val: Bool
+            if let cg = ArtworkComposer.normalizedForDecision(img) {
+                val = ArtworkComposer.resolvedFullBleed(cg: cg, preferFull: pref) { [weak self] msg in self?.onDebug?("seamdec \(msg)") }
+            } else { val = pref }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.resolvingFullBleedHash == hash { self.resolvingFullBleedHash = "" }
+                let prev = self.resolvedCache
+                self.resolvedCache = (hash, pref, val)
+                guard self.artHash() == hash else { return }
+                if prev?.hash != hash || prev?.value != val {
+                    self.ensureAnimatedClips()
+                    self.publish()
+                }
+            }
+        }
     }
 
     static func stableHash(_ s: String) -> String {
@@ -496,11 +524,11 @@ final class LocalPlayer: NSObject {
     func setNextLocal(file: String, repeatTrack: Bool) {
         guard let data = file.data(using: .utf8),
               let m = try? JSONDecoder().decode(QueueMirror.self, from: data) else {
-            nextLocalFile = ""; nextLocalRepeatTrack = false; nextLocalList = []; nextLocalCtx = false; nativeHist = []; Self.mirrorIdxFile = ""
+            nextLocalFile = ""; nextLocalRepeatTrack = false; nextLocalList = []; nextLocalCtx = false; nativeHist = []; mirrorIdxFile = ""
             return
         }
         if m.cur != currentFile, !m.cur.isEmpty { nativeHist = [] }
-        Self.mirrorIdxFile = m.cur
+        mirrorIdxFile = m.cur
         nextLocalRepeatTrack = m.rep == 1
         nextLocalCtx = m.ctx == 1
         nextLocalList = m.list
@@ -510,17 +538,37 @@ final class LocalPlayer: NSObject {
     /// referencia es local (musapp:// o http://127.0.0.1/local/...), nil si
     /// es remota. Sin esto, artHash() hasheaba la URL completa y nunca
     /// encontraba el JPEG tall ni los clips (generados por nombre).
+    /// Identidad de portada por IMAGEN (no por tamaño de URL ni por canción):
+    /// - local `alb-<id>.jpg` (descargas nuevas) -> `<id>`
+    /// - local `<fichero>.jpg` heredado -> nombre (compatibilidad)
+    /// - remota (i.scdn.co u otra) -> último segmento sin extensión (el id de
+    ///   imagen es común a 640/300/64)
+    /// Así la misma portada online y offline comparte artHash: un análisis y
+    /// un par de clips por álbum, no por pista.
     private static func canonicalCoverBase(_ cover: String) -> String? {
         if cover.isEmpty { return nil }
         if cover.hasPrefix("musapp://") || (cover.hasPrefix("http://127.0.0.1") && cover.contains("/local/")) {
             let pathPart = URL(string: cover)?.path ?? cover
             if pathPart.hasPrefix("/local/") {
-                return MusSchemeHandler.safeName(String(pathPart.dropFirst("/local/".count)))
+                guard let name = MusSchemeHandler.safeName(String(pathPart.dropFirst("/local/".count))) else { return nil }
+                return Self.albumToken(ofLocalName: name)
             }
             return nil
         }
-        if !cover.contains("://"), let name = MusSchemeHandler.safeName(cover) { return name }
+        if let url = URL(string: cover), url.scheme == "http" || url.scheme == "https" {
+            let stem = url.deletingPathExtension().lastPathComponent
+            if !stem.isEmpty { return "img-" + stem }
+            return nil
+        }
+        if !cover.contains("://"), let name = MusSchemeHandler.safeName(cover) { return Self.albumToken(ofLocalName: name) }
         return nil
+    }
+
+    private static func albumToken(ofLocalName name: String) -> String {
+        if name.hasPrefix("alb-") {
+            return "img-" + String((name as NSString).deletingPathExtension.dropFirst(4))
+        }
+        return name
     }
 
     private func currentMirrorTrack() -> MirrorTrack {
@@ -533,11 +581,11 @@ final class LocalPlayer: NSObject {
         coverBase = Self.canonicalCoverBase(coverRef)
         artworkImage = nil
         resolvedCache = nil
-        // Audio primero (sin esperar a la portada); la duración verificada
-        // del espejo entra por el puente (play resetea al cambiar de fichero).
-        loadArtwork(cover: coverRef)
-        Self.mirrorIdxFile = tr.f
+        // Audio primero: currentFile queda poblado ANTES de loadArtwork, para que
+        // su publish vaya a syncModel27 (no a la limpieza web con currentFile="").
+        mirrorIdxFile = tr.f
         play(fileName: tr.f, durationMs: tr.d)
+        loadArtwork(cover: coverRef)
         publish()
     }
 
@@ -587,7 +635,7 @@ final class LocalPlayer: NSObject {
         guard let prev = nativeHist.popLast() else {
             // Sin historial: fallback por directorio SOLO sin espejo válido
             // (con espejo, el directorio sacaría de la playlist descargada).
-            if Self.mirrorIdxFile.isEmpty { fallbackPrevByDir() }
+            if mirrorIdxFile.isEmpty { fallbackPrevByDir() }
             return
         }
         if !currentFile.isEmpty {
@@ -614,10 +662,10 @@ final class LocalPlayer: NSObject {
         guard let i = list.firstIndex(of: cur), i + 1 < list.count else { return }
         if !currentFile.isEmpty { nativeHist.append(currentMirrorTrack()) }
         let nf = list[i + 1]
-        title = (nf as NSString).deletingPathExtension; artist = ""; coverRef = ""; coverBase = nil; durationSec = 0; artworkImage = nil
-        loadArtwork(cover: (nf as NSString).deletingPathExtension + ".jpg")
-        Self.mirrorIdxFile = nf
+        title = (nf as NSString).deletingPathExtension; artist = ""; coverRef = ""; coverBase = nil; durationSec = 0; artworkImage = nil; resolvedCache = nil
+        mirrorIdxFile = nf
         play(fileName: nf)
+        loadArtwork(cover: (nf as NSString).deletingPathExtension + ".jpg")
         publish()
     }
 
@@ -629,10 +677,10 @@ final class LocalPlayer: NSObject {
         if !currentFile.isEmpty {
             nextLocalList.insert(MirrorTrack(f: currentFile, t: title, a: artist, c: coverRef, d: durationSec * 1000), at: 0)
         }
-        title = (pf as NSString).deletingPathExtension; artist = ""; coverRef = ""; coverBase = nil; durationSec = 0; artworkImage = nil
-        loadArtwork(cover: (pf as NSString).deletingPathExtension + ".jpg")
-        Self.mirrorIdxFile = pf
+        title = (pf as NSString).deletingPathExtension; artist = ""; coverRef = ""; coverBase = nil; durationSec = 0; artworkImage = nil; resolvedCache = nil
+        mirrorIdxFile = pf
         play(fileName: pf)
+        loadArtwork(cover: (pf as NSString).deletingPathExtension + ".jpg")
         publish()
     }
 
@@ -694,9 +742,8 @@ final class LocalPlayer: NSObject {
     /// puede estar suspendido con la pantalla bloqueada); el resto va al JS.
     /// next/prev nativos SOLO si hay espejo de cola (offline real); sin espejo
     /// (online/DJ) caen a JS como siempre.
-    private static var mirrorIdx = 0
-    private var mirrorCurrentFile: String { currentFile.isEmpty ? Self.mirrorIdxFile : currentFile }
-    private static var mirrorIdxFile = ""
+    private var mirrorCurrentFile: String { currentFile.isEmpty ? mirrorIdxFile : currentFile }
+    private var mirrorIdxFile = "" // instancia (antes static: dos reproductores se pisaban la clave)
 
     func handleRemoteCommand(_ cmd: String) {
         onDebug?("cmd=\(cmd) file=\(!currentFile.isEmpty) lista=\(nextLocalList.count) hist=\(nativeHist.count)")
@@ -713,7 +760,7 @@ final class LocalPlayer: NSObject {
         // nativo (espejo -> directorio como fallback): nunca mueren en JS dormido.
         if cmd == "next", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty) {
             if !nextLocalList.isEmpty { nativeNext() }
-            else if Self.mirrorIdxFile.isEmpty { fallbackNextByDir() }
+            else if mirrorIdxFile.isEmpty { fallbackNextByDir() }
             return
         }
         if cmd == "prev", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty) {
@@ -752,7 +799,7 @@ final class LocalPlayer: NSObject {
         interruptionActive = false
         userWantsPlaying = false
         lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil
-        nextLocalList = []; nextLocalFile = ""; nativeHist = []; nextLocalRepeatTrack = false; nextLocalCtx = false; Self.mirrorIdxFile = ""
+        nextLocalList = []; nextLocalFile = ""; nativeHist = []; nextLocalRepeatTrack = false; nextLocalCtx = false; mirrorIdxFile = ""
         pausedTicks = 0; waitingTicks = 0; errStreak = 0; pendingStartMs = 0
         setKeepAlive(false)
         player.pause()
@@ -938,7 +985,7 @@ final class LocalPlayer: NSObject {
         #endif
         lastPrimaryTitle = ""; primaryConfirmed = false; webPlaying = false
         lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil
-        nextLocalRepeatTrack = false; nextLocalCtx = false; nextLocalList = []; nextLocalFile = ""; nativeHist = []; Self.mirrorIdxFile = ""
+        nextLocalRepeatTrack = false; nextLocalCtx = false; nextLocalList = []; nextLocalFile = ""; nativeHist = []; mirrorIdxFile = ""
         userWantsPlaying = false
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -1097,7 +1144,9 @@ final class LocalPlayer: NSObject {
                 // reescribe si cambió título/artista/portada/playing (el
                 // timer de 2 s ya no repinta lo mismo; refreshElapsed sigue
                 // llevando el progreso). Con classicTrial siempre se escribe.
-                let webSig = "\(title)|\(artist)|\(artHash())|\(isPlayingNow ? 1 : 0)"
+                let hNow = artHash()
+                let hasTallClip = FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v12a.mp4").path) || FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v12b.mp4").path)
+                let webSig = "\(title)|\(artist)|\(hNow)|\(isPlayingNow ? 1 : 0)|\(hasTallClip ? 1 : 0)"
                 if Self.classicTrial || webSig != lastWebClassicSig {
                     lastWebClassicSig = webSig
                     let info = classicNowPlayingInfo()
@@ -1140,7 +1189,13 @@ final class LocalPlayer: NSObject {
 
     // MARK: Arte
 
+    private var lastPruneAt: Date = .distantPast
     private func pruneArtworkCache(keeping hash: String) {
+        // Throttle: enumerar+stat todo art-* en cada cambio de portada es trabajo
+        // repetido; como mucho una poda por minuto (el corte de 200 MB no urge).
+        let nowP = Date()
+        guard nowP.timeIntervalSince(lastPruneAt) > 60 else { return }
+        lastPruneAt = nowP
         let dir = MusSchemeHandler.musDir
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
         var total: Int64 = 0
@@ -1172,19 +1227,19 @@ final class LocalPlayer: NSObject {
             if pathPart.hasPrefix("/local/"),
                let name = MusSchemeHandler.safeName(String(pathPart.dropFirst("/local/".count))),
                let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(name).path) {
-                artworkImage = img; publish(); ensureAnimatedClips(); return
+                artworkImage = img; resolveFullBleedAsync(image: img, hash: artHash()); publish(); ensureAnimatedClips(); return
             }
             publish(); return
         }
         if let name = MusSchemeHandler.safeName(cover),
            let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(name).path) {
-            artworkImage = img; publish(); ensureAnimatedClips(); return
+            artworkImage = img; resolveFullBleedAsync(image: img, hash: artHash()); publish(); ensureAnimatedClips(); return
         }
         guard let url = URL(string: cover) else { publish(); return }
-        let hash = Self.stableHash(cover)
+        let hash = Self.stableHash(Self.canonicalCoverBase(cover) ?? cover) // por identidad de imagen (online = offline)
         let dest = MusSchemeHandler.musDir.appendingPathComponent("art-" + hash + ".jpg")
         if let img = UIImage(contentsOfFile: dest.path) {
-            artworkImage = img; publish(); ensureAnimatedClips(); return
+            artworkImage = img; resolveFullBleedAsync(image: img, hash: artHash()); publish(); ensureAnimatedClips(); return
         }
         Task {
             if let (data, response) = try? await URLSession.shared.data(from: url),
@@ -1193,13 +1248,13 @@ final class LocalPlayer: NSObject {
                 try? data.write(to: dest, options: .atomic)
                 await MainActor.run { [weak self] in
                     guard let self, Self.stableHash(self.coverRef) == hash else { return }
-                    self.artworkImage = img; self.publish(); self.ensureAnimatedClips()
+                    self.artworkImage = img; self.resolveFullBleedAsync(image: img, hash: self.artHash()); self.publish(); self.ensureAnimatedClips()
                 }
             }
         }
     }
 
-    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v12\(resolvedFullBleedNow() ? "b" : "a").mp4" }
+    private func tallClipName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_3x4v12\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").mp4" }
 
     /// Modo de portada elegido en la app (A entera / B pantalla completa):
     /// regenera tall/clips del tema actual en el nuevo modo.
@@ -1215,34 +1270,43 @@ final class LocalPlayer: NSObject {
     /// detallado) en musDir como art-<hash>_tall.jpg: el JS lo ofrece como
     /// artwork alto de la metadata WebKit (la sesion que hoy manda en el Lock).
     private func ensureTallJpeg() {
-        // ONLINE no se genera: WebKit (primaria) solo presenta su cuadrada;
-        // el tall jamás se muestra en fuente web. La pre-generación al
-        // descargar/prefetch usa ensureTallJpeg(image:hash:) (sin esta guarda).
-        guard !currentFile.isEmpty else { return }
+        // Experimento online (§34): el tall SÍ se genera también en fuente web
+        // y se publica por el centro clásico; si el sistema lo pinta a 3:4 se
+        // gana sin tocar primacía (classicTrial=false se mantiene, ver §29).
         guard let img = artworkImage, !coverRef.isEmpty else { return }
         ensureTallJpeg(image: img, hash: artHash())
     }
 
     private func ensureTallJpeg(image img: UIImage, hash: String) {
-        let dest = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hash))
-        let nvMarker = dest.deletingPathExtension().appendingPathExtension("nv")
-        if FileManager.default.fileExists(atPath: dest.path), !FileManager.default.fileExists(atPath: nvMarker.path) { return }
-        let fk = "\(hash)|\(artFullBleed ? "b" : "a")"
+        // La decisión a/b se calcula sobre ESTA imagen (nunca sobre la que suena):
+        // dentro del detached, con normalizedForDecision + resolvedFullBleed.
+        let fk = hash
         guard !tallJpegHashes.contains(fk) else { return }
         tallJpegHashes.insert(fk)
-        let fb = artFullBleed
         Task.detached(priority: .medium) { [weak self] in
+            let resolvedFB: Bool
+            if let cg = ArtworkComposer.normalizedForDecision(img) {
+                resolvedFB = ArtworkComposer.resolvedFullBleed(cg: cg, preferFull: false)
+            } else { resolvedFB = false }
+            guard let self else { return }
+            let dest = MusSchemeHandler.musDir.appendingPathComponent(self.tallJpegName(hash, fullBleed: resolvedFB))
+            let nvMarker = dest.deletingPathExtension().appendingPathExtension("nv")
+            if FileManager.default.fileExists(atPath: dest.path), !FileManager.default.fileExists(atPath: nvMarker.path) {
+                await MainActor.run { self.tallJpegHashes.remove(fk) }
+                return
+            }
             let bgStart = ArtworkComposer.isBackgrounded
             var wrote = false
-            if let L = ArtworkComposer.memoizedLayers(for: img, size: CGSize(width: 720, height: 960), soft: false, fullBleed: fb, hash: hash),
+            if let L = ArtworkComposer.memoizedLayers(for: img, size: CGSize(width: 720, height: 960), soft: false, fullBleed: resolvedFB, hash: hash),
                let frame = ArtworkComposer.firstFrame(L, size: CGSize(width: 720, height: 960), mode: .tall),
                let data = frame.jpegData(compressionQuality: 0.90) {
                 wrote = (try? data.write(to: dest, options: .atomic)) != nil
             }
             let bgEnd = ArtworkComposer.isBackgrounded
             let didWrite = wrote
-            let noVision = fb && (bgStart || bgEnd) // B sin Vision: no fijar el recorte pobre
+            let noVision = resolvedFB && (bgStart || bgEnd) // B sin Vision: no fijar el recorte pobre
             if didWrite && noVision { try? Data().write(to: nvMarker) }
+            else if didWrite { try? FileManager.default.removeItem(at: nvMarker) }
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.tallJpegHashes.remove(fk)
@@ -1254,10 +1318,9 @@ final class LocalPlayer: NSObject {
     /// Genera (una vez por portada, en segundo plano) los clips 1:1 y 3:4 del
     /// arte animado de iOS 26+ y republica el Now Playing si sigue esta pista.
     private func ensureAnimatedClips() {
-        // ONLINE no se generan clips: el Lock nunca los presenta en fuente web
-        // (ahorro CPU/GPU/batería). En local se generan al sonar (y ya vienen
-        // pre-generados de la descarga vía generateClipsDetached).
-        guard !currentFile.isEmpty else { return }
+        // Experimento online (§34): también en web se generan/publican por el
+        // centro clásico (sin becomeActive). WebKit sigue mandando su 512 si
+        // el sistema ignora el centro clásico sin sesión activa.
         ensureTallJpeg() // el JPEG tall va sin gate iOS 26: es la metadata WebKit de cualquier version
         guard #available(iOS 26.0, *), let img = artworkImage, !coverRef.isEmpty else { return }
         let hash = artHash()
@@ -1265,7 +1328,7 @@ final class LocalPlayer: NSObject {
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
         let tall = dir.appendingPathComponent(tallClipName(hash))
         if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
-        let gkey = "\(hash)|\(artFullBleed ? "b" : "a")"
+        let gkey = hash
         guard !generatingHashes.contains(gkey), !prefetching.contains("clip-" + gkey) else { return }
         generatingHashes.insert(gkey)
         let fb = artFullBleed
@@ -1289,7 +1352,7 @@ final class LocalPlayer: NSObject {
     /// en segundo plano para que al llegar la pista la animada ya esté lista.
     func prefetchCover(urlString: String) {
         guard #available(iOS 26.0, *), let url = URL(string: urlString), urlString.hasPrefix("http") else { return }
-        let hash = Self.stableHash(urlString)
+        let hash = Self.stableHash(Self.canonicalCoverBase(urlString) ?? urlString)
         let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash).jpg")
         if FileManager.default.fileExists(atPath: dest.path) {
             if let img = UIImage(contentsOfFile: dest.path) { prevPrefetchHash = lastPrefetchHash; lastPrefetchHash = hash; generateClipsDetached(image: img, hash: hash) }
@@ -1326,24 +1389,29 @@ final class LocalPlayer: NSObject {
         }
         guard let safe = MusSchemeHandler.safeName(name),
               let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(safe).path) else { return }
-        generateClipsDetached(image: img, hash: Self.stableHash(name))
+        generateClipsDetached(image: img, hash: Self.stableHash(Self.canonicalCoverBase(name) ?? name))
     }
 
     private func generateClipsDetached(image: UIImage, hash: String) {
-        let dir = MusSchemeHandler.musDir
-        let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
-        let tall = dir.appendingPathComponent(tallClipName(hash))
-        ensureTallJpeg(image: image, hash: hash)
-        if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
-        let gkey = "\(hash)|\(artFullBleed ? "b" : "a")"
-        guard !generatingHashes.contains(gkey), !prefetching.contains("clip-" + gkey) else { return }
-        prefetching.insert("clip-" + gkey)
-        let fb = artFullBleed
         artQueue.async { [weak self] in
-            ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir, fullBleed: fb)
-            DispatchQueue.main.async {
-                self?.prefetching.remove("clip-" + gkey)
-                if let self, self.artHash() == hash { self.publish() }
+            guard let self else { return }
+            let resolvedFB: Bool
+            if let cg = ArtworkComposer.normalizedForDecision(image) {
+                resolvedFB = ArtworkComposer.resolvedFullBleed(cg: cg, preferFull: false)
+            } else { resolvedFB = false }
+            let dir = MusSchemeHandler.musDir
+            let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
+            let tall = dir.appendingPathComponent(self.tallClipName(hash, fullBleed: resolvedFB))
+            self.ensureTallJpeg(image: image, hash: hash)
+            if !(FileManager.default.fileExists(atPath: sq.path) && FileManager.default.fileExists(atPath: tall.path)) {
+                ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir, fullBleed: resolvedFB)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.artHash() == hash {
+                    self.resolvedCache = (hash, false, resolvedFB)
+                    self.publish()
+                }
             }
         }
     }

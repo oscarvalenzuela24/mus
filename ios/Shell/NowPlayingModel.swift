@@ -50,11 +50,14 @@ final class NowPlayingModel: MediaSessionRepresentable {
             previewCache.setObject(data as NSData, forKey: key as NSString)
             return data
         }
+        let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
         if ArtworkComposer.isBackgrounded {
-            if let d = img.jpegData(compressionQuality: 0.85) { return d } // sin cachear: la plana envenenaria la clave tall
+            // Nunca la cuadrada original para 3:4 (el sistema puede descartar el
+            // animado): fillPreview garantiza el ratio destino. Sin cachear.
+            let fbImg = tall ? ArtworkComposer.fillPreview(img, size: size) : img
+            if let d = fbImg.jpegData(compressionQuality: 0.85) { return d }
             return transparentPNG
         }
-        let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
         guard img.size.width > 0, img.size.height > 0 else { return transparentPNG }
         // soft: false: en el primer fotograma la segunda variante no se ve.
         if let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fullBleed),
@@ -63,8 +66,10 @@ final class NowPlayingModel: MediaSessionRepresentable {
             previewCache.setObject(d as NSData, forKey: key as NSString)
             return d
         }
-        // Sin capas (composicion imposible): la portada tal cual, no un transparente que el sistema pueda cachear.
-        if let d = img.jpegData(compressionQuality: 0.85) {
+        // Sin capas: para tall, fillPreview con el ratio correcto (nunca la
+        // cuadrada original); para square, la imagen tal cual.
+        let fbImg2 = tall ? ArtworkComposer.fillPreview(img, size: size) : img
+        if let d = fbImg2.jpegData(compressionQuality: 0.85) {
             if !tall { previewCache.setObject(d as NSData, forKey: key as NSString) }
             return d
         }

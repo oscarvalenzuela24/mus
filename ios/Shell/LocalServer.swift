@@ -14,6 +14,12 @@ final class LocalServer {
     private(set) var running = false
 
     func start() -> Bool {
+        // Estado (running/listener) solo en ctl: antes viewDidLoad (main) y
+        // ensureRunning/listenerDied (ctl) lo tocaban en paralelo.
+        return ctl.sync { startLocked() }
+    }
+
+    private func startLocked() -> Bool {
         if running { return true }
         if bind(requiredEndpoint: true) { return true }
         return bind(requiredEndpoint: false)
@@ -29,7 +35,7 @@ final class LocalServer {
                 switch l.state { case .ready, .waiting: alive = true; default: break }
                 if !alive { self.running = false; self.listener = nil; l.cancel() }
             }
-            _ = self.start()
+            _ = self.startLocked()
         }
     }
 
@@ -37,7 +43,7 @@ final class LocalServer {
         ctl.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self, let l, self.listener === l else { return }
             self.running = false; self.listener = nil; l.cancel()
-            _ = self.start()
+            _ = self.startLocked()
         }
     }
 
@@ -166,8 +172,11 @@ final class LocalServer {
                 conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in conn.cancel() })
                 return
             }
-            conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in })
-            sendFileChunks(conn, handle: file, remaining: contentLength)
+            // Chunks encadenados al envío de cabeceras: si el cliente ya cerró, no se lee disco.
+            conn.send(content: Data(out.utf8), completion: .contentProcessed { [weak self] err in
+                guard err == nil, let self else { try? file.close(); conn.cancel(); return }
+                self.sendFileChunks(conn, handle: file, remaining: contentLength)
+            })
             return
         }
         send(conn, status: "404 Not Found", headers: ["Content-Type": "text/plain"], body: Data())

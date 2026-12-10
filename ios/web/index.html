@@ -1006,7 +1006,8 @@ async function loadLyrics(m, k, attempt){
   if (hit === undefined) { try { const v = JSON.parse(localStorage.getItem(ck)); hit = v == null ? undefined : v; } catch (e) {} }
   if (hit === 0) { hit = undefined; try { localStorage.removeItem(ck); } catch (e) {} }
   if (hit) { if (hit.plain) return showLyrics(hit.s.split('\n').map(x => ({ t:0, s:x })), true); return showLyrics(parseLRC(hit.s), false); }
-  if (!attempt) { note('Buscando letras…'); setTimeout(function(){ if (k === key && !(L && L.length)) note('Sin letra sincronizada por ahora…'); }, 2500); /* si la letra ya llego, la nota no debe borrarla */ }
+  if (!attempt) { try { var lf = await fetch(ORIGIN + '/local/' + encodeURIComponent('lrc-' + sanitizeFileBase((m.artist || '') + ' - ' + (m.title || '')) + '.lrc')); if (lf.ok) { var lt2 = await lf.text(); if (lt2 && lt2.length > 10) { var hv = /\[\d+:\d+/.test(lt2.slice(0, 300)) ? { s: lt2 } : { s: lt2, plain: true }; mem[ck] = hv; if (hv.plain) return showLyrics(hv.s.split('\n').map(x => ({ t:0, s:x })), true); return showLyrics(parseLRC(hv.s), false); } } } catch (e) {}
+    note('Buscando letras…'); setTimeout(function(){ if (k === key && !(L && L.length)) note('Sin letra sincronizada por ahora…'); }, 2500); /* si la letra ya llego, la nota no debe borrarla */ }
   // con el servicio del PC vivo, dale 2 s a la letra empujada antes de ir a la red
   if (!attempt && realPal && !pushedLyr && !SPOTIFY_MODE) { await new Promise(r => setTimeout(r, 2000)); if (k !== key) return;
     if (pushedLyr && kEq(pushedLyr.key, k)) return usePushedLyrics(k); }
@@ -1453,6 +1454,13 @@ function onState(s){
   else if (m && m.artist && m.artist.indexOf('DJ X') >= 0) window.__musDJ = true;
   if (m && m.sdkSrc) { window.__sdkTrackId = m.id || ''; window.__sdkStateAt = Date.now(); }
   else if (localActive && m && m.title && window.__sdkTrackId && m.id && m.id !== window.__sdkTrackId && Date.now() - (window.__sdkStateAt || 0) < 12000) return; /* poll atrasado vs SDK: no pisar la cancion que ya suena */
+  /* Avance automático local-primero: si ESTE dispositivo (SDK o poll local) pasa
+     a una pista con copia descargada, suena la copia. Nunca en DJ ni en local. */
+  if (m && m.title && m.id && !localMode && !window.__musDJ && m.ctx !== DJ_URI && (m.sdkSrc || localActive) && window.__lastInterceptId !== m.id) {
+    var hitI = null;
+    try { hitI = findLocalHit({ id: m.id, name: m.title, artists: m.artist ? [{ name: m.artist }] : [] }); } catch (e) {}
+    if (hitI) { window.__lastInterceptId = m.id; try { playLocalFile(hitI); } catch (e) {} return; }
+  }
   if (hub && !SPOTIFY_MODE) hubUpdate(s);
   if (!m || !m.title) {
     // Estado vacio transitorio (p. ej. el servidor resuelve el siguiente segmento del DJ):
@@ -2915,7 +2923,7 @@ function cycleQuality(){
    decisión resuelta en Swift (12a ambiental / 12b recorte); el sondeo prueba ambos. */
 function tallSuffix(){ return '12a'; }
 function tallSuffixOther(){ return '12b'; }
-function musCoverBaseJS(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) return decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (u.indexOf('musapp://') === 0) return u.split('/').pop(); return u; } catch (e) { return String(c || ''); } }
+function musCoverBaseJS(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) { var nm = decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (nm.indexOf('alb-') === 0) return 'img-' + nm.slice(4).replace(/\.[^.]+$/, ''); return nm; } if (u.indexOf('musapp://') === 0) { var mp = u.split('/').pop(); if (mp.indexOf('alb-') === 0) return 'img-' + mp.slice(4).replace(/\.[^.]+$/, ''); return mp; } if (/^https?:\/\//.test(u)) { var seg = u.split('?')[0].split('#')[0].split('/').pop().split('.'); if (seg.length > 1) seg.pop(); var stem = seg.join('.'); if (stem) return 'img-' + stem; } return u; } catch (e) { return String(c || ''); } }
 function syncTabs(){
   $('tabLib').classList.toggle('on', panelTab === 'lib');
   $('tabQueue').classList.toggle('on', panelTab === 'queue');
@@ -3346,6 +3354,7 @@ async function ensureLyricsCached(t){
       localStorage.setItem('lrc:' + k, JSON.stringify(r)); saved = true;
     } catch (e2) {}
   }
+  if (saved) { try { if (window.NativeBridge && NativeBridge.saveFile) { var lt = (r && r.s) ? String(r.s) : JSON.stringify(r); NativeBridge.saveFile('lrc-' + sanitizeFileBase(artist + ' - ' + t.name) + '.lrc', btoa(unescape(encodeURIComponent(lt)))); } } catch (e) {} }
   return saved ? 'new' : 'fail';
 }
 async function downloadLyricsFor(tracks){
@@ -3371,45 +3380,47 @@ function sanitizeFileBase(s){
   var out = String(s || 'cancion').replace(/[/\\:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim();
   return out ? out.slice(0, 110) : 'cancion';
 }
-async function resolveVideoId(track){
-  var artist = (track.artists || []).map(function(a){ return a.name; }).join(' ');
-  var q = encodeURIComponent((track.name || '') + ' ' + artist);
+async function resolveVideoIds(track){
+  /* Query: artista PRINCIPAL + título (antes: todos los artistas, título primero,
+     lo que ensuciaba la búsqueda con colaboraciones). */
+  var artistMain = (track.artists || [])[0] ? track.artists[0].name : '';
+  var q = encodeURIComponent(((artistMain ? artistMain + ' ' : '') + (track.name || '')).trim());
   var durS = Math.round((track.duration_ms || 0) / 1000);
-  var firstFound = null;
-  var bestOverall = null;
-  function norm(s){ return String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, ' ').trim(); }
+  /* norm conserva letras Unicode (antes [^a-z0-9]: un título japonés/coreano
+     quedaba vacío y nameMatch descartaba TODO). */
+  function norm(s){ return String(s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^\p{L}\p{N}]+/gu, ' ').trim(); }
   var nameC = norm(track.name).replace(/ /g, '');
-  var nameCoreC = norm(String(track.name || '').split(/[\(\[]/)[0]).replace(/ /g, '');
-  var artistMainN = norm((track.artists || [])[0] && track.artists[0].name);
-  var badWords = ['en vivo', 'live', 'concierto', 'karaoke', 'instrumental', 'remix', 'remezcla', 'nightcore', 'sped up', 'backing track'];
-  function pickBest(items){
-    var best = null, bestScore = 1e9, bestDiff = 1e9;
-    (items || []).forEach(function(it){
-      var vid = String(it.videoId || it.id || (it.url || '').split('v=')[1] || '');
-      if (!vid) return;
-      if (!firstFound) firstFound = vid;
-      var itemDur = it.durationSec || it.duration || 0;
-      var diff = (durS && itemDur) ? Math.abs(itemDur - durS) : 0;
-      var score = diff;
-      var titleN = norm(it.title), titleC = titleN.replace(/ /g, '');
-      var authorN = norm(it.author || it.uploaderName || it.uploader || '');
-      var nameMatch = !!nameCoreC && (titleC.indexOf(nameCoreC) >= 0 || titleC.indexOf(nameC) >= 0);
-      if (nameMatch) score -= 10; else if (nameC) score += 30;
-      if (artistMainN && (titleN.indexOf(artistMainN) >= 0 || authorN.indexOf(artistMainN) >= 0)) score -= 10; else if (artistMainN) score += 15;
-      var namePad = ' ' + norm(track.name) + ' ';
-      badWords.forEach(function(w){ if (namePad.indexOf(' ' + w + ' ') >= 0) return; if ((' ' + titleN + ' ').indexOf(' ' + w + ' ') >= 0) score += 25; });
-      if (titleN.indexOf('official') >= 0 || titleN.indexOf('oficial') >= 0) score -= 4;
-      if (titleN.indexOf('audio') >= 0) score -= 3;
-      if (!nameMatch) return;
-      if (!bestOverall || score < bestOverall.score) bestOverall = { vid: vid, score: score };
-      if (score < bestScore) { bestScore = score; best = vid; bestDiff = diff; }
-    });
-    return (best && (!durS || bestDiff <= 15)) ? best : null;
+  var nameCoreC = norm(String(track.name || '').split(/[\(\[]/)[0].split(' - ')[0]).replace(/ /g, '');
+  var artistMainN = norm(artistMain);
+  var badWords = ['en vivo', 'live', 'concierto', 'karaoke', 'instrumental', 'remix', 'remezcla', 'nightcore', 'sped up', 'slowed', 'reverb', '8d', 'cover', 'lyrics', 'letra', 'mashup', 'reaction', 'bass boosted', 'backing track'];
+  function scoreItem(it){
+    var vid = String(it.videoId || it.id || '');
+    if (!vid) return null;
+    var itemDur = it.durationSec || it.duration || 0;
+    /* Duración desconocida = penalización grande (antes 0: ganaban los directos). */
+    var diff = (durS && itemDur) ? Math.abs(itemDur - durS) : 45;
+    var score = diff;
+    var titleN = norm(it.title), titleC = titleN.replace(/ /g, '');
+    var authorRaw = String(it.author || it.uploaderName || it.uploader || '');
+    var authorN = norm(authorRaw);
+    var nameMatch = !!nameCoreC && (titleC.indexOf(nameCoreC) >= 0 || titleC.indexOf(nameC) >= 0);
+    if (nameMatch) score -= 10; else if (nameC) score += 30;
+    /* Artista con límite de palabra (antes substring: "Sia" casaba en "Asia"). */
+    var titlePad = ' ' + titleN + ' ', authorPad = ' ' + authorN + ' ';
+    if (artistMainN && (titlePad.indexOf(' ' + artistMainN + ' ') >= 0 || authorPad.indexOf(' ' + artistMainN + ' ') >= 0)) score -= 10; else if (artistMainN) score += 15;
+    var namePad = ' ' + norm(track.name) + ' ';
+    badWords.forEach(function(w){ if (namePad.indexOf(' ' + w + ' ') >= 0) return; if ((' ' + titleN + ' ').indexOf(' ' + w + ' ') >= 0) score += 25; });
+    if (titleN.indexOf('official') >= 0 || titleN.indexOf('oficial') >= 0) score -= 4;
+    if (titleN.indexOf('audio') >= 0) score -= 3;
+    if (authorRaw.indexOf('- Topic') >= 0) score -= 6; /* canal auto-generado de álbum */
+    return { vid: vid, score: score, diff: diff, nameMatch: nameMatch };
   }
-  /* Primero: búsqueda Innertube propia (directa a YouTube, sin depender de Piped) */
+  var acc = [];
+  function collect(items){ (items || []).forEach(function(it){ var sc = scoreItem(it); if (sc) acc.push(sc); }); }
+  /* Primero Innertube propio (ahora YouTube Music Songs en Swift) */
   if (window.NativeBridge && NativeBridge.ytSearchAsync) {
     try {
-      var qid = NativeBridge.ytSearchAsync(track.name + ' ' + artist);
+      var qid = NativeBridge.ytSearchAsync(((artistMain ? artistMain + ' ' : '') + (track.name || '')).trim());
       var nres = null;
       for (var w = 0; w < 40; w++) {
         await new Promise(function(res){ setTimeout(res, 400); });
@@ -3417,25 +3428,34 @@ async function resolveVideoId(track){
         try { s = NativeBridge.ytSearchResult(qid); } catch (e) {}
         if (s) { nres = JSON.parse(s); break; }
       }
-      var hit2 = pickBest(nres);
-      if (hit2) return hit2;
+      collect(nres);
     } catch (e) {}
   }
-  /* Respaldo: instancias Piped si Innertube no trae la pista con su nombre */
+  /* Respaldo: instancias Piped (secuencial, 8 s cada una) */
   var insts = [];
   try { var mine = localStorage.getItem('sp_piped'); if (mine) insts.push(mine); } catch (e) {}
   insts.push('https://api.piped.private.coffee', 'https://pipedapi.kavin.rocks');
   for (var i = 0; i < insts.length; i++) {
+    if (acc.some(function(c){ return c.nameMatch && (!durS || c.diff <= 30); })) break;
     try {
       var r = await timed(insts[i] + '/search?q=' + q + '&filter=music_songs', 8000);
-      var hit = pickBest(r && r.items);
-      if (hit) return hit;
+      collect(r && r.items);
     } catch (e) {}
   }
-  return bestOverall ? bestOverall.vid : null;
+  acc.sort(function(a, b){ return a.score - b.score; });
+  var seen = {}, out = [];
+  var pool = acc.filter(function(c){ return c.nameMatch; });
+  if (!pool.length) pool = acc;
+  if (durS) { var capped = pool.filter(function(c){ return c.diff <= 30; }); if (capped.length) pool = capped; }
+  pool.forEach(function(c){ if (!seen[c.vid]) { seen[c.vid] = 1; out.push(c.vid); } });
+  return out.slice(0, 3);
 }
+async function resolveVideoId(track){ var vids = await resolveVideoIds(track); return vids.length ? vids[0] : null; }
 function storeDlMeta(fname, t, coverOverride, plName, ord){
-  try { localStorage.setItem('dlmeta:' + fname, JSON.stringify({ cover: coverOverride || (pickImg(t.album && t.album.images, 300)), dur: t.duration_ms || 0, spid: t.id || '', title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), pl: plName || '', ord: (typeof ord === 'number' ? ord : undefined) })); } catch (e) {}
+  var meta = { cover: coverOverride || (pickImg(t.album && t.album.images, 300)), dur: t.duration_ms || 0, spid: t.id || '', title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), pl: plName || '', ord: (typeof ord === 'number' ? ord : undefined) };
+  try { localStorage.setItem('dlmeta:' + fname, JSON.stringify(meta)); } catch (e) {}
+  /* Sidecar en disco: sobrevive a la purga de localStorage de WKWebView. */
+  try { if (window.NativeBridge && NativeBridge.saveFile) NativeBridge.saveFile(fname + '.dlmeta.json', btoa(unescape(encodeURIComponent(JSON.stringify(meta))))); } catch (e) {}
 }
 async function saveCoverForTrack(t, base){
   var url = pickImg(t.album && t.album.images, 640);
@@ -3447,7 +3467,9 @@ async function saveCoverForTrack(t, base){
     var dataUrl = await new Promise(function(res){ var fr = new FileReader(); fr.onload = function(){ res(fr.result); }; fr.onerror = function(){ res(''); }; fr.readAsDataURL(blob); });
     var b64 = String(dataUrl).split(',')[1] || '';
     if (!b64) return '';
-    var fname = base + '.jpg';
+    var stem = String(url).split('?')[0].split('/').pop().split('.')[0];
+    var fname = stem ? ('alb-' + stem + '.jpg') : base + '.jpg';
+    try { refreshDownloads(); if (downloadsCache.some(function(f){ return f.name === fname; })) return fname; } catch (e) {}
     if (!NativeBridge.saveFile(fname, b64)) return '';
     // Modo offline: deja tambien el clip animado del Lock listo desde la descarga.
     try { if (NativeBridge.prepareArtwork) NativeBridge.prepareArtwork(ORIGIN + '/local/' + encodeURIComponent(fname)); } catch (e) {}
@@ -3469,17 +3491,22 @@ async function downloadAudioFor(tracks, groupName){
     if (t.album && t.album.images && t.album.images[0]) { var im2 = new Image(); im2.src = t.album.images[0].url; }
     if (known[base]) { var cf0 = await saveCoverForTrack(t, base); storeDlMeta(known[base], t, cf0 ? ORIGIN + '/local/' + encodeURIComponent(cf0) : '', groupName, i); done++; continue; }
     setPanelNote('Buscando en YouTube ' + (i + 1) + '/' + tracks.length + ': ' + t.name);
-    var vid = await resolveVideoId(t);
-    if (!vid) { fail++; done++; continue; }
-    var id = NativeBridge.ytDownload(vid, base);
-    var deadline = Date.now() + 240000, st = '';
-    while (Date.now() < deadline) {
-      await new Promise(function(res){ setTimeout(res, 800); });
-      try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
-      if (st.indexOf('done:') === 0 || st.indexOf('error:') === 0) break;
+    var vids = await resolveVideoIds(t);
+    if (!vids.length) { fail++; done++; continue; }
+    var doneName = '', lastSt = '';
+    for (var vi = 0; vi < vids.length && !doneName; vi++) {
+      var id = NativeBridge.ytDownload(vids[vi], base, t.duration_ms || 0);
+      var deadline = Date.now() + 240000, st = '';
+      while (Date.now() < deadline) {
+        await new Promise(function(res){ setTimeout(res, 800); });
+        try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
+        if (st.indexOf('done:') === 0 || st.indexOf('error:') === 0) break;
+      }
+      lastSt = st;
+      if (st.indexOf('done:') === 0) doneName = st.slice(5);
     }
-    if (st.indexOf('done:') === 0) { ok++; known[st.slice(5).replace(/\.[^.]+$/, '')] = st.slice(5); var cf1 = await saveCoverForTrack(t, base); storeDlMeta(st.slice(5), t, cf1 ? ORIGIN + '/local/' + encodeURIComponent(cf1) : '', groupName, i); }
-    else { fail++; if (!firstFail) firstFail = st.replace(/^error:/, ''); console.log('ytDownload fail', t.name, st); }
+    if (doneName) { ok++; known[doneName.replace(/\.[^.]+$/, '')] = doneName; var cf1 = await saveCoverForTrack(t, base); storeDlMeta(doneName, t, cf1 ? ORIGIN + '/local/' + encodeURIComponent(cf1) : '', groupName, i); }
+    else { fail++; if (!firstFail) firstFail = lastSt.replace(/^error:/, ''); console.log('ytDownload fail', t.name, lastSt); }
     done++;
     setPanelNote('Descargando audio ' + done + '/' + tracks.length + ' · ' + ok + ' listo' + (fail ? ' · ' + fail + ' sin resolver' : ''));
     await new Promise(function(res){ setTimeout(res, 150); });
@@ -3836,11 +3863,27 @@ function pickNextInQueue(qNames, curName){
 function effRepeat(){ return localMode ? (localRep || 'off') : curRepeat; }
 async function playLikedUris(){
   window.__ytToken = (window.__ytToken || 0) + 1;
+  lastPollTrack = null; lastSkipAt = Date.now();
   var items = await fetchPaged('/me/tracks', 5);
-  var uris = [];
-  (items || []).forEach(function(it){ var t = unwrapTrack(it); if (t && t.uri) uris.push(t.uri); });
+  var tracks = [], uris = [];
+  (items || []).forEach(function(it){ var t = unwrapTrack(it); if (t && t.uri) { tracks.push(t); uris.push(t.uri); } });
+  /* Local-primero: la primera favorita con copia descargada suena en local
+     (playTrackSmart ya resuelve local); el avance sigue por la cola local. */
+  for (var li2 = 0; li2 < tracks.length; li2++) { if (findLocalHit(tracks[li2])) { playTrackSmart(tracks[li2]); return; } }
   if (uris.length) playBody({ uris: uris.slice(0, 100) });
   else playContext('spotify:collection:your-library');
+}
+/* Copia local de un tema: primero por spid (dlmeta), luego por nombre base
+   artista - título. La usan la elección manual, Favoritas y el avance automático. */
+function findLocalHit(t){
+  if (!t || !(window.NativeBridge && NativeBridge.listDownloads)) return null;
+  try {
+    refreshDownloads();
+    if (t.id) { for (var di = 0; di < downloadsCache.length; di++) { var dmHit = dlMetaOf(downloadsCache[di].name); if (dmHit && dmHit.spid === t.id) return downloadsCache[di].name; } }
+    var bf0 = sanitizeFileBase((t.artists || []).map(function(a){ return a.name; }).join(', ') + ' - ' + t.name);
+    for (var dj2 = 0; dj2 < downloadsCache.length; dj2++) { if (downloadsCache[dj2].name.replace(/\.[^.]+$/, '') === bf0) return downloadsCache[dj2].name; }
+  } catch (e) {}
+  return null;
 }
 async function playTrackSmart(t, contextUri){
   try { busy(); } catch (e) {}
@@ -3851,10 +3894,7 @@ async function playTrackSmart(t, contextUri){
   try { ensureSilentLoop(); } catch (e) {}
   /* Local primero: si ya esta descargada, suena la copia del equipo (tambien con internet), AUNQUE Spotify marque el stream como no reproducible o exista un fallback aprendido. El DJ nunca: su sesion es Spotify. */
   if (t && t.id && !window.__musDJ && contextUri !== DJ_URI) {
-    refreshDownloads();
-    var hit = null;
-    for (var di = 0; di < downloadsCache.length; di++) { var dmHit = dlMetaOf(downloadsCache[di].name); if (dmHit && dmHit.spid === t.id) { hit = downloadsCache[di].name; break; } }
-    if (!hit) { var bf0 = sanitizeFileBase((t.artists || []).map(function(a){ return a.name; }).join(', ') + ' - ' + t.name); for (var dj2 = 0; dj2 < downloadsCache.length; dj2++) { if (downloadsCache[dj2].name.replace(/\.[^.]+$/, '') === bf0) { hit = downloadsCache[dj2].name; break; } } }
+    var hit = findLocalHit(t);
     if (hit && !(window.__musIOS && /\.webm$/i.test(hit))) { expectTrack = null; lastPollTrack = null; playLocalFile(hit); toast('Sonando copia local'); return; }
   }
   if (t && t.is_playable === false) { playYouTubeInstead(t); return; }
@@ -3896,28 +3936,33 @@ async function playYouTubeInstead(track, learn){
     }
   }
     toast('Spotify no puede con este tema; resolviendo en YouTube…', 3000);
-    var vid = await resolveVideoId(track);
+    var vids = await resolveVideoIds(track);
     if (window.__ytToken !== myTok) return;
-    if (!vid) { toast('Tampoco se encontró en YouTube; salto al siguiente…', 3500, true); try { spotifyApi('/me/player/next' + devParam('?'), { method: 'POST' }).catch(function(){}); } catch (e) {} return; }
+    if (!vids.length) { toast('Tampoco se encontró en YouTube; salto al siguiente…', 3500, true); try { spotifyApi('/me/player/next' + devParam('?'), { method: 'POST' }).catch(function(){}); } catch (e) {} return; }
     refreshDownloads();
     var artist = (track.artists || []).map(function(a){ return a.name; }).join(', ');
     var base = sanitizeFileBase(artist + ' - ' + track.name);
     var existing = downloadsCache.find(function(f){ return f.name.replace(/\.[^.]+$/, '') === base; });
     if (existing) { playLocalFile(existing.name); toast('Sonando copia local (YouTube)'); return; }
-    var id = NativeBridge.ytDownload(vid, base);
-    var deadline = Date.now() + 240000, st = '';
-    while (Date.now() < deadline) {
-      await new Promise(function(r){ setTimeout(r, 800); });
-      try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
-      if (st.indexOf('done:') === 0 || st.indexOf('error:') === 0) break;
+    var doneName = '', lastSt = '';
+    for (var vi = 0; vi < vids.length && !doneName; vi++) {
+      var id = NativeBridge.ytDownload(vids[vi], base, track.duration_ms || 0);
+      var deadline = Date.now() + 240000, st = '';
+      while (Date.now() < deadline) {
+        await new Promise(function(r){ setTimeout(r, 800); });
+        try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
+        if (st.indexOf('done:') === 0 || st.indexOf('error:') === 0) break;
+      }
+      if (window.__ytToken !== myTok) return;
+      lastSt = st;
+      if (st.indexOf('done:') === 0) doneName = st.slice(5);
     }
-    if (window.__ytToken !== myTok) return;
-    if (st.indexOf('done:') === 0) {
+    if (doneName) {
       var cfYt = await saveCoverForTrack(track, base);
-      storeDlMeta(st.slice(5), track, cfYt ? ORIGIN + '/local/' + encodeURIComponent(cfYt) : '', '');
-      refreshDownloads(); playLocalFile(st.slice(5)); toast('Sonando copia local (YouTube)');
+      storeDlMeta(doneName, track, cfYt ? ORIGIN + '/local/' + encodeURIComponent(cfYt) : '', '');
+      refreshDownloads(); playLocalFile(doneName); toast('Sonando copia local (YouTube)');
     }
-    else { toast('YouTube tampoco pudo: ' + st.replace(/^error:/, '').slice(0, 110), 4500, true); try { spotifyApi('/me/player/next' + devParam('?'), { method: 'POST' }).catch(function(){}); } catch (e) {} }
+    else { toast('YouTube tampoco pudo: ' + lastSt.replace(/^error:/, '').slice(0, 110), 4500, true); try { spotifyApi('/me/player/next' + devParam('?'), { method: 'POST' }).catch(function(){}); } catch (e) {} }
   } finally {
     window.__ytBusy = false;
     if (window.__ytPending) { var pt = window.__ytPending; window.__ytPending = null; playYouTubeInstead(pt); }
