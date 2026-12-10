@@ -2283,6 +2283,7 @@ function clearWebMediaSession(){
       });
     }
     window.__webMediaCleared = true;
+    window.__msHandlersCleared = true;
   } catch (e) {}
 }
 function disarmWebMediaForNative(){
@@ -2310,6 +2311,7 @@ function registerMediaSessionHandlers(){
   if (!window.__musIOS || !navigator.mediaSession || !navigator.mediaSession.setActionHandler) return;
   if (localMode) { clearWebMediaSession(); return; }
   window.__webMediaCleared = false;
+  window.__msHandlersCleared = false;
   try {
     var act = function(cmd){ return function(){ try { if (window.__mediaCommand) window.__mediaCommand(cmd); } catch (e) {} }; };
     navigator.mediaSession.setActionHandler('play', act('play'));
@@ -3614,6 +3616,31 @@ function localSyncTick(){
       if (p.length >= 3 && p[0] !== 'none') {
         var pl = p[0] === 'true';
         var nativeFile = p[3] || '';
+        if (nativeFile && nativeFile.indexOf('stream:m.') === 0 && localFile !== nativeFile && !window.__localLaunching) {
+          /* Swift avanzo la cola stream bloqueado: adoptar el indice real sin
+             volver a llamar al nativo (igual que adoptNativeFile en offline). */
+          var mId = nativeFile.slice(9);
+          var qAdopt = window.__streamQueue || [];
+          var ixAdopt = -1;
+          for (var ai = 0; ai < qAdopt.length; ai++) { if (qAdopt[ai] && qAdopt[ai].id === mId) { ixAdopt = ai; break; } }
+          if (ixAdopt >= 0) {
+            var prevIx = window.__streamIndex;
+            if (typeof prevIx === 'number' && prevIx !== ixAdopt && prevIx >= 0 && qAdopt[prevIx]) {
+              window.__streamHist = window.__streamHist || [];
+              window.__streamHist.push(prevIx);
+              if (window.__streamHist.length > 100) window.__streamHist.shift();
+            }
+            window.__streamIndex = ixAdopt;
+            window.__streamCurToken = nativeFile;
+            window.__nativeAdoptedFile = nativeFile; window.__nativeAdoptedAt = Date.now();
+            window.__streamTracks = window.__streamTracks || {};
+            window.__streamTracks[nativeFile] = qAdopt[ixAdopt];
+            localFile = nativeFile;
+            var trAd = qAdopt[ixAdopt];
+            onState({ media: { title: trAd.name || '', artist: streamTrackArtists(trAd), album: (trAd.album && trAd.album.name) || '', posMs: parseInt(p[1], 10) || 0, durMs: trAd.duration_ms || 0, playing: pl, id: trAd.id || '', coverUrl: streamTrackCover(trAd), ctx: window.__streamContext || '' } });
+            publishStreamMirror();
+          }
+        }
         if (nativeFile && nativeFile.indexOf('stream:') !== 0 && localFile && nativeFile !== localFile && !(window.__localLaunching && nativeFile !== window.__localLaunching)) {
           /* Durante el await de un playLocalFile nuevo, localState aún dice
              el fichero VIEJO: no adoptarlo (abortaría la selección nueva).
@@ -4045,6 +4072,35 @@ function stopStreamQueue(msg){
   if (msg) { try { toast(msg, 3500, true); } catch (e) {} }
   syncKeepAwake(false); refreshLocalBadges();
 }
+function publishStreamMirror(){
+  /* Espejo nativo de la cola stream (40 adelante + 20 atras): next/prev y fin
+     de pista en el Lock se resuelven en Swift sin despertar WebContent (§38). */
+  try {
+    if (!(window.NativeBridge && NativeBridge.setNextLocal)) return;
+    var sq = window.__streamQueue || [];
+    var sIdx = window.__streamIndex || 0;
+    var sRep = streamRepeatMode();
+    var toMirror = function(tItem, iPos){
+      var lf = '';
+      try { lf = findLocalHit(tItem) || ''; } catch (e) {}
+      return { f: 'stream:m.' + (tItem.id || iPos), t: tItem.name || '', a: streamTrackArtists(tItem), c: streamTrackCover(tItem), d: tItem.duration_ms || 0, q: streamTrackQuery(tItem), id: tItem.id || '', lf: lf };
+    };
+    var ahead = [];
+    if (sq.length > 1) {
+      for (var k = 1; k < sq.length && ahead.length < 40; k++) {
+        var j = sIdx + k;
+        if (j >= sq.length) { if (sRep === 'context') j = j % sq.length; else break; }
+        if (j === sIdx) break;
+        if (sq[j]) ahead.push(toMirror(sq[j], j));
+      }
+    }
+    var behind = [];
+    var sh = window.__streamHist || [];
+    for (var h = Math.max(0, sh.length - 20); h < sh.length; h++) { var hi = sh[h]; if (sq[hi]) behind.push(toMirror(sq[hi], hi)); }
+    if (!behind.length && sIdx > 0) { for (var bb = Math.max(0, sIdx - 20); bb < sIdx; bb++) { if (sq[bb]) behind.push(toMirror(sq[bb], bb)); } }
+    NativeBridge.setNextLocal(JSON.stringify({ cur: localFile, rep: sRep === 'track' ? 1 : 0, ctx: sRep === 'context' ? 1 : 0, list: ahead, hist: behind }), sRep === 'track' ? '1' : '0');
+  } catch (e) {}
+}
 function enterStreamMode(track, opts){
   opts = opts || {};
   track = normalizeStreamTrack(track);
@@ -4080,7 +4136,7 @@ function enterStreamMode(track, opts){
   onState({ media: { title: track.name || '', artist: artistsStr, album: (track.album && track.album.name) || '', posMs: startMs, durMs: durMs || 0, playing: opts.playing !== false, id: track.id || '', coverUrl: cover, ctx: window.__streamContext || '' } });
   startLocalSync();
   startLocalSyncOnce();
-  try { NativeBridge.setNextLocal(JSON.stringify({ cur: token, rep: 0, ctx: 0, list: [] }), '0'); } catch (e) {} /* espejo de la cola local anterior: fuera */
+  publishStreamMirror(); /* espejo stream en Swift (§38); fuera el espejo local anterior */
   try { setPanelNote('Sonando en este equipo (online): ' + (track.name || '')); } catch (e) {}
   var qStr = streamTrackQuery(track);
   (async function(){
@@ -4450,6 +4506,7 @@ function pushMedia(force){
       /* Offline y streaming nativo (§36): WebKit no anuncia sesion ni metadata. */
       clearWebMediaSession();
     } else {
+      if (window.__msHandlersCleared) registerMediaSessionHandlers();
       try {
         if (navigator.mediaSession && window.MediaMetadata) {
           navigator.mediaSession.playbackState = M.playing ? 'playing' : 'paused';
@@ -4479,7 +4536,13 @@ window.__mediaCommand = function(cmd, pressId){
   if (typeof cmd !== 'string' || !cmd) return;
   /* Press-id: el watchdog puede encolar y el evaluate original despertar
      despues; sin id, un next se ejecuta dos veces. */
-  if (pressId) { var tSeen = Date.now(); if (window.__seenCmd[pressId] && tSeen - window.__seenCmd[pressId] < 310000) return; window.__seenCmd[pressId] = tSeen; }
+  var tNow = Date.now();
+  if (pressId) { if (window.__seenCmd[pressId] && tNow - window.__seenCmd[pressId] < 310000) return; window.__seenCmd[pressId] = tNow; }
+  /* Ventana corta (180 ms) si MediaSession web y MPRemoteCommandCenter.shared()
+     entregan el mismo toque en modo SDK (§38 registro shared). */
+  var lastC = window.__lastMediaCmd || { cmd: '', at: 0 };
+  if (lastC.cmd === cmd && tNow - lastC.at < 180) return;
+  window.__lastMediaCmd = { cmd: cmd, at: tNow };
   if (cmd === 'togglePlayPause') { $('play').click(); }
   else if (cmd === 'play' || cmd === 'pause') {
     /* Reflejo inmediato en el Lock: mismo optimismo pending que el boton de

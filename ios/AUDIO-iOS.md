@@ -2287,3 +2287,39 @@ Pendiente en dispositivo: offline bloqueado (play/pause/next/prev/scrubber
 sin perder 3:4 ni ver «Spotify Embedded»), streaming online bloqueado, salto
 a pista sin .mp4 (debe caer a tall estático sin colgar), y vuelta a DJ /
 Connect externo con el SDK reconectando limpio.
+
+## §38 Controles online por espejo/shared y fin del envenenamiento 3:4→1:1 (Texto 14)
+
+Diagnóstico confirmado en código (2 agentes): (A) streaming — next/prev/fin
+dependían de JS con WebContent suspendido (espejo vacío a propósito en §36);
+SDK en iOS 27 — shared() sin targets cuando currentFile="" y handlers web
+anulados en §37 no siempre re-registrados. (B) 3:4→1:1 — Vision en background
+devolvía false y envenenaba resolvedCache (sufijo _a sin fichero mientras _b
+sí existe), AnimatedArtwork [.square] solo cacheado por SpringBoard, mismo
+álbum recargando portada en cada pista, y N+2 sin clip bloqueado.
+
+- **Espejo nativo para streams**: `MirrorTrack` extensible (q/id/lf opcionales;
+  el JSON offline no cambia) + `hist` en el espejo. JS publica hasta 40
+  adelante/20 atrás en `enterStreamMode` (`publishStreamMirror`, con lf =
+  copia local vía findLocalHit). Swift resuelve next/prev de stream por espejo
+  (`playMirror` reproduce online 100% en Swift o local si lf existe) y el fin
+  de pista bloqueado avanza solo (el observer ya suprimía onEnded si avanzó:
+  sin doble conductor; en foreground sigue mandando JS). Al desbloquear,
+  `localSyncTick` adopta el token `stream:m.<id>` (índice real en JS +
+  republica espejo) igual que adopta ficheros offline.
+- **Online SDK**: targets también en `MPRemoteCommandCenter.shared()` en
+  iOS 27 (guardados con `webOnlyOn27`: se ignoran con pista nativa, donde
+  `NowPlayingModel.commands` manda) + dedupe JS de 180 ms entre MediaSession
+  y shared() + re-registro de handlers web en pushMedia al salir de
+  `localMode` (`__msHandlersCleared`).
+- **Disco manda**: `existingTallClip` (b→fullBleed, a→ambiental) es la fuente
+  de verdad en syncModel27 (sufijo y tjURL), en resolveFullBleedAsync (con
+  guarda: nunca Vision en background) y en el early-return de
+  ensureAnimatedClips. Nunca se publica AnimatedArtwork solo [.square].
+  setMediaInfo no recarga la portada si es el mismo álbum y ya hay imagen.
+  Precalentamiento hasta 3 portadas distintas adelante (+N−1) según térmica.
+
+Pendiente en dispositivo (+ debugRing: 5 toques carátula → Dispositivos):
+online streaming y SDK bloqueados (play/pause/next/prev/seek responden),
+avance de fin bloqueado en streaming sin despertar JS, álbum offline sin
+caídas a 1:1 (mismo álbum y salto rápido N+2), DJ/Connect intactos.

@@ -31,6 +31,8 @@ final class LocalPlayer: NSObject {
     var isNativeActive: Bool { !currentFile.isEmpty }
     var isOfflineNativeActive: Bool { !currentFile.isEmpty && !currentFile.hasPrefix("stream:") }
     private var currentStreamURL: URL?
+    private var currentStreamQuery = ""
+    private var currentTrackId = ""
     private var currentStreamHeaders: [String: String] = [:]
     private let streamQueue: OperationQueue = {
         let q = OperationQueue(); q.name = "mus.onlinestream"; q.qualityOfService = .userInitiated; q.maxConcurrentOperationCount = 2; return q
@@ -145,6 +147,13 @@ final class LocalPlayer: NSObject {
     /// si la portada sigue siendo la actual). Una inferencia por hash en vuelo.
     func resolveFullBleedAsync(image img: UIImage, hash: String) {
         let pref = artFullBleed
+        // Si ya existe clip 3:4 en disco, esa decision manda sin invocar Vision.
+        if let hit = existingTallClip(hash: hash) {
+            resolvedCache = (hash, pref, hit.fullBleed)
+            return
+        }
+        // En background NUNCA correr resolvedFullBleed (devolveria false y envenenaria resolvedCache).
+        guard !ArtworkComposer.isBackgrounded, UIApplication.shared.applicationState == .active else { return }
         if let c = resolvedCache, c.hash == hash, c.pref == pref { return }
         guard resolvingFullBleedHash != hash else { return }
         resolvingFullBleedHash = hash
@@ -564,6 +573,7 @@ final class LocalPlayer: NSObject {
                           durationMs: Double, startMs: Double = 0, token: String, coverBase: String? = nil) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, token.hasPrefix("stream:") else { return }
+    currentStreamQuery = trimmed
 
         if !self.coverRef.isEmpty, self.coverRef != cover { prevOnlineNeighborCover = self.coverRef }
         deferPublish = true
@@ -661,19 +671,35 @@ final class LocalPlayer: NSObject {
     /// la lista (fin de tema, next y prev nativos). JS reconcilia al volver
     /// por localState (el campo fichero manda).
     /// JSON: {"cur":fichero,"rep":0|1,"ctx":0|1,"list":[{f,t,a,c,d}...]}
-    struct MirrorTrack: Codable { let f: String; let t: String; let a: String; let c: String; let d: Double }
-    struct QueueMirror: Codable { let cur: String; let rep: Int; let ctx: Int; let list: [MirrorTrack] }
+    struct MirrorTrack: Codable {
+        let f: String; let t: String; let a: String; let c: String; let d: Double
+        let q: String?; let id: String?; let lf: String?
+        init(f: String, t: String, a: String, c: String, d: Double, q: String? = nil, id: String? = nil, lf: String? = nil) {
+            self.f = f; self.t = t; self.a = a; self.c = c; self.d = d; self.q = q; self.id = id; self.lf = lf
+        }
+    }
+    struct QueueMirror: Codable {
+        let cur: String; let rep: Int; let ctx: Int; let list: [MirrorTrack]
+        let hist: [MirrorTrack]?
+    }
     func setNextLocal(file: String, repeatTrack: Bool) {
         guard let data = file.data(using: .utf8),
               let m = try? JSONDecoder().decode(QueueMirror.self, from: data) else {
             nextLocalRepeatTrack = false; nextLocalList = []; nextLocalCtx = false; nativeHist = []; mirrorIdxFile = ""
             return
         }
-        if m.cur != currentFile, !m.cur.isEmpty { nativeHist = [] }
+        if let h = m.hist {
+            nativeHist = h
+        } else if m.cur != currentFile, !m.cur.isEmpty {
+            nativeHist = []
+        }
         mirrorIdxFile = m.cur
         nextLocalRepeatTrack = m.rep == 1
         nextLocalCtx = m.ctx == 1
         nextLocalList = m.list
+        if let next = nextLocalList.first, let q = next.q, !q.isEmpty, (next.lf ?? "").isEmpty {
+            prefetchOnlineStream(query: q, coverUrl: next.c, expectedMs: next.d)
+        }
         preheatNeighborsInForeground()
     }
 
@@ -715,28 +741,61 @@ final class LocalPlayer: NSObject {
     }
 
     private func currentMirrorTrack() -> MirrorTrack {
-        MirrorTrack(f: currentFile, t: title, a: artist, c: coverRef, d: durationSec * 1000)
+        let isStream = currentFile.hasPrefix("stream:")
+        return MirrorTrack(f: currentFile, t: title, a: artist, c: coverRef, d: durationSec * 1000,
+                           q: isStream && !currentStreamQuery.isEmpty ? currentStreamQuery : nil,
+                           id: isStream && !currentTrackId.isEmpty ? currentTrackId : nil)
     }
 
     private func playMirror(_ tr: MirrorTrack) {
+        // Local-primero: si la pista del espejo stream tiene copia descargada en disco, suena local.
+        if let lf = tr.lf, !lf.isEmpty,
+           let safe = MusSchemeHandler.safeName(lf),
+           FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent(safe).path) {
+            playMirror(MirrorTrack(f: safe, t: tr.t, a: tr.a, c: tr.c, d: tr.d))
+            return
+        }
+        // Pista de streaming online: resolver y reproducir 100% en Swift (sin despertar JS).
+        if let q = tr.q, !q.isEmpty, tr.f.hasPrefix("stream:") {
+            mirrorIdxFile = tr.f
+            playOnlineStream(query: q, title: tr.t, artist: tr.a, cover: tr.c,
+                             durationMs: tr.d, startMs: 0, token: tr.f, coverBase: nil)
+            currentTrackId = tr.id ?? "" // tras la llamada: playOnlineStream no conoce el id de Spotify
+            if let next = nextLocalList.first, let nq = next.q, !nq.isEmpty, (next.lf ?? "").isEmpty {
+                prefetchOnlineStream(query: nq, coverUrl: next.c, expectedMs: next.d)
+            }
+            return
+        }
+        currentStreamQuery = ""
+        currentTrackId = tr.id ?? ""
         deferPublish = true
+        let nextCover = tr.c.isEmpty ? (tr.f as NSString).deletingPathExtension + ".jpg" : tr.c
+        let nextBase = Self.canonicalCoverBase(nextCover)
+        let sameCover = (nextBase != nil && nextBase == self.coverBase) && self.artworkImage != nil
         title = tr.t; artist = tr.a
-        coverRef = tr.c.isEmpty ? (tr.f as NSString).deletingPathExtension + ".jpg" : tr.c
-        coverBase = Self.canonicalCoverBase(coverRef)
-        artworkImage = nil
-        resolvedCache = nil
+        coverRef = nextCover
+        coverBase = nextBase
+        if !sameCover {
+            artworkImage = nil
+            resolvedCache = nil
+        }
         // Audio primero: currentFile queda poblado ANTES de loadArtwork, para que
         // su publish vaya a syncModel27 (no a la limpieza web con currentFile="").
         mirrorIdxFile = tr.f
         play(fileName: tr.f, durationMs: tr.d)
-        loadArtwork(cover: coverRef)
+        if !sameCover { loadArtwork(cover: coverRef) }
         deferPublish = false
         publish()
         preheatNeighborsInForeground()
     }
 
     private func advanceNativeIfNeeded(endedFile: String) {
-        if endedFile.hasPrefix("stream:") { return } // el avance de streams lo lleva JS (cola online)
+        if endedFile.hasPrefix("stream:") {
+            // Bloqueado y con espejo: Swift avanza solo (el observer suprime el
+            // onEnded a JS si avanzo). En foreground o sin espejo/repeat: manda JS.
+            guard UIApplication.shared.applicationState != .active, !nextLocalRepeatTrack,
+                  let firstStream = nextLocalList.first, firstStream.f != endedFile else { return }
+        }
         if nextLocalRepeatTrack, !endedFile.isEmpty {
             let dKeepMs = durationSec * 1000
             play(fileName: endedFile, durationMs: dKeepMs) // repite sin tocar el espejo (sigue siendo el mismo)
@@ -756,7 +815,9 @@ final class LocalPlayer: NSObject {
             return
         }
         if !endedFile.isEmpty {
-            nativeHist.append(MirrorTrack(f: endedFile, t: title, a: artist, c: coverRef, d: durationSec * 1000))
+            nativeHist.append(MirrorTrack(f: endedFile, t: title, a: artist, c: coverRef, d: durationSec * 1000,
+                                      q: endedFile.hasPrefix("stream:") && !currentStreamQuery.isEmpty ? currentStreamQuery : nil,
+                                      id: endedFile.hasPrefix("stream:") && !currentTrackId.isEmpty ? currentTrackId : nil))
             if nativeHist.count > 100 { nativeHist.removeFirst() }
         }
         nextLocalList.removeFirst()
@@ -929,7 +990,16 @@ final class LocalPlayer: NSObject {
         }
         // Con fichero local (o espejo), next/prev se resuelven SIEMPRE en
         // nativo (espejo -> directorio como fallback): nunca mueren en JS dormido.
-        if (cmd == "next" || cmd == "prev"), currentFile.hasPrefix("stream:") { onMediaCommand?(cmd); return }
+        if currentFile.hasPrefix("stream:") {
+            if cmd == "next" {
+                if !nextLocalList.isEmpty { nativeNext(); return }
+                onMediaCommand?(cmd); return
+            }
+            if cmd == "prev" {
+                if !nativeHist.isEmpty { nativePrev(); return }
+                onMediaCommand?(cmd); return
+            }
+        }
         if cmd == "next", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty) {
             if !nextLocalList.isEmpty { nativeNext() }
             else if mirrorIdxFile.isEmpty { fallbackNextByDir() }
@@ -1047,7 +1117,7 @@ final class LocalPlayer: NSObject {
             baseElapsed = posMs / 1000
             startedAt = playing ? Date() : nil
         }
-        if changed { loadArtwork(cover: cover) }
+        if changed && (!sameCover || artworkImage == nil) { loadArtwork(cover: cover) }
         deferPublish = false
         publish()
         if playing { requestPrimary27(force: true) }
@@ -1236,15 +1306,15 @@ final class LocalPlayer: NSObject {
         let img = imgNow ?? lastGoodArtwork
         let artID = "mus-art-" + hashNow
         let sqURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_1x1v3.mp4")
-        let tallURL = MusSchemeHandler.musDir.appendingPathComponent(tallClipName(hashNow))
         let sqDisc = FileManager.default.fileExists(atPath: sqURL.path) ? sqURL : nil
-        let tallDisc = FileManager.default.fileExists(atPath: tallURL.path) ? tallURL : nil
-        // Clips monotónicos: una vez publicados no se apagan por un fileExists
-        // transitorio (generación/regen en vuelo).
+        let tallHit = existingTallClip(hash: hashNow)
+        let tallDisc = tallHit?.url
+        // Clips monotónicos: una vez publicados no se apagan por un fileExists transitorio.
         let sq = sqDisc ?? (hashNow == lastGoodHash ? lastGoodSqURL : nil)
         let tall = tallDisc ?? (hashNow == lastGoodHash ? lastGoodTallURL : nil)
-        let fb = resolvedFullBleedNow()
-        let tjURL = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hashNow))
+        // Si ya existe el clip en disco (b o a), su sufijo manda sobre cualquier fallback en background.
+        let fb = tallHit?.fullBleed ?? (hashNow == lastGoodHash ? lastGoodFullBleed : resolvedFullBleedNow())
+        let tjURL = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hashNow, fullBleed: fb))
         // animID estable por hash+decisión (sin sigs ni ok/wait): la firma del
         // tall solo afecta a la clave interna de preview, no al id público.
         let animID = "mus-anim-\(hashNow)-\(fb ? "b" : "a")"
@@ -1450,6 +1520,18 @@ final class LocalPlayer: NSObject {
         }
     }
 
+    /// Fuente de verdad en disco para el clip vertical: evita desajustes a/b
+    /// cuando isBackgrounded impide correr Vision.
+    private func existingTallClip(hash: String) -> (url: URL, fullBleed: Bool)? {
+        guard !hash.isEmpty else { return nil }
+        let dir = MusSchemeHandler.musDir
+        let ub = dir.appendingPathComponent("art-\(hash)_3x4v12b.mp4")
+        if FileManager.default.fileExists(atPath: ub.path) { return (ub, true) }
+        let ua = dir.appendingPathComponent("art-\(hash)_3x4v12a.mp4")
+        if FileManager.default.fileExists(atPath: ua.path) { return (ua, false) }
+        return nil
+    }
+
     private func tallClipName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_3x4v12\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").mp4" }
 
     /// Modo de portada elegido en la app (A entera / B pantalla completa):
@@ -1524,8 +1606,7 @@ final class LocalPlayer: NSObject {
         let hash = artHash()
         let dir = MusSchemeHandler.musDir
         let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
-        let tall = dir.appendingPathComponent(tallClipName(hash))
-        if FileManager.default.fileExists(atPath: sq.path), FileManager.default.fileExists(atPath: tall.path) { return }
+        if FileManager.default.fileExists(atPath: sq.path), existingTallClip(hash: hash) != nil { return }
         let gkey = hash
         guard !generatingHashes.contains(gkey), !prefetching.contains("clip-" + gkey) else { return }
         generatingHashes.insert(gkey)
@@ -1594,33 +1675,44 @@ final class LocalPlayer: NSObject {
     /// para evitar codificar en background al saltar de pista desde el Lock.
     private func preheatNeighborsInForeground() {
         guard !ArtworkComposer.isBackgrounded, UIApplication.shared.applicationState == .active else { return }
+        let thermal = ProcessInfo.processInfo.thermalState
+        let maxAhead = (thermal == .serious || thermal == .critical || ProcessInfo.processInfo.isLowPowerModeEnabled) ? 1 : 3
         var covers: [String] = []
-        if !currentFile.hasPrefix("stream:") {
-            if let next = nextLocalList.first {
-                let c = next.c.isEmpty ? (next.f as NSString).deletingPathExtension + ".jpg" : next.c
-                if !c.isEmpty { covers.append(c) }
-            }
-            if let prev = nativeHist.last {
-                let c = prev.c.isEmpty ? (prev.f as NSString).deletingPathExtension + ".jpg" : prev.c
-                if !c.isEmpty { covers.append(c) }
-            }
-        } else {
-            if !lastOnlineNeighborCover.isEmpty { covers.append(lastOnlineNeighborCover) }
-            if !prevOnlineNeighborCover.isEmpty { covers.append(prevOnlineNeighborCover) }
-        }
         let curHash = artHash()
-        let dir = MusSchemeHandler.musDir
         var seen = Set<String>()
-        for c in covers {
+        var queuedAhead = 0
+        for next in nextLocalList.prefix(8) {
+            if queuedAhead >= maxAhead { break }
+            let c = next.c.isEmpty ? (next.f as NSString).deletingPathExtension + ".jpg" : next.c
+            if c.isEmpty { continue }
             let h = Self.stableHash(Self.canonicalCoverBase(c) ?? c)
             if h.isEmpty || h == curHash || !seen.insert(h).inserted { continue }
-            // Ya animado en disco: nada que precalentar.
-            if FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_3x4v12a.mp4").path)
-                || FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_3x4v12b.mp4").path) { continue }
+            if existingTallClip(hash: h) != nil { continue }
+            covers.append(c)
+            queuedAhead += 1
+        }
+        if let prev = nativeHist.last {
+            let c = prev.c.isEmpty ? (prev.f as NSString).deletingPathExtension + ".jpg" : prev.c
+            if !c.isEmpty {
+                let h = Self.stableHash(Self.canonicalCoverBase(c) ?? c)
+                if !h.isEmpty, h != curHash, seen.insert(h).inserted, existingTallClip(hash: h) == nil {
+                    covers.append(c)
+                }
+            }
+        }
+        if currentFile.hasPrefix("stream:") {
+            for c in [lastOnlineNeighborCover, prevOnlineNeighborCover] where !c.isEmpty {
+                let h = Self.stableHash(Self.canonicalCoverBase(c) ?? c)
+                if !h.isEmpty, h != curHash, seen.insert(h).inserted, existingTallClip(hash: h) == nil {
+                    covers.append(c)
+                }
+            }
+        }
+        for c in covers {
             if (c.hasPrefix("http://") || c.hasPrefix("https://")), !(c.hasPrefix("http://127.0.0.1") && c.contains("/local/")) {
-                prefetchCover(urlString: c) // remota: descarga + generateClipsDetached
+                prefetchCover(urlString: c)
             } else {
-                prepareArtwork(cover: c) // local (musapp/127/local): del disco a clips
+                prepareArtwork(cover: c)
             }
         }
     }
@@ -1705,39 +1797,68 @@ final class LocalPlayer: NSObject {
     // MARK: Comandos del sistema (Lock Screen / Control Center / auriculares)
 
     private var remoteCommandsRegistered = false
+    private var sharedCommandsRegistered = false
 
     private func configureRemoteCommands() {
-        guard !remoteCommandsRegistered else { return }
         if #available(iOS 27.0, *), npModel != nil {
-            if let session {
-                registerCommands(session.remoteCommandCenter)
+            if !remoteCommandsRegistered, let session {
+                registerCommands(session.remoteCommandCenter, webOnlyOn27: false)
                 remoteCommandsRegistered = true
+            }
+            // En modo SDK/web (currentFile=="") NowPlayingModel queda vacio y se publica por
+            // MPNowPlayingInfoCenter.default(): shared() necesita targets activos para ese camino.
+            let shared = MPRemoteCommandCenter.shared()
+            if !sharedCommandsRegistered, session?.remoteCommandCenter !== shared {
+                registerCommands(shared, webOnlyOn27: true)
+                sharedCommandsRegistered = true
             }
             return
         }
+        guard !remoteCommandsRegistered else { return }
         remoteCommandsRegistered = true
-        if let session { registerCommands(session.remoteCommandCenter) } else { registerCommands(MPRemoteCommandCenter.shared()) }
+        if let session { registerCommands(session.remoteCommandCenter, webOnlyOn27: false) }
+        else { registerCommands(MPRemoteCommandCenter.shared(), webOnlyOn27: false) }
     }
 
-    private func registerCommands(_ center: MPRemoteCommandCenter) {
+    private func registerCommands(_ center: MPRemoteCommandCenter, webOnlyOn27: Bool) {
+        let shouldIgnore: () -> Bool = { [weak self] in
+            guard let self else { return true }
+            // En iOS 27 con pista nativa activa, NowPlayingModel.commands ya atiende el comando.
+            return webOnlyOn27 && !self.currentFile.isEmpty
+        }
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
-            guard let self else { return .success }
+            guard let self, !shouldIgnore() else { return .success }
+            self.scheduleRemoteReassert()
             if !self.currentFile.isEmpty { self.isPlayingNow ? self.pause() : self.resume(); return .success }
             if !self.isPlayingNow, !self.title.isEmpty, self.keepAlivePlayer?.timeControlStatus != .playing {
                 self.ensureKeepAlivePlayer(); self.keepAlivePlayer?.play() // SDK aun pausado: reintegro seguro
             }
             self.onMediaCommand?("togglePlayPause"); return .success
         }
-        center.playCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("play"); return .success }
-        center.pauseCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("pause"); return .success }
-        center.nextTrackCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("next"); return .success }
-        center.previousTrackCommand.addTarget { [weak self] _ in self?.handleRemoteCommand("prev"); return .success }
+        center.playCommand.addTarget { [weak self] _ in
+            guard let self, !shouldIgnore() else { return .success }
+            self.handleRemoteCommand("play"); return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            guard let self, !shouldIgnore() else { return .success }
+            self.handleRemoteCommand("pause"); return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            guard let self, !shouldIgnore() else { return .success }
+            self.handleRemoteCommand("next"); return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            guard let self, !shouldIgnore() else { return .success }
+            self.handleRemoteCommand("prev"); return .success
+        }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let self, !shouldIgnore() else { return .success }
             if let e = event as? MPChangePlaybackPositionCommandEvent {
-                if let self, !self.currentFile.isEmpty { self.seek(milliseconds: e.positionTime * 1000) }
-                else { self?.onMediaCommand?("seek:\(Int(e.positionTime * 1000))") }
+                if !self.currentFile.isEmpty { self.seek(milliseconds: e.positionTime * 1000) }
+                else { self.onMediaCommand?("seek:\(Int(e.positionTime * 1000))") }
             }
             return .success
         }
     }
+
 }
