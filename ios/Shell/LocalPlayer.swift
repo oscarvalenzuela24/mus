@@ -402,7 +402,7 @@ final class LocalPlayer: NSObject {
                 self.localItemTokens.removeAll()
                 let newItem: AVPlayerItem
                 if self.currentFile.hasPrefix("stream:"), let surl = self.currentStreamURL {
-                    newItem = AVPlayerItem(asset: AVURLAsset(url: surl, options: ["AVURLAssetHTTPHeaderFieldsKey": // clave literal: la constante ya no esta en scope en el SDK nuevo self.currentStreamHeaders]))
+                    newItem = AVPlayerItem(asset: AVURLAsset(url: surl, options: ["AVURLAssetHTTPHeaderFieldsKey": self.currentStreamHeaders]))
                 } else {
                     newItem = AVPlayerItem(url: url)
                 }
@@ -432,7 +432,7 @@ final class LocalPlayer: NSObject {
                 self.localItemTokens.removeAll()
                 let newItem: AVPlayerItem
                 if self.currentFile.hasPrefix("stream:"), let surl = self.currentStreamURL {
-                    newItem = AVPlayerItem(asset: AVURLAsset(url: surl, options: ["AVURLAssetHTTPHeaderFieldsKey": // clave literal: la constante ya no esta en scope en el SDK nuevo self.currentStreamHeaders]))
+                    newItem = AVPlayerItem(asset: AVURLAsset(url: surl, options: ["AVURLAssetHTTPHeaderFieldsKey": self.currentStreamHeaders]))
                 } else {
                     newItem = AVPlayerItem(url: url)
                 }
@@ -601,7 +601,7 @@ final class LocalPlayer: NSObject {
                     guard let self, self.currentFile == token else { return }
                     self.currentStreamURL = url
                     self.currentStreamHeaders = track.headers
-                    let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": // clave literal: la constante ya no esta en scope en el SDK nuevo track.headers])
+                    let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": track.headers])
                     let item = AVPlayerItem(asset: asset)
                     item.preferredForwardBufferDuration = 15
                     self.player.automaticallyWaitsToMinimizeStalling = true
