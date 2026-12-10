@@ -601,8 +601,11 @@ final class LocalPlayer: NSObject {
             self.readyNotified = false
             self.player.replaceCurrentItem(with: nil)
             self.advanceNativeIfNeeded(endedFile: endedFile)
-            if self.currentFile.isEmpty { self.setKeepAlive(false) } // solo apagar si no avanzo nadie
-            self.onEnded?(endedFile)
+            if self.currentFile.isEmpty {
+                self.setKeepAlive(false) // solo apagar si no avanzo nadie
+                self.onEnded?(endedFile) // solo avisar a JS si nadie avanzo
+            }
+            // Si el nativo avanzo, JS adopta por localState (sin doble conductor).
         }
         localItemTokens.append(endedToken)
         let failedToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
@@ -617,15 +620,17 @@ final class LocalPlayer: NSObject {
             // Avance nativo en error (igual que en fin), con tope de 3 seguidos:
             // sin JS despierto no debe quedarse mudo hasta desbloquear.
             self.errStreak += 1
+            var advanced = false
             if self.errStreak <= 3, !failedFile.isEmpty {
                 self.publish()
                 self.currentFile = ""
                 self.readyNotified = false
                 self.player.replaceCurrentItem(with: nil)
                 self.advanceNativeIfNeeded(endedFile: failedFile)
+                advanced = !self.currentFile.isEmpty
                 if self.currentFile.isEmpty { self.setKeepAlive(false) }
             }
-            self.onError?(msg, failedFile)
+            if !advanced { self.onError?(msg, failedFile) }
         }
         localItemTokens.append(failedToken)
     }

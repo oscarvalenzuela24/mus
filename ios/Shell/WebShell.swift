@@ -371,6 +371,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         shellTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             // iOS cierra los sockets de escucha al suspender la app: revivir el servidor local.
             LocalServer.shared.ensureRunning()
+            // Estado fresco ANTES que cualquier entrega (un solo conductor):
+            self?.replayPending()
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
             // El fin/error pendiente va ANTES que los comandos Y solo se limpia
             // si la entrega tiene exito; si lo hubo, los next/prev/toggle

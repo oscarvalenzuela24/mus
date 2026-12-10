@@ -1486,16 +1486,25 @@ function onState(s){
   if (seekPend && Math.abs(m.pos - window.__seekPending.target) <= 2500) { window.__seekPending = null; seekPend = false; }
   if (confirmed && !m.playing) { base = m.pos; at = performance.now(); mediaEpoch++; } // confirma pausa en la posicion del servidor
   else if (!pending && !seekPend && (!same || prevM.playing !== m.playing || drift > 1200)) {
-    /* Antirretroceso solo para el poll (puede resucitar un estado viejo):
-       el SDK manda siempre; si no, un seek externo atras se pinza para
-       siempre (extrapolacion y posicion real avanzan en paralelo). */
-    var backwards = same && !m.sdkSrc && m.playing && prevM.playing && m.pos < extrap - 1200;
-    if (!backwards) { base = m.pos; at = performance.now(); mediaEpoch++; }
+    /* Monotonicidad para TODA fuente en la misma pista sonando: nunca anclar
+       atras >1200 ms salvo (a) seekPend confirmado o (b) DOS snapshots
+       consecutivos de acuerdo atras (seek externo real). Elimina el diente
+       de sierra poll-adelante/SDK-atras (25s->5s en bucle). */
+    var backwards = same && m.playing && prevM.playing && m.pos < extrap - 1200;
+    if (backwards) {
+      var bk = m.sdkSrc ? 'sdk' : 'poll';
+      if (window.__backCount && window.__backCount.src === bk && window.__backCount.id === m.id) window.__backCount.n++;
+      else window.__backCount = { src: bk, id: m.id, n: 1 };
+      if (window.__backCount.n >= 2) { base = m.pos; at = performance.now(); mediaEpoch++; window.__backCount = null; }
+    } else {
+      window.__backCount = null;
+      base = m.pos; at = performance.now(); mediaEpoch++;
+    }
   }
   setTxt(E.title, m.title); setTxt(E.artist, [m.artist, m.album].filter(Boolean).join(' — ')); setPlay();
   /* M ya actualizada arriba: publicar YA (titulo/carátula junto al cambio),
      antes de lyrics/paleta; pushMedia deduplica, no hay doble asignacion. */
-  if (!same) { try { pushMedia(); } catch (e) {} }
+  if (!same || prevM.playing !== m.playing) { try { pushMedia(); } catch (e) {} }
   if (!same) {
     if (mode !== 'lyr') setMode('lyr');
     const meta = $('meta'); meta.classList.remove('fade'); void meta.offsetWidth; meta.classList.add('fade');
@@ -1953,7 +1962,7 @@ function spotifyToState(p, ageMs){
   var it = p.item || null;
   if (!it) return { media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false, ctx: (p.context && p.context.uri) || '' } };
   var img = { url: pickImg(it.album && it.album.images, 640) };
-  return { media: { title: it.name || '', artist: (it.artists || []).map(function(a){ return a.name; }).join(', '), album: it.album ? it.album.name : '', posMs: (p.progress_ms || 0) + (p.is_playing && ageMs ? ageMs : 0), durMs: it.duration_ms || 0, playing: !!p.is_playing, id: it.id || '', coverUrl: img.url || '', ctx: (p.context && p.context.uri) || '' } };
+  return { media: { title: it.name || '', artist: (it.artists || []).map(function(a){ return a.name; }).join(', '), album: it.album ? it.album.name : '', posMs: (p.progress_ms || 0) + (p.is_playing && ageMs ? Math.min(ageMs, 1500) : 0), durMs: it.duration_ms || 0, playing: !!p.is_playing, id: it.id || '', coverUrl: img.url || '', ctx: (p.context && p.context.uri) || '' } };
 }
 let lastPollTrack = null;
 function pollPlayer(){
@@ -2087,7 +2096,7 @@ window.__musForeground = function(){
 };
 /* Salto pendiente guardado (2º toque dentro de la ventana de 700 ms): se
    ejecuta una vez al vencer, en vez de descartarse en silencio. */
-setInterval(function(){ try { if (!window.__pendingSkip) return; if (Date.now() - (window.__pendingSkipAt || 0) > 300000) { window.__pendingSkip = null; return; } if (Date.now() - (lastSkipAt || 0) >= 700) { var r0 = window.__pendingSkip; window.__pendingSkip = null; spotifyControl(r0); } } catch (e) {} }, 300);
+setInterval(function(){ try { if (!window.__pendingSkip) return; if (Date.now() - (window.__pendingSkipAt || 0) > 10000) { window.__pendingSkip = null; return; } if (Date.now() - (lastSkipAt || 0) >= 700) { var r0 = window.__pendingSkip; window.__pendingSkip = null; spotifyControl(r0); } } catch (e) {} }, 300);
 function spotifyControl(role, v){
   try { ensureSilentLoop(); } catch (e) {}
   if (!isLogged() && !(localMode && (role === 'toggle' || role === 'togglePlay' || role === 'prev' || role === 'next' || role === 'seek'))) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return false; }
@@ -3591,7 +3600,7 @@ function playLocalFile(fname, groupName){
     localNativeOn = true;
     nativePaused = false;
     enterLocalMode(fname);
-    (async function(){ if (wasSpN) await pauseSpotifyFirst(wasSpN); if (myGen !== window.__localGen || localFile !== fname) return; NativeBridge.playLocalFileNative(fname, window.__seekToApplyOnReady || 0); window.__localErrSkips = 0; publishNextLocalMirror(); })();
+    (async function(){ if (wasSpN) await pauseSpotifyFirst(wasSpN); if (myGen !== window.__localGen) return; NativeBridge.playLocalFileNative(fname, window.__seekToApplyOnReady || 0); publishNextLocalMirror(); })();
     setPanelNote('Sonando en este equipo: ' + fname);
     return;
   }
@@ -3602,7 +3611,7 @@ function playLocalFile(fname, groupName){
   localFile = fname;
   localMode = true;
   enterLocalMode(fname);
-  (async function(){ if (wasSpA) await pauseSpotifyFirst(wasSpA); if (myGen !== window.__localGen || localFile !== fname) return; a.play().then(function(){ window.__localErrSkips = 0; refreshLocalBadges(); setPanelNote('Sonando en este equipo: ' + fname); }).catch(function(){ toast('No se pudo reproducir el archivo', 3500, true); }); })();
+  (async function(){ if (wasSpA) await pauseSpotifyFirst(wasSpA); if (myGen !== window.__localGen) return; a.play().then(function(){ refreshLocalBadges(); setPanelNote('Sonando en este equipo: ' + fname); }).catch(function(){ toast('No se pudo reproducir el archivo', 3500, true); }); })();
 }
 function fmtSize(b){
   if (b < 1024) return b + ' B';
@@ -3977,7 +3986,7 @@ window.__mediaCommand = function(cmd, pressId){
   if (typeof cmd !== 'string' || !cmd) return;
   /* Press-id: el watchdog puede encolar y el evaluate original despertar
      despues; sin id, un next se ejecuta dos veces. */
-  if (pressId) { var tSeen = Date.now(); if (window.__seenCmd[pressId] && tSeen - window.__seenCmd[pressId] < 60000) return; window.__seenCmd[pressId] = tSeen; }
+  if (pressId) { var tSeen = Date.now(); if (window.__seenCmd[pressId] && tSeen - window.__seenCmd[pressId] < 310000) return; window.__seenCmd[pressId] = tSeen; }
   if (cmd === 'togglePlayPause') { $('play').click(); }
   else if (cmd === 'play' || cmd === 'pause') {
     /* Reflejo inmediato en el Lock: mismo optimismo pending que el boton de

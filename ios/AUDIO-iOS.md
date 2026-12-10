@@ -1352,6 +1352,46 @@ Aplicado:
 bloqueado + tocando la portada (expandida) para confirmar el techo
 1:1; y una línea `pausa?` + `rescate` del panel si vuelve el mudo.
 
+## 29. Auditoría final (6 agentes): posición online en sierra y conductor único
+
+Verificado en código (los agentes leyeron el árbol actual):
+
+- **Posición online 25s→5s en bucle**: el poll suma `ageMs`
+  (medido desde ANTES del token; con el teléfono bloqueado la
+  continuación despierta tras la suspensión y arrastra 10-20 s →
+  ancla al futuro), el antirretroceso solo bloqueaba al poll, y
+  el SDK corregía atrás sin límite → diente de sierra con período
+  de poll. Fix: `ageMs` topado a 1500 ms; monotonicidad para
+  TODA fuente en la misma pista sonando (atrás solo con seek
+  confirmado o DOS snapshots de acuerdo); icono instantáneo con
+  push temprano también al voltear playing.
+- **Press-id**: dedupe JS de 60 s → 310 s (cierra el hueco contra
+  el TTL nativo de 300 s); `__pendingSkip` con TTL 10 s (ya no
+  ejecuta saltos rancios de minutos al despertar).
+- **Un solo conductor al fin de tema**: si el espejo ya avanzó,
+  Swift NO notifica `onEnded/onError` a JS (JS adopta por
+  `localState`); el observer de fin solo apaga el looper si nadie
+  avanzó. `didBecomeActive` replaya el estado fresco ANTES de
+  entregar ended/comandos. El tick local ya no dispara avance por
+  duración de meta (solo por ended real/posición nativa ≥dur).
+- **Ventana de play**: la continuación async ya no exige
+  `localFile===fname` (la adopción de un tick no aborta el tap);
+  el contador de errores JS ya no se resetea al despachar (solo
+  al sonar bien: tick con playing y pos>2000).
+- **Boot**: se adopta el fichero nativo real (también pausado)
+  ANTES del dedupe de `pushMedia`; `clearMedia` ignora si hay
+  fichero sonando/pausado con intención (guard nativo).
+- **Offline**: `transferToDevice` para el local tras éxito
+  (ya estaba §27, verificado); toggles locales re-publican el
+  espejo; al adoptar se empuja la saliente a `__dlHist`
+  (prev coherente); `__resumeSpotifyAfterLocal` se limpia en
+  `stopLocalAudio` y al entrar en local sin Spotify sonando.
+- **Online**: el timer nativo de 2 s ya no escribe los centros
+  clásicos en fuente web iOS 27 (un solo escritor: WebKit). El
+  ancla Swift queda sin publicar (la posición la manda WebKit).
+- **Respaldo**: IPA anterior guardada como `mus-unsigned-9b25.ipa`
+  (sin cambios); el botón «Regenerar portadas» ya existía (§23).
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:
