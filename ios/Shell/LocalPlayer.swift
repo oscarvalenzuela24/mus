@@ -167,7 +167,7 @@ final class LocalPlayer: NSObject {
                 if self.player.timeControlStatus == .playing, !self.isPlayingNow { self.markPlaying(true); self.userWantsPlaying = true }
                 else if self.player.timeControlStatus == .paused, self.isPlayingNow {
                     // Pausa NO pedida por el usuario (sistema): diagnosticar quien pauso.
-                    self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) reason=\(self.player.reasonForWaitingToPlay?.rawValue ?? -1) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
+                    self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) reason=\(String(describing: self.player.reasonForWaitingToPlay)) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
                     self.markPlaying(false)
                 }
             }
