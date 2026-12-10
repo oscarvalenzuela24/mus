@@ -1268,6 +1268,52 @@ tocando la portada (expandida): si se ve complete 3:4, el tall
 estático sí entra en slot expandido en 27.2 y queda abierto; si
 sigue recuadrado, tema cerrado (techo online = 1:1 con blur).
 
+## 27. Auditoría offline profunda (4 agentes): mudo súbito y ciclo completo
+
+Verificado en código (los agentes leyeron el árbol actual). Aplicado:
+
+- **Mudo súbito (causa principal)**: el observer de 0,5 s detecta
+  `.paused` del sistema y voltea a false **sin reanudar nunca**; sin
+  render el proceso se suspende y solo revive al desbloquear.
+  Fix: rescate supervisado (2 s en `.paused` con `userWantsPlaying`,
+  máx. 1 vez/5 s, nunca si pausó el usuario/interrupción/ruta).
+  La interrupción sin `shouldResume` sigue sin reanudar en `.ended`
+  (correcto por guidelines): la intención se conserva para el
+  primer plano, no se destruye en `.began`… se mantiene el borrado
+  §23 pero `willEnterForeground` reanuda solo si el usuario lo pidió
+  ANTES y nadie pausó después (pause/ruta lo limpian).
+- **Doble conductor al despertar**: WebShell empujaba comandos sin
+  estado fresco y el JS avanzaba desde el fichero viejo. Ahora
+  `__musForeground` llama a `localSyncTick()` síncrono ANTES del
+  poll (adopta lo que el nativo hizo y publica UNA vez), y el
+  detector de fin por posición usa la duración nativa p[2].
+- **Espejo completo**: la lista publicada ya no es ventana de 15:
+  es la cola rotada completa (tope 500) con wrap de repeat-context
+  pre-cocinado; en Swift, `ctx` se respeta al agotar (1 tema =
+  repetir). Los toggles de shuffle/repeat re-publican. El espejo
+  se publica una sola vez por adopción (fin de la doble bolsa).
+- **Error de fichero**: avanza en nativo igual que el fin (tope 3
+  seguidos), en vez de quedarse mudo hasta desbloquear.
+- **Fin de tema**: `setKeepAlive(false)` solo si nadie avanzó; en
+  repeat-track se restaura la duración tras `play()`.
+- **transferToDevice**: para el local en éxito (antes sonaban ambos).
+- **Boot en frío**: si el nativo tiene un fichero sonando/pausado
+  (`localState` p[3]), se adopta ESE en vez de replay de
+  `sp_local_resume` viejo; la adopción de `pushMedia` precede al
+  dedupe y ya no exige `playing==true`.
+- **Online 1:1 (foto Nokia)**: confirmado con source de WebKit que
+  el tall GANA el scoring y llega (la cuadrada ni se descarga si
+  carga), pero WebKit lo convierte en `MPMediaItemArtwork` estático
+  y el sistema lo encuadra 1:1 con blur: la vista expandida 3:4
+  exige arte animado, que WebKit no crea jamás (0 hits en
+  MediaSessionManagerCocoa). GIF/WebP animado tampoco (se reduce a
+  un bitmap único). Queda un ensayo aislado y apagado por defecto
+  (`classicTrial=false`): `becomeActiveIfPossible` de la sesión
+  clásica en fuente web SIN tocar AVAudioSession — nunca ensayado
+  solo; si un día se enciende y pausa el audio al bloquear, se
+  quita, y si no pinta, tema cerrado. Foto que lo zanja: online
+  bloqueado tocando la portada (expandida).
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

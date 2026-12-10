@@ -35,6 +35,13 @@ final class LocalPlayer: NSObject {
     private var baseElapsed: TimeInterval = 0
     private var isPlayingNow = false
     private var userWantsPlaying = false // solo lo cambian comandos del usuario (play/pause/resume nativos)
+    private var pausedTicks = 0
+    private var lastRescueAt: Date = .distantPast
+    private var errStreak = 0 // errores consecutivos en avance nativo (tope 3)
+    /// Ensayo aislado (logico, sin tocar AVAudioSession): activar la sesion
+    /// clasica para fuente web. APAGADO por defecto; encender solo para
+    /// probar si pinta el 3:4 expandido sin cortar el audio al bloquear.
+    static let classicTrial = false
 
     private var title = "", artist = "", coverRef = "", coverBase: String?
     private var durationSec: TimeInterval = 0
@@ -164,11 +171,20 @@ final class LocalPlayer: NSObject {
             }
             if self.readyNotified, !self.currentFile.isEmpty, !self.interruptionActive, let item = self.player.currentItem, item.status == .readyToPlay {
                 // Solo voltear con estados firmes: .waiting (buffering/seek) no es una pausa.
-                if self.player.timeControlStatus == .playing, !self.isPlayingNow { self.markPlaying(true); self.userWantsPlaying = true }
+                if self.player.timeControlStatus == .playing, !self.isPlayingNow { self.markPlaying(true); self.userWantsPlaying = true; self.pausedTicks = 0 }
                 else if self.player.timeControlStatus == .paused, self.isPlayingNow {
                     // Pausa NO pedida por el usuario (sistema): diagnosticar quien pauso.
                     self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) reason=\(String(describing: self.player.reasonForWaitingToPlay)) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
                     self.markPlaying(false)
+                    // Rescate supervisado: si el usuario lo pidio y esto es pausa
+                    // del SISTEMA (no interrupcion activa), reanudar acotado.
+                    // Nunca tras pause()/ruta/interrupcion (userWantsPlaying=false ahi).
+                    self.pausedTicks += 1
+                    if self.userWantsPlaying, self.pausedTicks >= 4, Date().timeIntervalSince(self.lastRescueAt) > 5 {
+                        self.lastRescueAt = Date()
+                        self.onDebug?("rescate play (pausedTicks=\(self.pausedTicks))")
+                        self.player.play(); self.markPlaying(true)
+                    }
                 }
             }
             self.pushLocalState()
@@ -454,13 +470,22 @@ final class LocalPlayer: NSObject {
 
     private func advanceNativeIfNeeded(endedFile: String) {
         if nextLocalRepeatTrack, !endedFile.isEmpty {
+            let dKeep = durationSec
             play(fileName: endedFile) // repite sin tocar el espejo (sigue siendo el mismo)
+            if dKeep > 0 { durationSec = dKeep }
             return
         }
-        guard let first = nextLocalList.first, first.f != endedFile else {
-            // Lista agotada sin siguiente: fin de cola (JS reconcilia al
-            // despertar y re-publica, incl. wrap de repeat-context).
-            userWantsPlaying = false
+        guard let first = nextLocalList.first else {
+            // Sin lista: con repeat-context no hay espejo que recargar (JS
+            // reconcilia al despertar); sin el, fin de cola limpio. El
+            // fallback por directorio SOLO si nunca hubo espejo.
+            if mirrorCurrentFile.isEmpty { userWantsPlaying = false }
+            return
+        }
+        if first.f == endedFile {
+            // Unico tema en repeat-context: envolver = repetir
+            if nextLocalCtx { let dKeep = durationSec; play(fileName: endedFile); if dKeep > 0 { durationSec = dKeep } }
+            else { userWantsPlaying = false }
             return
         }
         if !endedFile.isEmpty { nativeHist.append(endedFile); if nativeHist.count > 100 { nativeHist.removeFirst() } }
@@ -539,7 +564,6 @@ final class LocalPlayer: NSObject {
         let endedToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
             guard let self else { return }
             self.markPlaying(false)
-            self.setKeepAlive(false) // nada suena ya: no dejar el WAV mudo en bucle con el movil bloqueado
             self.baseElapsed = 0
             let endedFile = self.currentFile
             // Foto del hueco + avance nativo: publicar ANTES de vaciar
@@ -550,6 +574,7 @@ final class LocalPlayer: NSObject {
             self.readyNotified = false
             self.player.replaceCurrentItem(with: nil)
             self.advanceNativeIfNeeded(endedFile: endedFile)
+            if self.currentFile.isEmpty { self.setKeepAlive(false) } // solo apagar si no avanzo nadie
             self.onEnded?(endedFile)
         }
         localItemTokens.append(endedToken)
@@ -561,7 +586,19 @@ final class LocalPlayer: NSObject {
             }
             self.markPlaying(false)
             self.failedNotified = true
-            self.onError?(msg, self.currentFile)
+            let failedFile = self.currentFile
+            // Avance nativo en error (igual que en fin), con tope de 3 seguidos:
+            // sin JS despierto no debe quedarse mudo hasta desbloquear.
+            self.errStreak += 1
+            if self.errStreak <= 3, !failedFile.isEmpty {
+                self.publish()
+                self.currentFile = ""
+                self.readyNotified = false
+                self.player.replaceCurrentItem(with: nil)
+                self.advanceNativeIfNeeded(endedFile: failedFile)
+                if self.currentFile.isEmpty { self.setKeepAlive(false) }
+            }
+            self.onError?(msg, failedFile)
         }
         localItemTokens.append(failedToken)
     }
@@ -959,6 +996,10 @@ final class LocalPlayer: NSObject {
                 let info = classicNowPlayingInfo()
                 if let session { session.nowPlayingInfoCenter.nowPlayingInfo = info }
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                // Ensayo clasico aislado: solo con flag explicito (apagado).
+                // Si se enciende, becomeActive SIN tocar AVAudioSession: ver
+                // si pinta el 3:4 expandido sin cortar el audio al bloquear.
+                if Self.classicTrial { session?.becomeActiveIfPossible(completion: nil) }
             } else if !currentFile.isEmpty && !title.isEmpty {
                 // Fuente local: publicar tambien por la sesion clasica (ligada al
                 // player real) para que el sistema mantenga el audio en segundo
