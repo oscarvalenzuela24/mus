@@ -95,6 +95,21 @@ enum ArtworkComposer {
     }
 
 
+    /// Normalizada para decidir (misma que usa layers): expuesta para que
+    /// LocalPlayer resuelva el nombre de fichero sin recomponer.
+    static func normalizedForDecision(_ image: UIImage) -> CGImage? { normalized(image) }
+
+    private static func normalized(_ image: UIImage) -> CGImage? {
+        let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
+        var size = image.size
+        let longest = max(size.width, size.height)
+        if longest > 2048 {
+            let sc = 2048 / longest
+            size = CGSize(width: (size.width * sc).rounded(), height: (size.height * sc).rounded())
+        }
+        return UIGraphicsImageRenderer(size: size, format: f).image { ctx in ctx.cgContext.interpolationQuality = .high; image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
+    }
+
     /// Decisión v12 única y automática por portada: hay crop 3:4 solo si la
     /// ventana conjunta conserva caras/texto/objetos (ArtworkHybridV12).
     /// `preferFull` se conserva por compatibilidad de llamadas pero ya no
