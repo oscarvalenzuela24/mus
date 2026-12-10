@@ -795,8 +795,6 @@ final class LocalPlayer: NSObject {
         #endif
     }
 
-    #if canImport(NowPlaying)
-    @available(iOS 27.0, *)
     private var lastGoodHash = ""
     private var lastGoodArtwork: UIImage?
     private var lastGoodSqURL: URL?
@@ -804,6 +802,8 @@ final class LocalPlayer: NSObject {
     private var lastGoodAnimID = ""
     private var lastGoodTjURL: URL?
 
+    #if canImport(NowPlaying)
+    @available(iOS 27.0, *)
     private func syncModel27(_ m: NowPlayingModel) {
         // El modelo es @MainActor: se lee el estado aqui y se muta en el hop.
         let t = title, a = artist, dur = durationSec > 0 ? durationSec : 0, el = elapsedNow(), playing = isPlayingNow, tsNow = Date() // sin meta.dur: 0, nunca item.duration (~2x)
