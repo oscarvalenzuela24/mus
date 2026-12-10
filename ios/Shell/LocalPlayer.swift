@@ -154,6 +154,7 @@ final class LocalPlayer: NSObject {
         configureRemoteCommands()
         #endif
         configureAudioSession()
+        ArtworkComposer.warmUpVision() // modelos de Vision cargados antes del primer recorte
         // Pre-arrancar el looper de silencio AHORA (sin audio del SDK todavia):
         // si el primer play() llegara con el SDK sonando, interrumpe a WebKit
         // (pausa a ~1 s) — y al bloquear pasaria lo mismo. Ya sonando, al
@@ -1212,6 +1213,10 @@ final class LocalPlayer: NSObject {
     /// detallado) en musDir como art-<hash>_tall.jpg: el JS lo ofrece como
     /// artwork alto de la metadata WebKit (la sesion que hoy manda en el Lock).
     private func ensureTallJpeg() {
+        // ONLINE no se genera: WebKit (primaria) solo presenta su cuadrada;
+        // el tall jamás se muestra en fuente web. La pre-generación al
+        // descargar/prefetch usa ensureTallJpeg(image:hash:) (sin esta guarda).
+        guard !currentFile.isEmpty else { return }
         guard let img = artworkImage, !coverRef.isEmpty else { return }
         ensureTallJpeg(image: img, hash: artHash())
     }
@@ -1247,6 +1252,10 @@ final class LocalPlayer: NSObject {
     /// Genera (una vez por portada, en segundo plano) los clips 1:1 y 3:4 del
     /// arte animado de iOS 26+ y republica el Now Playing si sigue esta pista.
     private func ensureAnimatedClips() {
+        // ONLINE no se generan clips: el Lock nunca los presenta en fuente web
+        // (ahorro CPU/GPU/batería). En local se generan al sonar (y ya vienen
+        // pre-generados de la descarga vía generateClipsDetached).
+        guard !currentFile.isEmpty else { return }
         ensureTallJpeg() // el JPEG tall va sin gate iOS 26: es la metadata WebKit de cualquier version
         guard #available(iOS 26.0, *), let img = artworkImage, !coverRef.isEmpty else { return }
         let hash = artHash()

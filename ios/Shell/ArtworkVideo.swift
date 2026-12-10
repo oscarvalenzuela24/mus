@@ -55,6 +55,33 @@ enum ArtworkComposer {
     private static var _backgrounded = false
     static var isBackgrounded: Bool { bgLock.lock(); defer { bgLock.unlock() }; return _backgrounded }
     static func setBackgrounded(_ v: Bool) { bgLock.lock(); _backgrounded = v; bgLock.unlock() }
+    private static let warmLock = NSLock()
+    private static var visionWarmed = false
+    /// Precalienta los modelos de Vision una vez (la primera petición de cada
+    /// tipo paga la carga del modelo): imagen gris 96x96 en cola utility.
+    static func warmUpVision() {
+        warmLock.lock(); if visionWarmed { warmLock.unlock(); return }; visionWarmed = true; warmLock.unlock()
+        DispatchQueue.global(qos: .utility).async {
+            guard let ctx = CGContext(data: nil, width: 96, height: 96, bitsPerComponent: 8, bytesPerRow: 96 * 4, space: srgb, bitmapInfo: bitmapInfo) else { return }
+            ctx.setFillColor(CGColor(gray: 0.5, alpha: 1)); ctx.fill(CGRect(x: 0, y: 0, width: 96, height: 96))
+            guard let img = ctx.makeImage() else { return }
+            let att = VNGenerateAttentionBasedSaliencyImageRequest()
+            att.revision = VNGenerateAttentionBasedSaliencyImageRequestRevision1
+            let obj = VNGenerateObjectnessBasedSaliencyImageRequest()
+            obj.revision = VNGenerateObjectnessBasedSaliencyImageRequestRevision1
+            let face = VNDetectFaceRectanglesRequest()
+            if let rev = VNDetectFaceRectanglesRequest.supportedRevisions.max() { face.revision = rev }
+            let human = VNDetectHumanRectanglesRequest()
+            human.revision = VNDetectHumanRectanglesRequestRevision2
+            let textReq = VNRecognizeTextRequest()
+            textReq.revision = VNRecognizeTextRequestRevision3
+            textReq.recognitionLevel = .fast
+            textReq.usesLanguageCorrection = false
+            let handler = VNImageRequestHandler(cgImage: img, orientation: .up, options: [:])
+            try? handler.perform([att, obj, face, human])
+            try? handler.perform([textReq])
+        }
+    }
     /// Decision de recorte memoizada por hash de la miniatura + modo: el mismo
     /// bundle de Vision no se repite entre JPEG, clips y previews.
     private static let cropCache: NSCache<NSString, NSString> = {
@@ -484,14 +511,16 @@ enum ArtworkComposer {
         if let rev = VNDetectFaceRectanglesRequest.supportedRevisions.max() { face.revision = rev }
         let textReq = VNRecognizeTextRequest()
         textReq.revision = VNRecognizeTextRequestRevision3
-        textReq.recognitionLevel = .accurate
+        // .fast a propósito: para decidir el recorte solo importan las CAJAS
+        // del texto; .accurate es el cuello de botella del pipeline.
+        textReq.recognitionLevel = .fast
         textReq.usesLanguageCorrection = false
         textReq.minimumTextHeight = 0.025
         let human = VNDetectHumanRectanglesRequest()
         human.revision = VNDetectHumanRectanglesRequestRevision2
         let handler = VNImageRequestHandler(cgImage: src, orientation: .up, options: [:])
-        do { try handler.perform([att, obj, face]) } catch { return nil }
-        do { try handler.perform([textReq, human]) } catch { }
+        do { try handler.perform([att, obj, face, human]) } catch { return nil }
+        do { try handler.perform([textReq]) } catch { }
         guard let ao = att.results?.first as? VNSaliencyImageObservation else { return nil }
         var grid = heatGrid(ao.pixelBuffer, tw: tw, th: th) ?? [Float](repeating: 0, count: tw * th)
         if let oo = obj.results?.first as? VNSaliencyImageObservation, let og = heatGrid(oo.pixelBuffer, tw: tw, th: th) {

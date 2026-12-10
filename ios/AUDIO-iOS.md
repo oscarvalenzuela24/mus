@@ -1966,3 +1966,49 @@ acortar fundido; ¿fondo «loco»? → bajar ángulo del twirl a la mitad);
 offline bloqueado (fin de 3 temas, next/prev ×3, duración desde el
 primer segundo, badge ▶); online bloqueado 3–5 min + pausa/next de Lock
 (reconexión con contexto); cambio de pista <3,5 s sin rescate YouTube.
+
+## §31 Optimizaciones de rendimiento (auditoría de cuellos de botella)
+
+Aplicado:
+- **Guarda online en generación de arte**: `ensureTallJpeg()` (variante sin
+  imagen) y `ensureAnimatedClips()` retornan si `currentFile` está vacío.
+  Online ya no se generan el JPEG tall ni los clips 3:4/1:1 que el Lock nunca
+  presenta en fuente web (WebKit manda con su cuadrada). La pre-generación al
+  descargar/prefetch NO se ve afectada: usa `ensureTallJpeg(image:hash:)`
+  (sin guarda) vía `generateClipsDetached`. En local, `playMirror` carga la
+  portada antes de `play()`; el timer de publish (2 s) genera al estar ya
+  sonando. El botón «Regenerar portadas» en online queda sin efecto visual
+  (solo regenera en local).
+- **Texto en `.fast`**: `VNRecognizeTextRequest` pasa de `.accurate` a `.fast`
+  (para recortar solo importan las cajas). `usesLanguageCorrection` ya estaba
+  en `false`. PENDIENTE revalidar en dispositivo la matriz con texto
+  (STARBOY): si `.fast` pierde cajas de texto estilizado, volver a accurate.
+- **Vision en un solo `perform` para el grupo ligero**: saliency atención +
+  objectness + caras + cuerpos en una llamada; el texto (el pesado) aparte y
+  aislado (si falla, el resto sigue). Antes iban en dos grupos distintos.
+- **Warm-up de Vision**: `ArtworkComposer.warmUpVision()` al arrancar (cola
+  utility, imagen gris 96×96, una sola vez) para que el primer `smartCrop`
+  no pague la carga de modelos.
+
+Ya estaba hecho (verificado, sin cambio):
+- Clips a **12 FPS** (mejor que los 15 propuestos), 5 s, bitrate 5 Mbps en tall;
+  el 3:4 se genera primero y se publica al terminar (`onTallDone`).
+- **Pre-generación al descargar**: `saveCoverForTrack` → `prepareArtwork` →
+  `generateClipsDetached` (JPEG tall + clips) ya corre tras cada descarga.
+- `CIContext` único reutilizado (`ci`/`ciSoft` estáticos).
+- `aspectFill` y `unifiedTall` ya usan `CGContext` directo.
+
+Descartado/diferido (con motivo):
+- `heatGrid` sin lock manual: dibujar el `CVPixelBuffer` en un `CGContext`
+  también lo bloquea por dentro; el lock `readOnly` actual es correcto y la
+  pasada es de 96×96 una vez por decisión (cacheada).
+- `normalized` con `UIGraphicsImageRenderer`: una llamada por portada,
+  cacheada por `memoizedLayers`; el coste real está en Vision, no ahí.
+  Pasar a `CGContext` con `cgImage` perdería la orientación EXIF de la foto.
+- **Auto-descarga online → cambio seamless a local**: DIFERIDO. Consume datos
+  en cada pista reproducida y exige cambio de reproductor a media pista con
+  JS dormido (Lock) — riesgo medio y gasto de datos que debe aceptar el
+  usuario explícitamente. Si se quiere: flag opt-in (apagado por defecto),
+  excluir DJ, cancelar al cambiar de pista, seek con `__seekToApplyOnReady`.
+- `classicTrial`: confirmado callejón sin salida (pausa al bloquear, medido).
+  Se queda apagado.
