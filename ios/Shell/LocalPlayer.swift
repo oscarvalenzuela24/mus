@@ -49,7 +49,7 @@ final class LocalPlayer: NSObject {
     private var nextLocalFile = ""
     private var nextLocalRepeatTrack = false
     private var nextLocalCtx = false
-    private var nextLocalList: [QueueMirror.MirrorTrack] = []
+    private var nextLocalList: [MirrorTrack] = []
     private var nativeHist: [String] = []
     private let artQueue = DispatchQueue(label: "mus.artclips", qos: .utility)
     private var keepAlivePlayer: AVQueuePlayer?
