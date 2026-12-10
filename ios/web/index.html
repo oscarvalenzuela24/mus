@@ -1486,7 +1486,10 @@ function onState(s){
   if (seekPend && Math.abs(m.pos - window.__seekPending.target) <= 2500) { window.__seekPending = null; seekPend = false; }
   if (confirmed && !m.playing) { base = m.pos; at = performance.now(); mediaEpoch++; } // confirma pausa en la posicion del servidor
   else if (!pending && !seekPend && (!same || prevM.playing !== m.playing || drift > 1200)) {
-    var backwards = same && m.playing && prevM.playing && m.pos < extrap - 1200;
+    /* Antirretroceso solo para el poll (puede resucitar un estado viejo):
+       el SDK manda siempre; si no, un seek externo atras se pinza para
+       siempre (extrapolacion y posicion real avanzan en paralelo). */
+    var backwards = same && !m.sdkSrc && m.playing && prevM.playing && m.pos < extrap - 1200;
     if (!backwards) { base = m.pos; at = performance.now(); mediaEpoch++; }
   }
   setTxt(E.title, m.title); setTxt(E.artist, [m.artist, m.album].filter(Boolean).join(' — ')); setPlay();
@@ -2063,7 +2066,7 @@ function recoverLocal(force){
 }
 function on404(){ if (spBackoffLeft('/me/player/devices', 'GET') > 0) return; recoverLocal().then(function(ok){ if (!ok) noDeviceToast(); }); }
 /* Tras un 404 por dispositivo muerto: recuperar y reintentar la intencion una vez, sin device_id fijo. */
-function on404Retry(fn){ return recoverLocal().then(function(ok){ if (!ok) { noDeviceToast(); return null; } return fn(); }).then(function(r2){ if (r2 && r2.status === 404) on404(); pollSoon(); }); }
+function on404Retry(fn){ return recoverLocal().then(function(ok){ if (!ok) { noDeviceToast(); return null; } return fn(); }).then(function(r2){ if (r2 && r2.status === 404) on404(); pollSoon(); try { setTimeout(function(){ pollPlayer(); }, 2500); } catch (e) {} }); }
 window.__musForeground = function(){
   try { pollSoon(); } catch (e) {}
   try { registerMediaSessionHandlers(); if (M && M.title && M.playing) ensureSilentLoop(); } catch (e) {}
@@ -2078,7 +2081,7 @@ window.__musForeground = function(){
 };
 /* Salto pendiente guardado (2º toque dentro de la ventana de 700 ms): se
    ejecuta una vez al vencer, en vez de descartarse en silencio. */
-setInterval(function(){ try { if (!window.__pendingSkip) return; if (Date.now() - (lastSkipAt || 0) >= 700) { var r0 = window.__pendingSkip; window.__pendingSkip = null; spotifyControl(r0); } } catch (e) {} }, 300);
+setInterval(function(){ try { if (!window.__pendingSkip) return; if (Date.now() - (window.__pendingSkipAt || 0) > 5000) { window.__pendingSkip = null; return; } if (Date.now() - (lastSkipAt || 0) >= 700) { var r0 = window.__pendingSkip; window.__pendingSkip = null; spotifyControl(r0); } } catch (e) {} }, 300);
 function spotifyControl(role, v){
   try { ensureSilentLoop(); } catch (e) {}
   if (!isLogged() && !(localMode && (role === 'toggle' || role === 'togglePlay' || role === 'prev' || role === 'next' || role === 'seek'))) { toast('Conecta Spotify primero', 3500, true); showLogin(true); return false; }
@@ -2095,6 +2098,7 @@ function spotifyControl(role, v){
   var wantPlay = null;
   if (role === 'play' && hasTitle) { wantPlay = true; role = 'togglePlay'; }
   else if (role === 'pause' && hasTitle) { wantPlay = false; role = 'togglePlay'; }
+  else if (role === 'play' && !hasTitle) { role = 'toggle'; } /* sin titulo: arrancar algo (startSomewhere), como antes del absoluto */
   if (role === 'togglePlay' && localMode && (localNativeOn || localAudio)) {
     if (localNativeOn) { if (wantPlay && nativePaused) { NativeBridge.resumeLocalNative(); nativePaused = false; } else if (!wantPlay && !nativePaused) { NativeBridge.pauseLocalNative(); nativePaused = true; } refreshLocalBadges(); }
     else if (localAudio) { if (wantPlay && localAudio.paused) localAudio.play().then(function(){ refreshLocalBadges(); }).catch(function(){}); else if (!wantPlay && !localAudio.paused) { localAudio.pause(); refreshLocalBadges(); } }
@@ -2103,7 +2107,7 @@ function spotifyControl(role, v){
   if ((role === 'toggle' || role === 'togglePlay') && hasTitle && !localMode) stopLocalAudio();
   if ((role === 'toggle' || role === 'togglePlay') && localActive) activateSdk();
   if (role === 'prev' || role === 'next') {
-    if (Date.now() - lastSkipAt < 700) { window.__pendingSkip = role; return true; } /* no descartar: se ejecuta al vencer la ventana */
+    if (Date.now() - lastSkipAt < 700) { window.__pendingSkip = role; window.__pendingSkipAt = Date.now(); return true; } /* no descartar: se ejecuta al vencer la ventana */
     lastSkipAt = Date.now();
     window.__transportGen = (window.__transportGen || 0) + 1;
     window.__ytToken = (window.__ytToken || 0) + 1;
@@ -2235,10 +2239,22 @@ function ensureSilentLoop(){
       a.loop = true; a.preload = 'auto'; a.volume = 0.01;
       /* Grande e invisible (no display:none): asi su sesion gana el arbitraje
          de WebKit frente al elemento oculto del iframe del SDK. */
-      a.style.position = 'fixed'; a.style.left = '0'; a.style.top = '0'; a.style.width = '100%'; a.style.height = '60%'; a.style.opacity = '0'; a.style.pointerEvents = 'none';
+      a.style.position = 'fixed'; a.style.left = '0'; a.style.top = '0'; a.style.width = '100%'; a.style.height = '100%'; a.style.opacity = '0'; a.style.pointerEvents = 'none';
       a.src = ORIGIN + '/local/keepalive.wav';
       document.body.appendChild(a);
       window.__silentLoopEl = a;
+      /* Si algo lo pausa (SDK/interrupcion), re-armarlo SOLO con la pagina
+         visible: oculto, WebKit deniega el play sin gesto y reintentarlo no
+         sirve (recupera al desbloquear via __musForeground). */
+      a.addEventListener('pause', function(){
+        try {
+          if (window.__silentCycling || document.hidden || localMode) return;
+          if (!(M && M.title)) return;
+          var tNow = Date.now(); if (tNow - (window.__silentRearmAt || 0) < 1000) return;
+          window.__silentRearmAt = tNow;
+          var pr2 = a.play(); if (pr2 && pr2.catch) pr2.catch(function(){});
+        } catch (e) {}
+      });
     }
     if (a.paused) { var pr = a.play(); if (pr && pr.catch) pr.catch(function(){}); }
   } catch (e) {}
@@ -2248,7 +2264,16 @@ function ensureSilentLoop(){
    (re-admision) y republicacion forzada de metadata. */
 function reassertTopSession(cycle){
   try {
-    if (cycle) { var a = window.__silentLoopEl; if (a) { a.pause(); var pr = a.play(); if (pr && pr.catch) pr.catch(function(){}); } }
+    if (cycle) {
+      if (!window.__silentLoopEl) ensureSilentLoop(); /* ciclo sobre null era no-op: el guardian podia no existir nunca */
+      var a = window.__silentLoopEl;
+      if (a) {
+        window.__silentCycling = true;
+        a.pause(); var pr = a.play();
+        if (pr && pr.then) pr.then(function(){ window.__silentCycling = false; if (a.paused && !document.hidden) { var pr3 = a.play(); if (pr3 && pr3.catch) pr3.catch(function(){}); } }).catch(function(){ window.__silentCycling = false; });
+        else window.__silentCycling = false;
+      }
+    }
     else ensureSilentLoop();
     pushMedia();
   } catch (e) {}
@@ -2272,7 +2297,7 @@ function probeTallArt(cover){
     var im = new Image();
     im.onload = function(){ window.__tallProbing[cover] = 0; window.__tallArtOk[cover] = 1; mediaEpoch++; };
     im.onerror = function(){ if (tries < delays.length) setTimeout(probe, delays[tries++]); else window.__tallProbing[cover] = 0; /* no bloquear para siempre (A1); backoff corto al principio: la generacion en primer plano tarda <2 s */ };
-    im.src = ORIGIN + '/local/art-' + musDjb2(cover) + '_tall' + tallSuffix() + '.jpg?t=' + tries;
+    im.src = ORIGIN + '/local/art-' + musDjb2(cover) + '_tall' + tallSuffix() + '.jpg?t=' + tries + '&v=' + (window.__tallVer || 0);
   })();
 }
 /* Swift avisa al escribir art-<hash>_tall.jpg: relanza el sondeo si la portada actual es esa. */
@@ -2473,7 +2498,7 @@ function initSdk(){
               window.__sdkWatchFails = 0;
               if (M && (!st.paused) === (!!M.playing) && Math.abs((st.position || 0) - now()) <= 2500) {
                 var ct0 = st.track_window.current_track;
-                if (!(ct0 && M.id && ct0.id && ct0.id !== M.id) && !(ct0 && M.title && ct0.name && ct0.name !== M.title)) { window.__sdkStateAt = Date.now(); localActive = true; return; }
+                if (!(ct0 && M.id && ct0.id && ct0.id !== M.id) && !(ct0 && M.title && ct0.name && ct0.name !== M.title)) return; /* sin sellar: el gate de 12 s debe expirar (decision §11) */
               }
               window.__sdkStateAt = Date.now();
               var t = st.track_window.current_track;
@@ -2915,7 +2940,8 @@ document.addEventListener('visibilitychange', function(){
   if (document.hidden) {
     /* Foto fresca en el instante de bloquear: tras la suspension ya no hay JS
        que corrija titulo/posicion hasta el siguiente fetch/publish nativo. */
-    try { if (M && M.title && navigator.mediaSession && navigator.mediaSession.setPositionState) navigator.mediaSession.setPositionState({ duration: (M.dur || 0) / 1000, playbackRate: M.playing ? 1 : 0, position: Math.max(0, now() / 1000) }); } catch (e) {}
+    try { if (M && M.title && navigator.mediaSession && navigator.mediaSession.setPositionState) { var _du = (M.dur || 0) / 1000, _po = Math.max(0, now() / 1000); if (_du > 0) _po = Math.min(_po, _du); navigator.mediaSession.setPositionState({ duration: _du, playbackRate: M.playing ? 1 : 0, position: _po }); } } catch (e) {}
+    try { pollPlayer(); } catch (e) {}
     try { window.__musWasLocal = !!(localActive && M && M.playing); } catch (e) {}
     try { if (isLogged()) { var expH = +localStorage.getItem('sp_expires') || 0; if (expH && expH - Date.now() < 300000) spotifyToken(true).catch(function(){}); } } catch (e) {}
     try { reassertTopSession(); } catch (e) {}
@@ -3816,7 +3842,7 @@ function pushMedia(){
     var hasNative = !!(window.NativeBridge && NativeBridge.setMediaInfo);
     var has = !!(M && M.title);
     /* A2: el elemento de silencio es el guardian del WebContent; si algo lo pauso, re-armarlo antes del dedupe. */
-    if (has) { try { clearTimeout(window.__silentOffT); if (M.playing && window.__silentLoopEl && window.__silentLoopEl.paused) ensureSilentLoop(); probeTallArt(M.coverUrl); } catch (e) {} }
+    if (has) { try { clearTimeout(window.__silentOffT); if (M.playing && !window.__silentLoopEl) ensureSilentLoop(); else if (M.playing && window.__silentLoopEl && window.__silentLoopEl.paused) ensureSilentLoop(); probeTallArt(M.coverUrl); } catch (e) {} }
     var key = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + (M.playing ? '1' : '0') + '|' + mediaEpoch + '|' + Math.round((M.dur || 0) / 1000)) : '';
     var metaKey = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + tallSuffix() + '|' + (window.__tallVer || 0) + '|' + (M.coverUrl && window.__tallArtOk && window.__tallArtOk[M.coverUrl] ? 'T' : 'S')) : '';
     var metaChanged = metaKey !== (window.__lastMetaKey || '');
@@ -3829,8 +3855,11 @@ function pushMedia(){
           if (lsP.length >= 4 && lsP[3] && lsP[0] === 'true') { var rf = lsP[3]; setTimeout(function(){ if (!localMode && !(M && M.title)) { localFile = rf; localMode = true; localNativeOn = true; nativePaused = false; enterLocalMode(rf, true); } }, 0); return; }
         } catch (e) {}
       }
-      /* Pausa diferida: un estado vacio transitorio (204, poll lento en segundo plano) no debe matar al guardian. */
-      try { clearTimeout(window.__silentOffT); window.__silentOffT = setTimeout(function(){ try { if (!(M && M.title) && window.__silentLoopEl && !window.__silentLoopEl.paused) window.__silentLoopEl.pause(); } catch (e) {} }, 20000); } catch (e) {}
+      /* SIN pausar el guardian: pausado al bloquear pierde la candidatura
+         WebKit y bloqueado no puede re-admitirse (play oculto denegado).
+         Con volumen 0.01 y muestras cero no se oye nada; la metadata ya se
+         limpia abajo. El guardian sigue sonando hasta que suene un local
+         (enterLocalMode lo pausa) o la pagina se cierre. */
       try { if (navigator.mediaSession) { navigator.mediaSession.metadata = null; navigator.mediaSession.playbackState = 'none'; } document.title = 'mus'; } catch (e) {}
       window.__lastMetaKey = '';
       if (hasNative && !localMode) { try { NativeBridge.clearMedia(); } catch (e) {} } return;
@@ -3861,9 +3890,14 @@ function pushMedia(){
 window.__mediaCommand = function(cmd){
   if (typeof cmd !== 'string' || !cmd) return;
   if (cmd === 'togglePlayPause') { $('play').click(); }
-  else if (cmd === 'play') { spotifyControl('play'); }
-  else if (cmd === 'pause') { spotifyControl('pause'); }
+  else if (cmd === 'play' || cmd === 'pause') {
+    /* Reflejo inmediato en el Lock: mismo optimismo pending que el boton de
+       la app (la API confirma/refuta en el siguiente estado). */
+    try { if (typeof M !== 'undefined' && M) { var wantP = (cmd === 'play'); if (wantP !== !!M.playing) { resync(now(), wantP); pending = { playing: wantP, until: performance.now() + 6000 }; posDirty = true; setPlay(); } } } catch (e) {}
+    spotifyControl(cmd);
+  }
   else if (cmd === 'resume') {
+    try { ensureSilentLoop(); } catch (e) {}
     if (sdkPlayer && sdkReady) { try { activateSdk(); var rp2 = sdkPlayer.resume ? sdkPlayer.resume() : null; if (rp2 && rp2.catch) rp2.catch(function(){}); } catch (e) {} }
     recoverLocal(true);
   }

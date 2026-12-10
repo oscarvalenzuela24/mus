@@ -33,10 +33,16 @@ enum ArtworkComposer {
         layersLock.lock()
         if let hit = layersInFlight[key] { layersLock.unlock(); return hit }
         layersLock.unlock()
+        let wasBg = isBackgrounded
         guard let L = layers(for: image, size: size, soft: soft, fullBleed: fullBleed) else { return nil }
         layersLock.lock()
-        layersInFlight[key] = L
-        layersCache.setObject(_LayersBox(L), forKey: key as NSString)
+        // Sin Vision (background al entrar o fallo): NO memoizar — la entrada
+        // envenenaria la regeneracion en primer plano (recorte .nv rehecho
+        // devolveria el recorte pobre cacheado).
+        if !wasBg {
+            layersInFlight[key] = L
+            layersCache.setObject(_LayersBox(L), forKey: key as NSString)
+        }
         layersLock.unlock()
         return L
     }

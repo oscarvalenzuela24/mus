@@ -127,8 +127,7 @@ final class LocalPlayer: NSObject {
                     self.onError?(item.error?.localizedDescription ?? "no se pudo reproducir el archivo", self.currentFile)
                 } else if item.status == .readyToPlay, !self.readyNotified {
                     self.readyNotified = true
-                    if self.durationSec <= 0, !self.currentFile.isEmpty, item.duration.seconds.isFinite, item.duration.seconds > 0 { self.durationSec = item.duration.seconds }
-                    let d = item.duration.seconds.isFinite ? item.duration.seconds : self.durationSec
+                    let d = self.durationSec
                     self.onLocalState?("\(self.isPlayingNow)|\(Int(self.elapsedNow() * 1000))|\(Int(d * 1000))|\(self.currentFile)")
                 }
             }
@@ -592,7 +591,7 @@ final class LocalPlayer: NSObject {
         lastPrimaryTitle = ""; primaryConfirmed = false; webPlaying = false
         session?.nowPlayingInfoCenter.nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        title = ""; artist = ""; coverRef = ""; artworkImage = nil; durationSec = 0
+        title = ""; artist = ""; coverRef = ""; coverBase = nil; artworkImage = nil; durationSec = 0
         currentFile = ""; durationSec = 0; baseElapsed = 0; startedAt = nil
         isPlayingNow = false
     }

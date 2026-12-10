@@ -30,6 +30,10 @@ if (!window.NativeBridge) {
       setTimeout(function(){ delete __pending[id]; }, 30000);
     });
   }
+  /* Base canonica de portada (variable de clausura: las propiedades de un
+     literal de objeto NO crean identificadores; llamarla suelta lanzaba
+     ReferenceError y setMediaInfo nunca llegaba a nativo). */
+  var __musCoverBase = function(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) return decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (u.indexOf('musapp://') === 0) return u.split('/').pop(); return u; } catch (e) { return ''; } };
   window.NativeBridge = {
     isTv: function(){ return false; },
     deviceModel: function(){ return __cache.deviceModel || 'iPhone'; },
@@ -60,9 +64,9 @@ if (!window.NativeBridge) {
     // Base canonic de portada para el hash nativo (misma forma venga de donde venga):
     // URL remota 640 => la URL; fichero local => solo el nombre. Sin esto, la misma
     // portada online/offline generaba dos hashes y duplicaba caches.
-    musCoverBase: function(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) return decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (u.indexOf('musapp://') === 0) return u.split('/').pop(); return u; } catch (e) { return ''; } },
+    musCoverBase: __musCoverBase,
     debugNowPlaying: function(){ return __cache.nowPlayingDebug || ''; },
-    setMediaInfo: function(t, a, c, d, p, n, e){ call('setMediaInfo', [t, a, c, d, p, n, e, musCoverBase(c)]); },
+    setMediaInfo: function(t, a, c, d, p, n, e){ var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {} call('setMediaInfo', [t, a, c, d, p, n, e, cb]); },
     clearMedia: function(){ call('clearMedia'); },
     prefetchCover: function(u){ call('prefetchCover', [u]); },
     prepareArtwork: function(u){ call('prepareArtwork', [u]); },

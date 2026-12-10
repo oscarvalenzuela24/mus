@@ -855,6 +855,74 @@ detección con la IPA sin probar haría indistinguibles los resultados.
 bloqueando al instante y offline. Sin esa matriz no se toca la
 detección (es lo más delicado del proyecto, ver §7–§9).
 
+## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
+
+**Causa raíz confirmada por ejecución (Node sobre el shim real)**:
+`musCoverBase` se definió como propiedad del objeto literal en el
+shim de `WebShell.swift`, pero `setMediaInfo` la llamaba como
+identificador suelto → `ReferenceError` siempre → **ningún
+`setMediaInfo` llegaba a nativo** en la build `614c565` (el
+try/catch de `pushMedia` lo tragaba en silencio). Consecuencias:
+`webPlaying` nunca true (looper nativo pausado al bloquear,
+interrupciones sin auto-resume), `loadArtwork` nunca corría para
+la pista actual (sin tall ni clips salvo prefetch), y el panel
+«Now Playing iOS» quedaba en `—` sonando. **Introducido en
+`341afc9`.** Fix: variable de clausura `__musCoverBase` + propiedad
+que la referencia + try/catch que nunca aborta el post. Verificado
+ejecutando el shim extraído (remoto, local y vacío OK).
+
+Hallazgos de los 5 frentes, aplicados como fixes mínimos:
+
+- **Guardián JS** (`ensureSilentLoop`/`reassertTopSession`):
+  el ciclo sobre guardián inexistente era no-op (sesiones
+  empezadas por playlist sin gesto nunca lo creaban) → ahora crea;
+  `pushMedia` lo crea si falta sonando; listener `pause` lo re-arma
+  solo visible (oculto, WebKit deniega el play sin gesto); se
+  elimina la pausa diferida de 20 s en estado vacío (pausado al
+  bloquear = pierde candidatura WebKit hasta desbloquear);
+  tamaño 100 %×100 % (en landscape 100 %×60 % ya no era «grande»
+  por aspect). La rama `resume` de `__mediaCommand` también asegura.
+- **Sellado `__sdkStateAt`** en dedupe: revertido (decisión §11;
+  el sello deslizante tapaba cambios externos indefinidamente).
+- **Antirretroceso** de posición: solo para el poll; el SDK ancla
+  siempre (un seek externo atrás se pinzaba para siempre).
+- **Confirmación tardía** también tras `on404Retry` (las rutas 404
+  la perdían: icono tardaba 8–15 s).
+- **Play sin título** → `toggle`/`startSomewhere` (antes: pozo
+  silencioso). **Optimista `pending`** también en play/pause
+  absolutos del Lock.
+- **`pendingSkip`** con TTL 5 s (no ejecuta saltos rancios al
+  despertar). **Foto al bloquear** con clamp de posición a
+  duración + `pollPlayer()` inmediato.
+- **`Layers` memoizado** no guarda lo calculado en background
+  (envenenaba la regeneración `.nv` del modo B). `clearMedia`
+  resetea `coverBase`; el observer local ya no adopta
+  `item.duration`. Sonda del tall con `&v=__tallVer`.
+
+**Sin extensión online, la explicación completa**: con el puente
+roto no se generaba el tall de la pista actual; y aunque exista,
+WebKit puntúa la cuadrada 512 (1,0) sobre el tall 720×960 (0,4)
+— el experimento «tall primero / sin sizes» queda pendiente de tu
+prueba con esta build (si la cuadrada llega y el tall no, es eso).
+
+**No aplicado**: TTL por tipo en la cola Swift (el 300 s uniforme
+puede ejecutar intenciones rancias al desbloquear; exige matriz
+bloqueo/desbloqueo), press-id extremo a extremo (cubre el caso
+«evaluate sin respuesta»), ni tocar la rama DJ (el reset de
+`__musDJ` en vacío sostenido ya basta; bajarlo con poll sin ctx
+exige matriz DJ).
+
+## 14b. Reporte del usuario (build `614c565`, sin detalle aún)
+
+- **Online sigue muy bugueado** en el Lock e **igual sin mostrar la
+  extensión del álbum** en online. Pendiente: fotos del Lock online
+  (¿título? ¿controles? ¿«Embedded»?) y si la cuadrada llega. Nueva
+  auditoría completa del modo online en curso (5 frentes); el
+  compuesto de la extensión animada online ya se declaró imposible
+  sin romper el audio (§0/§11), pero el **JPEG tall estático** sí
+  debería poder verse: si no aparece, es cadena de generación/
+  sondeo/selección, no primacía.
+
 ## 14. Investigación completa (6 agentes, HEAD `022c39d`)
 
 Foto fija del sistema + plan rankeado. **Nada aplicado aún**: la IPA
