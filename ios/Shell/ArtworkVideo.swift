@@ -83,16 +83,6 @@ enum ArtworkComposer {
         }
     }
 
-    private static func normalized(_ image: UIImage) -> CGImage? {
-        let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
-        var size = image.size
-        let longest = max(size.width, size.height)
-        if longest > 2048 {
-            let sc = 2048 / longest
-            size = CGSize(width: (size.width * sc).rounded(), height: (size.height * sc).rounded())
-        }
-        return UIGraphicsImageRenderer(size: size, format: f).image { ctx in ctx.cgContext.interpolationQuality = .high; image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
-    }
 
 
     /// Normalizada para decidir (misma que usa layers): expuesta para que
