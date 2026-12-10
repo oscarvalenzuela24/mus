@@ -33,7 +33,7 @@ if (!window.NativeBridge) {
   /* Base canonica de portada (variable de clausura: las propiedades de un
      literal de objeto NO crean identificadores; llamarla suelta lanzaba
      ReferenceError y setMediaInfo nunca llegaba a nativo). */
-  var __musCoverBase = function(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) { var nm = decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (nm.indexOf('alb-') === 0) return 'img-' + nm.slice(4).replace(/\.[^.]+$/, ''); return nm; } if (u.indexOf('musapp://') === 0) { var mp = u.split('/').pop(); if (mp.indexOf('alb-') === 0) return 'img-' + mp.slice(4).replace(/\.[^.]+$/, ''); return mp; } if (/^https?:\/\//.test(u)) { var seg = u.split('?')[0].split('#')[0].split('/').pop().split('.'); if (seg.length > 1) seg.pop(); var stem = seg.join('.'); if (stem) return 'img-' + stem; } return u; } catch (e) { return String(c || ''); } };
+  var __musCoverBase = function(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) { var nm = decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (nm.indexOf('alb-') === 0) return 'img-' + nm.slice(4).replace(/\\.[^.]+$/, ''); return nm; } if (u.indexOf('musapp://') === 0) { var mp = u.split('/').pop(); if (mp.indexOf('alb-') === 0) return 'img-' + mp.slice(4).replace(/\\.[^.]+$/, ''); return mp; } if (/^https?:\\/\\//.test(u)) { var seg = u.split('?')[0].split('#')[0].split('/').pop().split('.'); if (seg.length > 1) seg.pop(); var stem = seg.join('.'); if (stem) return 'img-' + stem; } return u; } catch (e) { return String(c || ''); } };
   window.NativeBridge = {
     isTv: function(){ return false; },
     deviceModel: function(){ return __cache.deviceModel || 'iPhone'; },
