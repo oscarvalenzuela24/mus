@@ -89,11 +89,16 @@ final class LocalPlayer: NSObject {
         publish()
     }
 
-    /// UNICO sitio con el nombre del JPEG tall (A7/B7): todos los que lo
-    /// escriben o leen pasan por aqui (ensureTallJpeg, syncModel27,
-    /// animatedArtwork/preview, chequeo .nv). Si un sitio queda con el
-    /// nombre viejo, falla en silencio (caché servida para siempre).
-    func tallJpegName(_ hash: String) -> String { "art-\(hash)_tall\(artFullBleed ? "B7" : "A7").jpg" }
+    /// UNICO sitio con el nombre del JPEG tall: se nombra por la decision
+    /// RESUELTA (auto A/B por portada), no por la preferencia. v8 rehecha
+    /// todo (composicion ambiente nueva). Si un sitio queda con el nombre
+    /// viejo, falla en silencio (caché servida para siempre).
+    func tallJpegName(_ hash: String) -> String { "art-\(hash)_tall8\(resolvedFullBleedNow() ? "b" : "a").jpg" }
+    /// Decision resuelta para la portada actual (memoizada en ArtworkComposer).
+    func resolvedFullBleedNow() -> Bool {
+        guard let img = artworkImage, let cg = ArtworkComposer.normalizedForDecision(img) else { return artFullBleed }
+        return ArtworkComposer.resolvedFullBleed(cg: cg, preferFull: artFullBleed) { [weak self] msg in self?.onDebug?("seamdec \(msg)") }
+    }
 
     static func stableHash(_ s: String) -> String {
         var h: UInt64 = 5381
@@ -162,7 +167,7 @@ final class LocalPlayer: NSObject {
                 if self.player.timeControlStatus == .playing, !self.isPlayingNow { self.markPlaying(true); self.userWantsPlaying = true }
                 else if self.player.timeControlStatus == .paused, self.isPlayingNow {
                     // Pausa NO pedida por el usuario (sistema): diagnosticar quien pauso.
-                    self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
+                    self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) reason=\(self.player.reasonForWaitingToPlay?.rawValue ?? -1) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
                     self.markPlaying(false)
                 }
             }
@@ -427,6 +432,7 @@ final class LocalPlayer: NSObject {
             return
         }
         if m.cur != currentFile, !m.cur.isEmpty { nativeHist = [] }
+        Self.mirrorIdxFile = m.cur
         nextLocalFile = m.list.first?.f ?? ""
         nextLocalRepeatTrack = m.rep == 1
         nextLocalCtx = m.ctx == 1
@@ -439,6 +445,7 @@ final class LocalPlayer: NSObject {
         durationSec = tr.d > 0 ? tr.d / 1000 : 0
         artworkImage = nil
         loadArtwork(cover: tr.c)
+        Self.mirrorIdxFile = tr.f
         play(fileName: tr.f)
         publish()
     }
@@ -519,7 +526,12 @@ final class LocalPlayer: NSObject {
     /// puede estar suspendido con la pantalla bloqueada); el resto va al JS.
     /// next/prev nativos SOLO si hay espejo de cola (offline real); sin espejo
     /// (online/DJ) caen a JS como siempre.
+    private static var mirrorIdx = 0
+    private var mirrorCurrentFile: String { currentFile.isEmpty ? Self.mirrorIdxFile : currentFile }
+    private static var mirrorIdxFile = ""
+
     func handleRemoteCommand(_ cmd: String) {
+        onDebug?("cmd=\(cmd) file=\(!currentFile.isEmpty) lista=\(nextLocalList.count) hist=\(nativeHist.count)")
         if cmd == "play", !currentFile.isEmpty { resume(); return }
         if cmd == "pause", !currentFile.isEmpty { pause(); return }
         // Reintegro del looper en el instante del play del Lock: el SDK sigue
@@ -529,8 +541,8 @@ final class LocalPlayer: NSObject {
         if cmd == "play", currentFile.isEmpty, !title.isEmpty, keepAlivePlayer?.timeControlStatus != .playing {
             ensureKeepAlivePlayer(); keepAlivePlayer?.play()
         }
-        if cmd == "next", !currentFile.isEmpty, !nextLocalList.isEmpty || nextLocalRepeatTrack { nativeNext(); return }
-        if cmd == "prev", !currentFile.isEmpty, !nativeHist.isEmpty || elapsedNow() > 3 { nativePrev(); return }
+        if cmd == "next", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty), !nextLocalList.isEmpty || nextLocalRepeatTrack { nativeNext(); return }
+        if cmd == "prev", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty), !nativeHist.isEmpty || elapsedNow() > 3 { nativePrev(); return }
         if cmd.hasPrefix("seek:"), !currentFile.isEmpty { seek(milliseconds: Double(cmd.dropFirst(5)) ?? 0); return }
         onMediaCommand?(cmd)
     }
@@ -952,7 +964,7 @@ final class LocalPlayer: NSObject {
         }
     }
 
-    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v7\(artFullBleed ? "b" : "a").mp4" }
+    private func tallClipName(_ hash: String) -> String { "art-\(hash)_3x4v8\(resolvedFullBleedNow() ? "b" : "a").mp4" }
 
     /// Modo de portada elegido en la app (A entera / B pantalla completa):
     /// regenera tall/clips del tema actual en el nuevo modo.

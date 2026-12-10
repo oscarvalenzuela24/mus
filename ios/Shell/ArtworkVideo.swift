@@ -67,6 +67,10 @@ enum ArtworkComposer {
     /// tope SI se alcance; antes (280px) nunca llegaba en 1:1.
     private static let blurBandsPx: [(CGFloat, CGFloat)] = [(0, 70), (40, 130), (100, 200), (160, 10_000)]
 
+    /// Normalizada para decidir (misma que usa layers): expuesta para que
+    /// LocalPlayer resuelva el nombre de fichero sin recomponer.
+    static func normalizedForDecision(_ image: UIImage) -> CGImage? { normalized(image) }
+
     private static func normalized(_ image: UIImage) -> CGImage? {
         let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
         var size = image.size
@@ -78,6 +82,59 @@ enum ArtworkComposer {
         return UIGraphicsImageRenderer(size: size, format: f).image { ctx in ctx.cgContext.interpolationQuality = .high; image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
     }
 
+    /// Score de estructura de la costura (filas superiores): >1 = la extension
+    /// por columnas creara columnas/pilares (arboles, pelo, circulos pegados
+    /// al borde). Se calcula sobre la misma miniatura de 96px que smartCrop.
+    private static func seamStructure(_ cg: CGImage) -> Double {
+        let TW = 96
+        let TH = max(8, Int((CGFloat(TW) * CGFloat(cg.height) / CGFloat(max(1, cg.width))).rounded()))
+        guard let ctx = CGContext(data: nil, width: TW, height: TH, bitsPerComponent: 8, bytesPerRow: TW * 4, space: srgb, bitmapInfo: bitmapInfo), let data = ctx.data else { return 0 }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: TW, height: TH))
+        let px = data.bindMemory(to: UInt8.self, capacity: TW * TH * 4)
+        var ys = [Float](repeating: 0, count: TW * TH)
+        for y in 0..<TH { for x in 0..<TW {
+            let i = (y * TW + x) * 4
+            ys[y * TW + x] = (0.299 * Float(px[i + 2]) + 0.587 * Float(px[i + 1]) + 0.114 * Float(px[i])) / 255
+        } }
+        let n = max(2, TH / 16)
+        var col = [Float](repeating: 0, count: TW)
+        for x in 0..<TW { for y in 0..<n { col[x] += ys[y * TW + x] }; col[x] /= Float(n) }
+        let m = col.reduce(0, +) / Float(TW)
+        let sd = sqrt(col.map { ($0 - m) * ($0 - m) }.reduce(0, +) / Float(TW))
+        var dxSum: Float = 0
+        for x in 0..<(TW - 1) { dxSum += abs(col[x + 1] - col[x]) }
+        let dx = dxSum / Float(max(1, TW - 1))
+        return max(Double(sd) / 0.10, Double(dx) / 0.04)
+    }
+
+    /// Decision RESUELTA por portada (misma en JPEG, clip y preview): si la
+    /// costura es estructurada (>1) y el recorte B es seguro, se prefiere B
+    /// (sin costura); si no, A. El modo elegido en la app sigue siendo la
+    /// preferencia cuando no hay estructura que fuerce lo contrario:
+    /// - structured && cropSeguro  -> B siempre
+    /// - resto -> lo elegido (fullBleed) tal cual, con su fallback actual.
+    /// Se memoiza por hash de la miniatura (misma clave que cropCache).
+    private static let seamDecCache: NSCache<NSString, NSNumber> = {
+        let c = NSCache<NSString, NSNumber>()
+        c.countLimit = 64
+        return c
+    }()
+    static func resolvedFullBleed(cg: CGImage, preferFull: Bool, debugLog: ((String) -> Void)? = nil) -> Bool {
+        let key = "seam-\(Int(cg.width))x\(Int(cg.height))-\(cg.width)" as NSString
+        if let hit = seamDecCache.object(forKey: key) { return hit.boolValue }
+        let structure = seamStructure(cg)
+        let secure: Bool
+        if structure > 1 {
+            let dec = smartCrop(cg, targetAspect: 0.75)
+            secure = dec.useFull
+        } else { secure = false }
+        let resolved = (structure > 1 && secure) ? true : preferFull
+        seamDecCache.setObject(NSNumber(value: resolved), forKey: key)
+        debugLog?("seam structure=\(String(format: "%.2f", structure)) cropSeguro=\(secure) -> \(resolved ? "B" : "A")")
+        return resolved
+    }
+
     static func layers(for image: UIImage, size: CGSize, soft: Bool = true, fullBleed: Bool = false) -> Layers? {
         // Cuadrado: portada a pantalla completa con zoom suave.
         // Vertical (Lock): composicion extendida horneada una sola vez (dos
@@ -85,21 +142,109 @@ enum ArtworkComposer {
         // `soft: false` omite la segunda variante: la preview solo usa la primera.
         guard let cg = normalized(image) else { return nil }
         if size.height > size.width {
-            if fullBleed {
+            let useFullBleed = resolvedFullBleed(cg: cg, preferFull: fullBleed)
+            if useFullBleed {
                 // Modo B inteligente: recorte por importancia; si no hay ventana
                 // segura (texto/logos en ambos bordes), cae a la composicion entera.
                 let dec = smartCrop(cg, targetAspect: size.width / size.height)
                 if dec.useFull, let fb = aspectFill(cg, size: size, offX: dec.offX, offY: dec.offY) {
                     return Layers(cover: fb, ext: fb, extSoft: nil, fullBleed: true, anchorX: dec.ax, anchorY: dec.ay, zoomFactor: dec.zoom)
                 }
-                guard let pair = extendedTall(cg, size: size, soft: false, neutral: true) else { return nil }
+                guard let pair = ambientTall(cg, size: size, soft: false, neutral: true) else { return nil }
                 return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
             }
             // Sin composicion vertical valida: nil (antes se devolvia la portada cuadrada y se estiraba a 3:4).
-            guard let pair = extendedTall(cg, size: size, soft: soft) else { return nil }
+            guard let pair = ambientTall(cg, size: size, soft: soft) else { return nil }
             return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
         }
         return Layers(cover: cg, ext: cg, extSoft: nil, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
+    }
+
+    /// Mascara vertical con stops arbitrarios (0=abajo ... 1=arriba).
+    private static func vMask(_ w: Int, _ h: Int, stops: [(CGFloat, CGFloat)]) -> CGImage? {
+        guard let g = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        var comps: [CGFloat] = [], locs: [CGFloat] = []
+        for (p, v) in stops { comps += [v, 1]; locs.append(p) }
+        guard let grad = CGGradient(colorSpace: CGColorSpaceCreateDeviceGray(), colorComponents: comps, locations: locs, count: stops.count) else { return nil }
+        g.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: CGFloat(h)), options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        return g.makeImage()
+    }
+
+    /// Extension AMBIENTE (modo A nuevo): fondo 2D suave (portada a 1/4 +
+    /// blur fuerte) + campo de costura (promedio del 4% superior con paso
+    /// bajo horizontal) y la PORTADA con su propia mascara suave de 36px
+    /// (se disuelve ella, no se le superpone nada: sin linea ni reflejo).
+    private static func ambientTall(_ cg: CGImage, size: CGSize, soft: Bool, neutral: Bool = false) -> (ext: CGImage, soft: CGImage?)? {
+        let W = Int(size.width), H = Int(size.height)
+        let coverW = W
+        let coverH = Int((CGFloat(cg.height) * CGFloat(W) / CGFloat(max(1, cg.width))).rounded())
+        guard coverH >= 2, coverH < H - 8 else { return nil }
+        let bot = 8
+        let bandH = H - coverH - bot
+        let fh = 36
+        let seamY = bot + coverH
+        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
+        let ciCtx = isBackgrounded ? ciSoft : ci
+        ctx.interpolationQuality = .high
+        ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        // 1) Fondo 2D: aspect-fill a 1/4 + blur sigma ~36 real a resolucion plena
+        let bgSmall = aspectFill(cg, size: CGSize(width: W / 4, height: H / 4)) ?? cg
+        if let bgB = ciCtx.createCGImage(CIImage(cgImage: bgSmall).clampedToExtent().applyingGaussianBlur(sigma: 9).cropped(to: CGRect(x: 0, y: 0, width: W / 4, height: H / 4)), from: CGRect(x: 0, y: 0, width: W / 4, height: H / 4), format: .BGRA8, colorSpace: srgb) {
+            ctx.draw(bgB, in: CGRect(x: 0, y: 0, width: W, height: H))
+        }
+        // 2) Campo de costura: fila promedio del 4% superior, blur horizontal, estirada vertical
+        let seamRows = max(1, Int(Double(coverH) * 0.04))
+        var seamRowStore = [UInt8](repeating: 0, count: W * 4)
+        if let sc = CGContext(data: nil, width: W, height: coverH, bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb, bitmapInfo: bitmapInfo), let sd = sc.data {
+            sc.interpolationQuality = .high
+            sc.draw(cg, in: CGRect(x: 0, y: 0, width: W, height: coverH))
+            let sp = sd.bindMemory(to: UInt8.self, capacity: W * coverH * 4)
+            for i in 0..<(W * 4) {
+                var sAcc = 0.0
+                for r in 0..<seamRows { sAcc += Double(sp[r * W * 4 + i]) }
+                seamRowStore[i] = UInt8(max(0, min(255, sAcc / Double(seamRows))))
+            }
+            if let seamImg = CGContext(data: &seamRowStore, width: W, height: 1, bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb, bitmapInfo: bitmapInfo)?.makeImage() {
+                let smoothRow = ciCtx.createCGImage(CIImage(cgImage: seamImg).clampedToExtent().applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: 24, kCIInputAngleKey: 0]).cropped(to: CGRect(x: 0, y: 0, width: W, height: 1)), from: CGRect(x: 0, y: 0, width: W, height: 1), format: .BGRA8, colorSpace: srgb) ?? seamImg
+                let topH = H - seamY + fh
+                if topH > 0, let mSeam = vMask(W, topH, stops: [(0, 1), (0.55, 1), (1, 0)]) {
+                    ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: seamY - fh, width: W, height: topH), mask: mSeam)
+                    ctx.draw(smoothRow, in: CGRect(x: 0, y: seamY - fh, width: W, height: topH))
+                    ctx.restoreGState()
+                }
+            }
+        }
+        // 3) Portada con mascara propia: opaca abajo, transparente en sus fh px superiores
+        let coverHInt = coverH
+        if let mCov = vMask(W, coverHInt, stops: [(0, 1), (1 - CGFloat(fh) / CGFloat(max(1, coverHInt)), 1), (1, 0)]) {
+            ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: bot, width: W, height: coverHInt), mask: mCov)
+            ctx.draw(cg, in: CGRect(x: 0, y: bot, width: W, height: coverHInt))
+            ctx.restoreGState()
+        }
+        // 4) Oscurecido adaptativo superior (reloj legible), salvo neutro (fallback B: sin cambios)
+        if !neutral {
+            let topBand = max(1, bandH / 3)
+            var Lb = 110.0
+            if let bd = ctx.data as? UnsafeMutableRawPointer {
+                let bp = bd.bindMemory(to: UInt8.self, capacity: W * H * 4)
+                var sAcc = 0.0, n = 0
+                let y0L = max(0, H - topBand)
+                for yy in y0L..<H { for xx in Swift.stride(from: 0, to: W, by: 4) {
+                    let idx = yy * W * 4 + xx * 4
+                    sAcc += 0.299 * Double(bp[idx + 2]) + 0.587 * Double(bp[idx + 1]) + 0.114 * Double(bp[idx]); n += 1
+                } }
+                if n > 0 { Lb = sAcc / Double(n) }
+            }
+            let alphaT = CGFloat(max(0, min(0.75, 1 - 42 / max(Lb, 1))))
+            if alphaT > 0, let mTopBand = vMask(W, bandH, stops: [(0, 0), (0.35, alphaT * 0.45), (1, alphaT)]) {
+                ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: seamY, width: W, height: bandH), mask: mTopBand)
+                ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: seamY, width: W, height: bandH))
+                ctx.restoreGState()
+            }
+        }
+        guard let img = ctx.makeImage() else { return nil }
+        return (img, soft ? img : nil)
     }
 
     /// Máscara vertical lineal: negro abajo (`from`) → blanco arriba (`to`).
@@ -901,7 +1046,7 @@ enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, onTallDone: (() -> Void)? = nil) {
         if ArtworkComposer.isBackgrounded { return }
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: fullBleed,
-               out: dir.appendingPathComponent("art-\(hash)_3x4v7\(fullBleed ? "b" : "a").mp4"))
+               out: dir.appendingPathComponent("art-\(hash)_3x4v8\(fullBleed ? "b" : "a").mp4"))
         onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
         if ArtworkComposer.isBackgrounded { return }
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,

@@ -81,7 +81,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
         let fb = artFullBleed
         let tj = tallJpegURL
         return MusicContent(
-            id: "mus-\(artID)-\(LocalPlayer.stableHash(title + "|" + artist))",
+            id: "mus-\(LocalPlayer.stableHash(title + "|" + artist))",
             songTitle: title,
             artistName: artist,
             albumName: "",

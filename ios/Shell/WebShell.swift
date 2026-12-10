@@ -68,6 +68,7 @@ if (!window.NativeBridge) {
     // portada online/offline generaba dos hashes y duplicaba caches.
     musCoverBase: __musCoverBase,
     debugNowPlaying: function(){ return __cache.nowPlayingDebug || ''; },
+    debugRing: function(){ return __cache.debugRing || ''; },
     setMediaInfo: function(t, a, c, d, p, n, e){ var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {} call('setMediaInfo', [t, a, c, d, p, n, e, cb]); },
     clearMedia: function(){ call('clearMedia'); },
     prefetchCover: function(u){ call('prefetchCover', [u]); },
@@ -444,7 +445,13 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             }
         }
         player.onLocalState = { [weak self] s in self?.push(cacheKey: "localState", value: s) }
-        player.onDebug = { [weak self] s in self?.push(cacheKey: "nowPlayingDebug", value: s) }
+        player.onDebug = { [weak self] s in
+            guard let self else { return }
+            self.debugRing.append("[\(Date())] \(s)")
+            if self.debugRing.count > 300 { self.debugRing.removeFirst(self.debugRing.count - 300) }
+            self.push(cacheKey: "nowPlayingDebug", value: s)
+            self.push(cacheKey: "debugRing", value: self.debugRing.joined(separator: "\n"), force: true)
+        }
         player.onTallReady = { [weak self] hash in
             self?.webView?.evaluateJavaScript("window.__tallReady && window.__tallReady(\(jsQuote(hash)))", completionHandler: nil)
         }
@@ -519,6 +526,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var pendingEndedFile = ""
     private var pendingLocalError: (String, String)?
     private var shellTokens: [NSObjectProtocol] = []
+    private var debugRing: [String] = []
     private var lastRecoverAt: Date = .distantPast
     private var recoverAttempts = 0
     private var recoverScheduled = false

@@ -1117,6 +1117,49 @@ clips/tall v7 (calienta el equipo); no mezclar con la prueba de
 pausa offline. Respaldo previo sugerido por Claude:
 `mus-unsigned-9b25.ipa` (§22 quedó como anterior inmediata).
 
+## 24. Auto A/B ambiente + cadena offline + id estable (revisión Claude 4)
+
+Verificado en código: `layers()` elegía por el toggle de la app,
+sin score de costura; la cadena de primer plano SÍ existía
+(`__musWasLocal` sin guarda local, `recoverLocal` sin guarda,
+poll local con `stopLocalAudio` a los 10 s); el id del contenido
+incluía `artID` (`-wait`→`-ok`); el centro clásico ya iba por
+`handleRemoteCommand` desde §20 (su sospecha 1 ya estaba). Aplicado:
+
+- **Auto A/B por portada** (`resolvedFullBleed`): score de
+  estructura de costura (sd/dx sobre la miniatura); si >1 y el
+  recorte B es seguro (`smartCrop.useFull`), se resuelve B sin
+  costura; si no, manda la preferencia de la app. Memoizado por
+  hash; log `seamdec structure=… cropSeguro=… -> A/B` al panel.
+  **Ficheros por decisión resuelta** (v8: `_tall8a/b`, `_3x4v8a/b`);
+  barrido `artClipsV20`.
+- **`ambientTall`** (modo A nuevo): fondo 2D (aspect-fill 1/4 +
+  blur) + campo de costura (promedio 4% superior con motion blur
+  horizontal, opaco hasta la costura y suave hasta 0,55·banda) +
+  **máscara propia de la portada** (36 px, se disuelve ella: sin
+  reflejo superpuesto, sin tapar letras) + oscurecido adaptativo.
+  El fallback de B cuando el recorte no es seguro también usa
+  ambiente neutro. `extendedTall` queda como camino alternativo
+  no usado en `layers()` (se conserva para revertir si la matriz
+  lo pide).
+- **Offline primer plano**: `visibilitychange` no marca
+  `__musWasLocal` en local; `recoverLocal` retorna en local; el
+  poll en local pausa Spotify (`spotifyControl('pause')`) en vez
+  de `stopLocalAudio`, y solo si el tema de Spotify no es el
+  mismo que el local (`M.id`).
+- **Comandos**: el centro clásico ya pasaba por
+  `handleRemoteCommand` (§20); el id de contenido pasa a
+  `mus-<hash(título|artista)>` estable (fuera `-wait/-ok`).
+  El hueco post-fin ya no depende de `currentFile`: índice del
+  espejo (`mirrorIdxFile`) para next/prev nativos.
+- **Log de depuración**: anillo de 300 líneas con timestamp
+  (cmds con ruta, `pausa?` con reasonForWaitingToPlay, seamdec,
+  keep/web/primaria) visible en Dispositivos y copiable.
+
+**Matriz pedida**: las 5 de las capturas + Type Shit en A y B,
+con la línea `seamdec` del panel. Umbrales a calibrar con eso:
+Out of Time debería dar bajo; Adore You/palmeras alto.
+
 ## 14c. Auditoría online completa (5 agentes) y causa raíz: puente roto
 
 **Causa raíz confirmada por ejecución (Node sobre el shim real)**:

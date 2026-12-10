@@ -1960,7 +1960,7 @@ function pollPlayer(){
   if (localMode) {
     /* Si Spotify arranca en ESTE mus mientras suena un local, que el local se detenga solo (nada de doble audio) */
     spotifyApi('/me/player').then(function(r){
-      if (r.status === 200 && r.json && r.json.is_playing && r.json.device && r.json.device.id === localDeviceId && Date.now() - (window.__localEnteredAt || 0) > 10000) { stopLocalAudio(); pollSoon(); }
+      if (r.status === 200 && r.json && r.json.is_playing && r.json.device && r.json.device.id === localDeviceId && Date.now() - (window.__localEnteredAt || 0) > 10000 && !(r.json.item && M && M.id && r.json.item.id === M.id)) { spotifyControl('pause'); pollSoon(); }
     }).catch(function(){});
     schedulePoll(6000);
     return;
@@ -2038,6 +2038,7 @@ function noDeviceToast(){
 function waitReady(ms){ return new Promise(function(res){ var t0 = Date.now();
   (function wk(){ if (sdkReady && localDeviceId) return res(true); if (Date.now() - t0 > ms) return res(false); setTimeout(wk, 250); })(); }); }
 function recoverLocal(force){
+  if (localMode) return Promise.resolve(false);
   if (window.__recovering || !sdkPlayer || !isLogged()) return Promise.resolve(false);
   if (!force && spBackoffLeft('/me/player/devices', 'GET') > 0) return Promise.resolve(false);
   window.__recovering = true;
@@ -2888,7 +2889,7 @@ function cycleQuality(){
 }
 /* Modo de portada del Lock: "entera" (A: album completo con fade) o "full" (B: pantalla completa). */
 function artMode(){ try { return localStorage.getItem('sp_artmode') === 'full' ? 'full' : 'entera'; } catch (e) { return 'entera'; } }
-function tallSuffix(){ return artMode() === 'full' ? 'B7' : 'A7'; }
+function tallSuffix(){ return artMode() === 'full' ? '8b' : '8a'; }
 function musCoverBaseJS(c){ try { if (!c) return ''; var u = String(c); if (u.indexOf('/local/') >= 0) return decodeURIComponent(u.split('/local/').pop().split('?')[0].split('#')[0]); if (u.indexOf('musapp://') === 0) return u.split('/').pop(); return u; } catch (e) { return String(c || ''); } }
 function updateArtBtn(){ var b = $('homeArt'); if (b) b.textContent = 'Portada: ' + (artMode() === 'full' ? 'Completa' : 'Entera'); }
 function cycleArtMode(){
@@ -2954,7 +2955,7 @@ document.addEventListener('visibilitychange', function(){
        que corrija titulo/posicion hasta el siguiente fetch/publish nativo. */
     try { if (M && M.title && navigator.mediaSession && navigator.mediaSession.setPositionState) { var _du = (M.dur || 0) / 1000, _po = Math.max(0, now() / 1000); if (_du > 0) _po = Math.min(_po, _du); navigator.mediaSession.setPositionState({ duration: _du, playbackRate: M.playing ? 1 : 0, position: _po }); } } catch (e) {}
     try { pollPlayer(); } catch (e) {}
-    try { window.__musWasLocal = !!(localActive && M && M.playing); } catch (e) {}
+    try { window.__musWasLocal = !localMode && !!(localActive && M && M.playing); } catch (e) {}
     try { if (isLogged()) { var expH = +localStorage.getItem('sp_expires') || 0; if (expH && expH - Date.now() < 300000) spotifyToken(true).catch(function(){}); } } catch (e) {}
     try { reassertTopSession(); } catch (e) {}
     try { if (localMode && localFile && M) localStorage.setItem('sp_local_resume', JSON.stringify({ file: localFile, pos: Math.round(now()), playing: !!M.playing, at: Date.now() })); } catch (e) {}
@@ -4047,6 +4048,7 @@ async function renderDevices(){
   if (window.__musIOS) {
     diagLine('MediaSession web', (navigator.mediaSession && navigator.mediaSession.metadata && navigator.mediaSession.metadata.title) || '—');
     diagLine('Now Playing iOS', (window.NativeBridge && NativeBridge.debugNowPlaying) ? (NativeBridge.debugNowPlaying() || '—') : '—');
+    if (window.NativeBridge && NativeBridge.debugRing) { var ring = NativeBridge.debugRing(); if (ring) diagLine('Log depuración (cmds/pausas)', ring.split('\n').slice(-12).join(' · ')); }
   }
   diagLine('Gráficos', GPU ? GPU.slice(0, 44) : '—');
   diagLine('Modo visual', (document.documentElement.classList.contains('max') ? 'máximo' : (document.documentElement.classList.contains('rich') ? 'rico' : (document.documentElement.classList.contains('lite') ? 'ligero' : 'medio'))) + (qualityPref !== 'auto' ? ' (' + qualityPref + ')' : ''));

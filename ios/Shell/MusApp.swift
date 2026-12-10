@@ -58,14 +58,13 @@ struct MusApp: App {
             }
             UserDefaults.standard.set(true, forKey: "artClipsV18")
         }
-        // v7: deteccion saneada (puerta de retencion por ventana, suelo de saliency)
-        // y tall B7 (sin fijar recortes sin Vision); barrer tall B6/A6 y clips v6.
-        if !UserDefaults.standard.bool(forKey: "artClipsV19") {
+        // v7/v8: deteccion saneada + decision auto A/B (ambiente); barrer v6/v7.
+        if !UserDefaults.standard.bool(forKey: "artClipsV20") {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
-            for name in names where name.hasSuffix("_tallB6.jpg") || name.hasSuffix("_tallA6.jpg") || name.hasSuffix("_3x4v6a.mp4") || name.hasSuffix("_3x4v6b.mp4") || name.hasSuffix("_3x4v7a.mp4") || name.hasSuffix("_3x4v7b.mp4") || name.hasSuffix(".nv") {
+            for name in names where name.hasSuffix("_tallB6.jpg") || name.hasSuffix("_tallA6.jpg") || name.hasSuffix("_tallB7.jpg") || name.hasSuffix("_tallA7.jpg") || name.hasSuffix("_3x4v6a.mp4") || name.hasSuffix("_3x4v6b.mp4") || name.hasSuffix("_3x4v7a.mp4") || name.hasSuffix("_3x4v7b.mp4") || name.hasSuffix(".nv") {
                 try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
             }
-            UserDefaults.standard.set(true, forKey: "artClipsV19")
+            UserDefaults.standard.set(true, forKey: "artClipsV20")
         }
         // Barrer descargas interrumpidas (.part) de sesiones anteriores.
         if let names = try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path) {
