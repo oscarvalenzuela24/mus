@@ -2075,7 +2075,7 @@ Cambios estructurales adoptados del v12:
   del fondo aspect-fill torcido v11; frente nunca recortado (aspect-fit en
   fuentes ya verticales). Se mantiene nuestro fundido smoothstep largo y
   el oscurecido adaptativo (alphaT). Nombres `_tall12a/b`, `_3x4v12a/b`.
-- **Preview con ratio estricto**: la034preview 3:4 nunca devuelve la imagen
+- **Preview con ratio estricto**: la preview 3:4 nunca devuelve la imagen
   cuadrada original (JPEG tall verificado → primer fotograma → `fillPreview`
   con el ratio destino); la cerradura de background ya no deja la cuadrada.
 - Conservado de §31: texto en `.fast`, warm-up de Vision, guarda online
