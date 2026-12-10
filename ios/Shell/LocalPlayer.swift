@@ -1114,7 +1114,7 @@ final class LocalPlayer: NSObject {
                 let key = id as NSString
                 if let hit = Self.previewCache.object(forKey: key) { return hit }
                 let size = tall ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
-                if tall, let data = try? Data(contentsOf: MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hash))),
+                if tall, let data = try? Data(contentsOf: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_tall\(fb ? "B7" : "A7").jpg")),
                    let ui = UIImage(data: data) {
                     Self.previewCache.setObject(ui, forKey: key)
                     return ui
