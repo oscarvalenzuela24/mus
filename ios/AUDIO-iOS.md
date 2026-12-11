@@ -2857,3 +2857,47 @@ Verificación en dispositivo (§52): 4 arranques online seguidos <2 s sin
 parpadeo a pausa/minuto viejo (`ytm ok`, `stream-probe-403`→IOS/HLS si toca),
 play/pause con altavoz sin corte a los 2 s, y en Alexa elegir pista tras >1 min
 sin robo al iPhone ni rearme web (Lock 3:4 <1 s vía poke).
+
+## §53 — Cascada IOS/sonda/cooldown rota, watchdog por reloj real y descargas que se guardan y aparecen
+
+Sobre `78b5410` (§52). Auditoría sobre el código compilado exacto (paquete
+`mus-auditoria-stream-descargas.md`); 5 bugs encadenados verificados:
+
+- **Innertube**: fuera el cliente `IOS` (403 sin PO Token en directo y en
+  segmentos HLS); clientes `VISIONOS-101` (num 101, RealityDevice17,1,
+  visionOS 26.5), `VISIONOS-6` y dos `TVHTML5`, con cooldown por `key`.
+  `probePlayable` nuevo: sonda con cabecera `Range: bytes=0-1023` (respaldo
+  `?range=` solo si 400/403) y, para HLS, verificación de la playlist hija de
+  audio (`#EXTM3U` + hija 200/206) para descartar falsos 200 con segmentos
+  403. Cooldown solo por 403 explícito (nunca por timeout -1). `resolveAudio`
+  en 2 pasadas: audio directo verificable primero en todos los clientes; HLS
+  solo como respaldo ya verificado. `visitorData` con TTL 1800 s +
+  `invalidateVisitorData()`; `searchMusic` sin visitorData mezclado;
+  `musicItemEntry` con respaldo `playlistItemData.videoId`.
+- **Descargas**: `DownloadManager.download` verifica la URL (`verifyDirectURL:
+  true`, timeouts 20/45), tolerancia alineada a 35 s, reintento único ante
+  403/410 invalidando visitorData, y `onChanged()` **antes** de `done:` para
+  que JS lea la lista nueva. `search()` con timeouts 12/22 y log `yt-search-err`.
+- **LocalPlayer**: el `addPeriodicTimeObserver` deja de disparar con el player
+  parado; la salud se mueve a `checkPlayerTick(fromWallTimer:)` disparada
+  también por un `Timer` de reloj real de 0,5 s y por KVO `item.status`
+  (`observeItemStatus`, con desmuteo). Añade log `stream-item-failed http=`,
+  rescate `waiting-stall` a los 16 ticks y `stream-ready … mime=`.
+  `claimAudioSession` ya no traga errores ni marca `lastClaimAt` al fallar
+  (`audio-session-err` en debugRing).
+- **WebShell**: `onStatus` traza también `dl-ok`. Adaptación: el `push()`
+  actual **sí** cachea siempre `dl:`/`search:` y los replaya al volver (no
+  había descarte que revertir); se aplicó solo el tope de crecimiento de
+  `pendingCache` (>80 → poda `dl:`/`search:` hasta 60).
+- **index**: `refreshDownloads` ya no marca `__dlMetaHydrated` en frío
+  (hidrata por fichero con `__dlMetaChecked`); `hydrateDlMeta` re-renderiza
+  Descargas si restaura; `storeDlMeta` es async y espera al sidecar real
+  (la definición compilada era síncrona); `downloadAudioFor` espera
+  `storeDlMeta`, recupera del disco si el IPC se perdió al bloquear y
+  re-renderiza al acabar; `renderDownloads` ordena por `ord` y deja
+  «Descargado suelto» al final.
+
+Verificación en dispositivo (§53): streaming <3 s con `stream-ok
+VISIONOS-101 direct` (o 6/TVHTML5) + `stream-ready … mime=audio/mp4`;
+descarga de playlist con progreso visible y cabecera por playlist en orden;
+si algo rechaza, `stream-probe-fail`/`yt-playability`/`dl-err` dicen el HTTP.

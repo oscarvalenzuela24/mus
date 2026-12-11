@@ -100,6 +100,8 @@ final class LocalPlayer: NSObject {
 
     private let player = AVPlayer()
     private var timeObserver: Any?
+    private var stateWatchTimer: Timer?
+    private var itemStatusObs: NSKeyValueObservation?
     private var startedAt: Date?
     private var baseElapsed: TimeInterval = 0
     private var isPlayingNow = false
@@ -312,124 +314,15 @@ final class LocalPlayer: NSObject {
             session?.automaticallyPublishesNowPlayingInfo = false
         }
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] _ in
-            guard let self else { return }
-            if let item = self.player.currentItem {
-                if item.status == .failed, !self.failedNotified {
-                    self.failedNotified = true
-                    self.markPlaying(false)
-                    let failedFile = self.currentFile
-                    if failedFile.hasPrefix("stream:"), !self.currentStreamQuery.isEmpty {
-                        Innertube.invalidateStreamCache(query: self.currentStreamQuery)
-                    }
-                    if self.userWantsPlaying, self.retryCurrentStreamOnce(reason: "item-failed", failedFile: failedFile) {
-                        return
-                    }
-                    let errMsg = item.error?.localizedDescription ?? "no se pudo reproducir el archivo"
-                    var advanced = false
-                    if UIApplication.shared.applicationState != .active, !failedFile.isEmpty, self.errStreak < 3 {
-                        self.errStreak += 1
-                        if failedFile.hasPrefix("stream:"), !self.nextLocalList.isEmpty {
-                            self.nativeNext()
-                            advanced = true
-                        } else if !failedFile.hasPrefix("stream:") {
-                            self.publish()
-                            self.currentFile = ""
-                            self.readyNotified = false
-                            self.player.replaceCurrentItem(with: nil)
-                            self.advanceNativeIfNeeded(endedFile: failedFile)
-                            advanced = !self.currentFile.isEmpty
-                        }
-                    }
-                    if !advanced {
-                        self.endStreamTransition(stopKeepAlive: true)
-                        self.onError?(errMsg, failedFile)
-                    }
-                } else if item.status == .readyToPlay, !self.readyNotified {
-                    self.readyNotified = true
-                    self.streamAttachAt = nil
-                    self.streamRetryToken = ""
-                    self.errStreak = 0 // suena con progreso: la racha de errores se corta aquí
-                    if self.pendingStartMs > 0 {
-                        let seekMs = self.pendingStartMs
-                        self.pendingStartMs = 0
-                        self.seek(milliseconds: seekMs)
-                    }
-                    let d = self.durationSec
-                    self.onLocalState?("\(self.isPlayingNow)|\(Int(self.elapsedNow() * 1000))|\(Int(d * 1000))|\(self.currentFile)")
-                }
-            }
-            if self.readyNotified, !self.currentFile.isEmpty, !self.interruptionActive, let item = self.player.currentItem, item.status == .readyToPlay {
-                // Solo voltear con estados firmes: .waiting (buffering/seek) no es una pausa.
-                if self.player.timeControlStatus == .playing {
-                    if !self.isPlayingNow { self.markPlaying(true) }
-                    // Stream sonando de verdad: soltar bgTask/keepAlive UNA sola vez y reafirmar primacia.
-                    if self.currentFile.hasPrefix("stream:"), self.streamTransitionActive || self.streamBgTask != .invalid {
-                        self.endStreamTransition(stopKeepAlive: true)
-                        self.claimAudioSession(force: true)
-                        self.publish()
-                        self.requestPrimary27(force: true)
-                    }
-                    if self.currentFile.hasPrefix("stream:") {
-                        if self.primaryPromotedFile != self.currentFile {
-                            self.primaryPromotedFile = self.currentFile
-                            self.publish()
-                            self.requestPrimary27(force: true)
-                        }
-                    }
-                    let hNowP = self.artHash()
-                    if !hNowP.isEmpty, self.animPromotedHash != hNowP, self.existingTallClip(hash: hNowP) != nil {
-                        self.animPromotedHash = hNowP
-                        self.publish()
-                        self.requestPrimary27(force: true)
-                    }
-                    self.pausedTicks = 0
-                    self.waitingTicks = 0
-                } else if self.player.timeControlStatus == .paused {
-                    self.waitingTicks = 0
-                    if self.isPlayingNow {
-                        // Pausa NO pedida por el usuario (sistema): diagnosticar quien pauso.
-                        self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) reason=\(String(describing: self.player.reasonForWaitingToPlay)) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
-                        self.markPlaying(false)
-                    }
-                    // Rescate supervisado que CUENTA DE VERDAD: ticks .paused
-                    // consecutivos sin exigir isPlayingNow (ese flip dejaba el
-                    // contador en 1 para siempre). Nunca si el usuario pauso
-                    // (userWantsPlaying=false lo garantizan pause()/ruta/interrupcion).
-                    self.pausedTicks += 1
-                    if self.userWantsPlaying, self.pausedTicks >= 4, Date().timeIntervalSince(self.lastRescueAt) > 5 {
-                        self.lastRescueAt = Date()
-                        self.onDebug?("rescate play (pausedTicks=\(self.pausedTicks))")
-                        self.claimAudioSession(force: true)
-                        self.player.play()
-                        self.markPlaying(true)
-                    }
-                } else if self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate, self.userWantsPlaying, !self.currentFile.isEmpty {
-                    // .waiting eterno (sesion inactiva): claim forzado + play
-                    self.waitingTicks += 1
-                    if self.waitingTicks >= 8, Date().timeIntervalSince(self.lastRescueAt) > 5 {
-                        self.waitingTicks = 0
-                        self.lastRescueAt = Date()
-                        self.onDebug?("rescate waiting (sesion?)")
-                        self.claimAudioSession(force: true)
-                        self.player.play()
-                    }
-                }
-            }
-            if !self.readyNotified, !self.failedNotified, self.currentFile.hasPrefix("stream:"),
-               !self.isResolvingStream, self.userWantsPlaying, self.currentStreamLocalFile == nil,
-               let attachAt = self.streamAttachAt, Date().timeIntervalSince(attachAt) > 10.0 {
-                self.streamAttachAt = nil
-                let stalledFile = self.currentFile
-                if !self.retryCurrentStreamOnce(reason: "stall-10s", failedFile: stalledFile) {
-                    self.failedNotified = true
-                    self.markPlaying(false)
-                    self.endStreamTransition(stopKeepAlive: true)
-                    self.onError?("stream colgado al iniciar", stalledFile)
-                }
-            }
-            self.pushLocalState()
-            self.refreshElapsed()
+            self?.checkPlayerTick(fromWallTimer: false)
         }
+        // Timer de reloj real: addPeriodicTimeObserver deja de disparar con el player parado en 0:00.
+        let watch = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            guard let self, !self.currentFile.isEmpty else { return }
+            self.checkPlayerTick(fromWallTimer: true)
+        }
+        RunLoop.main.add(watch, forMode: .common)
+        stateWatchTimer = watch
         // El WKWebView publica su propia sesión ("Spotify Embedded Player") y puede
         // pisar la nuestra; republicar cada 2 s hace que MPNowPlayingInfoCenter
         // (con título/artista y arte animado) sea el último escritor.
@@ -678,6 +571,8 @@ final class LocalPlayer: NSObject {
         keepAliveOff?.cancel()
         connectPollWork?.cancel()
         connectPausedTimer?.cancel()
+        stateWatchTimer?.invalidate(); stateWatchTimer = nil
+        itemStatusObs?.invalidate(); itemStatusObs = nil
         remoteReassertWork?.cancel()
         publishTimer?.invalidate()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
@@ -693,6 +588,133 @@ final class LocalPlayer: NSObject {
     /// WebKit puede volver a agarrar la categoría, por eso se re-afirma (throttle 10 s)
     /// en cada publicación. NUNCA tocar `playbackState` por KVC: en dispositivo altera
     /// la elección de la app.
+    /// Tick de salud del player: lo disparan el periodic observer, el timer de
+    /// reloj real (incluso parado) y el KVO de item.status.
+    private func checkPlayerTick(fromWallTimer: Bool) {
+        if let item = self.player.currentItem {
+            if item.status == .failed, !self.failedNotified {
+                self.failedNotified = true
+                self.markPlaying(false)
+                let failedFile = self.currentFile
+                let errMsg = item.error?.localizedDescription ?? "no se pudo reproducir el archivo"
+                let httpCode = item.errorLog()?.events.last?.errorStatusCode ?? 0
+                self.onDebug?("stream-item-failed tok=\(failedFile) http=\(httpCode) err=\(errMsg)")
+                if failedFile.hasPrefix("stream:"), !self.currentStreamQuery.isEmpty {
+                    Innertube.invalidateStreamCache(query: self.currentStreamQuery)
+                }
+                if self.userWantsPlaying, self.retryCurrentStreamOnce(reason: "item-failed", failedFile: failedFile) {
+                    return
+                }
+                var advanced = false
+                if UIApplication.shared.applicationState != .active, !failedFile.isEmpty, self.errStreak < 3 {
+                    self.errStreak += 1
+                    if failedFile.hasPrefix("stream:"), !self.nextLocalList.isEmpty {
+                        self.nativeNext()
+                        advanced = true
+                    } else if !failedFile.hasPrefix("stream:") {
+                        self.publish()
+                        self.currentFile = ""
+                        self.readyNotified = false
+                        self.player.replaceCurrentItem(with: nil)
+                        self.advanceNativeIfNeeded(endedFile: failedFile)
+                        advanced = !self.currentFile.isEmpty
+                    }
+                }
+                if !advanced {
+                    self.endStreamTransition(stopKeepAlive: true)
+                    self.onError?(errMsg, failedFile)
+                }
+            } else if item.status == .readyToPlay, !self.readyNotified {
+                self.readyNotified = true
+                self.streamAttachAt = nil
+                self.streamRetryToken = ""
+                self.errStreak = 0
+                if self.pendingStartMs > 0 {
+                    let seekMs = self.pendingStartMs
+                    self.pendingStartMs = 0
+                    self.seek(milliseconds: seekMs)
+                }
+                let d = self.durationSec
+                self.onLocalState?("\(self.isPlayingNow)|\(Int(self.elapsedNow() * 1000))|\(Int(d * 1000))|\(self.currentFile)")
+            }
+        }
+        if self.readyNotified, !self.currentFile.isEmpty, !self.interruptionActive, let item = self.player.currentItem, item.status == .readyToPlay {
+            if self.player.timeControlStatus == .playing {
+                if !self.isPlayingNow { self.markPlaying(true) }
+                if self.currentFile.hasPrefix("stream:"), self.streamTransitionActive || self.streamBgTask != .invalid {
+                    self.endStreamTransition(stopKeepAlive: true)
+                    self.claimAudioSession(force: true)
+                    self.publish()
+                    self.requestPrimary27(force: true)
+                }
+                if self.currentFile.hasPrefix("stream:") {
+                    if self.primaryPromotedFile != self.currentFile {
+                        self.primaryPromotedFile = self.currentFile
+                        self.publish()
+                        self.requestPrimary27(force: true)
+                    }
+                }
+                let hNowP = self.artHash()
+                if !hNowP.isEmpty, self.animPromotedHash != hNowP, self.existingTallClip(hash: hNowP) != nil {
+                    self.animPromotedHash = hNowP
+                    self.publish()
+                    self.requestPrimary27(force: true)
+                }
+                self.pausedTicks = 0
+                self.waitingTicks = 0
+            } else if self.player.timeControlStatus == .paused {
+                self.waitingTicks = 0
+                if self.isPlayingNow {
+                    self.onDebug?("pausa? rate=\(self.player.rate) tcs=\(self.player.timeControlStatus.rawValue) reason=\(String(describing: self.player.reasonForWaitingToPlay)) want=\(self.userWantsPlaying) bg=\(UIApplication.shared.applicationState.rawValue) fichero=\(!self.currentFile.isEmpty)")
+                    self.markPlaying(false)
+                }
+                if fromWallTimer {
+                    self.pausedTicks += 1
+                    if self.userWantsPlaying, self.pausedTicks >= 4, Date().timeIntervalSince(self.lastRescueAt) > 5 {
+                        self.lastRescueAt = Date()
+                        self.onDebug?("rescate play (pausedTicks=\(self.pausedTicks))")
+                        self.claimAudioSession(force: true)
+                        self.player.play()
+                        self.markPlaying(true)
+                    }
+                }
+            } else if self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate, self.userWantsPlaying, !self.currentFile.isEmpty {
+                if fromWallTimer {
+                    self.waitingTicks += 1
+                    if self.waitingTicks == 8, Date().timeIntervalSince(self.lastRescueAt) > 5 {
+                        self.lastRescueAt = Date()
+                        self.onDebug?("rescate waiting (sesion?)")
+                        self.claimAudioSession(force: true)
+                        self.player.play()
+                    } else if self.waitingTicks >= 16, self.currentFile.hasPrefix("stream:"), self.currentStreamLocalFile == nil {
+                        self.waitingTicks = 0
+                        let stalledFile = self.currentFile
+                        if !self.retryCurrentStreamOnce(reason: "waiting-stall", failedFile: stalledFile) {
+                            self.failedNotified = true
+                            self.markPlaying(false)
+                            self.endStreamTransition(stopKeepAlive: true)
+                            self.onError?("stream detenido en buffering", stalledFile)
+                        }
+                    }
+                }
+            }
+        }
+        if !self.readyNotified, !self.failedNotified, self.currentFile.hasPrefix("stream:"),
+           !self.isResolvingStream, self.userWantsPlaying, self.currentStreamLocalFile == nil,
+           let attachAt = self.streamAttachAt, Date().timeIntervalSince(attachAt) > 10.0 {
+            self.streamAttachAt = nil
+            let stalledFile = self.currentFile
+            if !self.retryCurrentStreamOnce(reason: "stall-10s", failedFile: stalledFile) {
+                self.failedNotified = true
+                self.markPlaying(false)
+                self.endStreamTransition(stopKeepAlive: true)
+                self.onError?("stream colgado al iniciar", stalledFile)
+            }
+        }
+        self.pushLocalState()
+        self.refreshElapsed()
+    }
+
     private func claimAudioSession(force: Bool = false) {
         if !ownsNowPlaying27 && !title.isEmpty { return }
         if interruptionActive { return }
@@ -701,7 +723,9 @@ final class LocalPlayer: NSObject {
         let s = AVAudioSession.sharedInstance()
         let needsReconfig = s.category != .playback || (force && ownsNowPlaying27 && (s.mode != .default || !s.categoryOptions.isEmpty))
         if !needsReconfig {
-            do { try s.setActive(true); lastClaimAt = now } catch {}
+            do { try s.setActive(true); lastClaimAt = now } catch {
+                onDebug?("audio-session-err active: \(error.localizedDescription)")
+            }
             if ownsNowPlaying27 {
                 let classicOK: Bool = if #available(iOS 27.0, *) { npModel == nil } else { true }
                 if classicOK { session?.becomeActiveIfPossible(completion: nil) }
@@ -713,7 +737,7 @@ final class LocalPlayer: NSObject {
             try s.setActive(true)
             lastClaimAt = now
         } catch {
-            lastClaimAt = now
+            onDebug?("audio-session-err cat: \(error.localizedDescription)")
             return
         }
         if ownsNowPlaying27 {
@@ -765,6 +789,7 @@ final class LocalPlayer: NSObject {
         let item = AVPlayerItem(url: url)
         player.replaceCurrentItem(with: item)
         registerLocalItemObservers(item)
+        observeItemStatus(item)
         // El seek inicial NO se lanza aquí (el ítem aún no está .readyToPlay):
         // lo aplica el timeObserver al quedar listo (pendingStartMs).
         userWantsPlaying = true
@@ -880,6 +905,7 @@ final class LocalPlayer: NSObject {
             configureRemoteCommands()
             let item = AVPlayerItem(url: MusSchemeHandler.musDir.appendingPathComponent(safe))
             registerLocalItemObservers(item)
+            observeItemStatus(item)
             player.replaceCurrentItem(with: item)
             player.play()
             markPlaying(true)
@@ -973,6 +999,7 @@ final class LocalPlayer: NSObject {
                     item.preferredForwardBufferDuration = 15
                     self.player.automaticallyWaitsToMinimizeStalling = true
                     self.registerLocalItemObservers(item)
+                    self.observeItemStatus(item)
                     self.player.replaceCurrentItem(with: item)
                     self.streamAttachAt = Date()
                     if self.durationSec <= 0, track.lengthMs > 0 { self.durationSec = track.lengthMs / 1000.0 }
@@ -988,7 +1015,7 @@ final class LocalPlayer: NSObject {
                         self.markPlaying(false)
                         self.endStreamTransition(stopKeepAlive: true)
                     }
-                    self.onDebug?("stream-ready tok=\(token) want=\(self.userWantsPlaying)")
+                    self.onDebug?("stream-ready tok=\(token) mime=\(track.mime) want=\(self.userWantsPlaying)")
                     self.publish()
                 }
             } catch {
@@ -1281,6 +1308,15 @@ final class LocalPlayer: NSObject {
     /// Observers de fin/fallo de un item local. Se vuelve a registrar al
     /// restaurar el item tras mediaServicesWereLost (los observers viejos
     /// quedaban ligados al item descartado y el fin de pista se perdia).
+    private func observeItemStatus(_ item: AVPlayerItem) {
+        itemStatusObs?.invalidate()
+        itemStatusObs = item.observe(\.status, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { self?.checkPlayerTick(fromWallTimer: false) }
+        }
+        player.isMuted = false
+        player.volume = 1.0
+    }
+
     private func registerLocalItemObservers(_ item: AVPlayerItem) {
         // Fin de pista -> el JS avanza a la siguiente (advanceAfterLocalEnded).
         let endedToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
@@ -1563,6 +1599,7 @@ final class LocalPlayer: NSObject {
             streamTransitionActive = false
             setKeepAlive(false)
         }
+        itemStatusObs?.invalidate(); itemStatusObs = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         failedNotified = false

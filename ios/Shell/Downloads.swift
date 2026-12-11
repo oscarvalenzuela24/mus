@@ -68,9 +68,10 @@ final class DownloadManager {
     func search(query: String, id: Int) {
         searchQueue.addOperation { [weak self] in
             do {
-                let json = try Innertube.search(query)
+                let json = try Innertube.search(query, timeoutSec: 12, deadlineSec: 22)
                 self?.onSearchResult?(id, json)
             } catch {
+                Innertube.debugLog?("yt-search-err \(error.localizedDescription)")
                 self?.onSearchResult?(id, "[]")
             }
         }
@@ -101,27 +102,48 @@ final class DownloadManager {
             }
             self?.onStatus?(id, "working")
             var outURL: URL?
+            let cancelCheck: () -> Bool = { [weak self] in self?.isCancelled(id: id, gen: cancelGen) == true }
             do {
-                let t = try Innertube.resolveAudio(videoId: videoId, shouldCancel: { [weak self] in self?.isCancelled(id: id, gen: cancelGen) == true })
-                guard !t.mime.contains("webm") else { throw NSError(domain: "mus", code: -3, userInfo: [NSLocalizedDescriptionKey: "audio solo WebM (no playable en iOS)"]) }
-                if expectedMs > 0, t.lengthMs > 0, abs(t.lengthMs - expectedMs) > 20_000 {
-                    throw NSError(domain: "mus", code: -4, userInfo: [NSLocalizedDescriptionKey: "duración no coincide con Spotify (\(Int(t.lengthMs / 1000))s vs \(Int(expectedMs / 1000))s)"])
+                var downloadedOut: URL?
+                var lastErr: Error?
+                for dlAttempt in 0..<2 {
+                    if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
+                    let t = try Innertube.resolveAudio(videoId: videoId, allowHLS: false, verifyDirectURL: true, timeoutSec: 20, deadlineSec: 45, shouldCancel: cancelCheck)
+                    guard !t.mime.contains("webm") else { throw NSError(domain: "mus", code: -3, userInfo: [NSLocalizedDescriptionKey: "audio solo WebM (no playable en iOS)"]) }
+                    // Alineado con el tope de 30 s de resolveVideoIds (+5 s de margen por intro/outro).
+                    if expectedMs > 0, t.lengthMs > 0, abs(t.lengthMs - expectedMs) > 35_000 {
+                        throw NSError(domain: "mus", code: -4, userInfo: [NSLocalizedDescriptionKey: "duración no coincide con Spotify (\(Int(t.lengthMs / 1000))s vs \(Int(expectedMs / 1000))s)"])
+                    }
+                    let out = MusSchemeHandler.musDir.appendingPathComponent(base + Innertube.ext(t.mime))
+                    let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + Innertube.ext(t.mime))
+                    outURL = part
+                    do {
+                        try Innertube.download(t, to: part, shouldCancel: cancelCheck)
+                        let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                        guard partSize > 0 else { throw NSError(domain: "mus", code: -5, userInfo: [NSLocalizedDescriptionKey: "descarga vacía"]) }
+                        if FileManager.default.fileExists(atPath: out.path) {
+                            _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
+                        } else {
+                            try FileManager.default.moveItem(at: part, to: out)
+                        }
+                        downloadedOut = out
+                        break
+                    } catch {
+                        if let p = outURL { try? FileManager.default.removeItem(at: p) }
+                        lastErr = error
+                        let msg = (error as NSError).localizedDescription
+                        if dlAttempt == 0, !cancelCheck(), (msg.contains("HTTP 403") || msg.contains("HTTP 410")) {
+                            Innertube.invalidateVisitorData()
+                            continue
+                        }
+                        throw error
+                    }
                 }
-                let out = MusSchemeHandler.musDir.appendingPathComponent(base + Innertube.ext(t.mime))
-                let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + Innertube.ext(t.mime))
-                outURL = part
-                try Innertube.download(t, to: part, shouldCancel: { [weak self] in self?.isCancelled(id: id, gen: cancelGen) == true })
-                let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
-                guard partSize > 0 else { throw NSError(domain: "mus", code: -5, userInfo: [NSLocalizedDescriptionKey: "descarga vacía"]) }
-                if FileManager.default.fileExists(atPath: out.path) {
-                    _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
-                } else {
-                    try FileManager.default.moveItem(at: part, to: out)
-                }
-                self?.onStatus?(id, "done:" + out.lastPathComponent)
+                guard let out = downloadedOut else { throw lastErr ?? NSError(domain: "mus", code: -6, userInfo: [NSLocalizedDescriptionKey: "descarga fallida"]) }
+                // Actualizar el caché de archivos ANTES de avisar done: (FIFO en main garantiza downloadsCache al día).
                 self?.onChanged?()
+                self?.onStatus?(id, "done:" + out.lastPathComponent)
             } catch {
-                // No dejar parciales corruptos en la biblioteca: se borra el fichero.
                 if let outURL { try? FileManager.default.removeItem(at: outURL) }
                 let msg = (error as NSError).localizedDescription
                 self?.onStatus?(id, "error:" + msg)
@@ -136,9 +158,18 @@ enum Innertube {
     static var debugLog: ((String) -> Void)?
     private static let webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
     private static var visitorDataCache: String?
+    private static var visitorDataAt: Date = .distantPast
     private static let visitorLock = NSLock()
 
+    static func invalidateVisitorData() {
+        visitorLock.lock()
+        visitorDataCache = nil
+        visitorDataAt = .distantPast
+        visitorLock.unlock()
+    }
+
     struct Cfg {
+        let key: String
         let num: Int
         let fields: [String: String]
         let nameV, versionV, uaV: String
@@ -156,17 +187,22 @@ enum Innertube {
     private static var clientCooldownUntil: [String: Date] = [:]
     private static let clientLock = NSLock()
 
+    // IOS (num 5) retirado: Google bloquea sus URLs directas y segmentos HLS con HTTP 403 sin PO Token.
     private static let clients: [Cfg] = [
-        Cfg(num: 6,
+        Cfg(key: "VISIONOS-101", num: 101,
+            fields: ["deviceMake": "Apple", "deviceModel": "RealityDevice17,1", "osName": "visionOS", "osVersion": "26.5.23O471"],
+            nameV: "VISIONOS", versionV: "1.02",
+            uaV: "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.5 Safari/605.1.15", originV: nil),
+        Cfg(key: "VISIONOS-6", num: 6,
             fields: ["deviceMake": "Apple", "deviceModel": "Apple Vision Pro", "osName": "visionOS", "osVersion": "2.0", "platform": "MOBILE"],
             nameV: "VISIONOS", versionV: "1.02",
             uaV: "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 18_0 like Mac OS X;)", originV: nil),
-        Cfg(num: 5,
-            fields: ["deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "platform": "MOBILE"],
-            nameV: "IOS", versionV: "20.10.4",
-            uaV: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", originV: nil),
-        // ANDROID_VR 1.65.10 retirado: sirve ~1 min y luego HTTP 403 (verificado oct-nov 2026).
-        Cfg(num: 7,
+        Cfg(key: "TVHTML5-SAM", num: 7,
+            fields: ["deviceMake": "Samsung", "deviceModel": "UKS9800", "platform": "TV"],
+            nameV: "TVHTML5", versionV: "5.20220918",
+            uaV: "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+            originV: "https://www.youtube.com"),
+        Cfg(key: "TVHTML5-7", num: 7,
             fields: ["deviceMake": "Samsung", "deviceModel": "SMART.TV", "osName": "Tizen", "osVersion": "4.0", "platform": "TV"],
             nameV: "TVHTML5", versionV: "7.20260707.07.00",
             uaV: "Mozilla/5.0(SMART-TV; Linux; Tizen 4.0.0.2) AppleWebkit/605.1.15 (KHTML, like Gecko) SamsungBrowser/9.2 TV Safari/605.1.15",
@@ -178,20 +214,20 @@ enum Innertube {
         clientLock.lock()
         let cd = clientCooldownUntil
         clientLock.unlock()
-        let healthy = clients.filter { (cd[$0.nameV] ?? .distantPast) <= now }
-        let cooled = clients.filter { (cd[$0.nameV] ?? .distantPast) > now }
+        let healthy = clients.filter { (cd[$0.key] ?? .distantPast) <= now }
+        let cooled = clients.filter { (cd[$0.key] ?? .distantPast) > now }
         return healthy + cooled
     }
 
-    private static func markClientCooldown(_ name: String, seconds: TimeInterval = 600) {
+    private static func markClientCooldown(_ key: String, seconds: TimeInterval = 300) {
         clientLock.lock()
-        clientCooldownUntil[name] = Date().addingTimeInterval(seconds)
+        clientCooldownUntil[key] = Date().addingTimeInterval(seconds)
         clientLock.unlock()
     }
 
-    private static func clearClientCooldown(_ name: String) {
+    private static func clearClientCooldown(_ key: String) {
         clientLock.lock()
-        clientCooldownUntil.removeValue(forKey: name)
+        clientCooldownUntil.removeValue(forKey: key)
         clientLock.unlock()
     }
 
@@ -244,17 +280,24 @@ enum Innertube {
 
     // MARK: visitorData
 
-    static func ensureVisitorData(shouldCancel: (() -> Bool)? = nil) throws -> String {
+    static func ensureVisitorData(timeoutSec: TimeInterval = 12, deadlineSec: TimeInterval = 22, shouldCancel: (() -> Bool)? = nil) throws -> String {
+        let now = Date()
         visitorLock.lock()
-        if let v = visitorDataCache { visitorLock.unlock(); return v }
+        if let v = visitorDataCache, now.timeIntervalSince(visitorDataAt) < 1800 {
+            visitorLock.unlock()
+            return v
+        }
         visitorLock.unlock()
-        let body = try httpGet("https://www.youtube.com/sw.js_data", ["User-Agent": webUA], shouldCancel: shouldCancel)
+        let body = try httpGet("https://www.youtube.com/sw.js_data", ["User-Agent": webUA], timeoutSec: timeoutSec, deadlineSec: deadlineSec, shouldCancel: shouldCancel)
         guard let s = body.firstIndex(where: { $0 == "{" || $0 == "[" }) else { throw err("sw.js_data sin JSON") }
         let jsonText = String(body[s...])
         guard let data = jsonText.data(using: .utf8),
               let root = try? JSONSerialization.jsonObject(with: data) else { throw err("sw.js_data ilegible") }
         guard let vd = findVisitorData(root) else { throw err("visitorData no encontrado en sw.js_data") }
-        visitorLock.lock(); visitorDataCache = vd; visitorLock.unlock()
+        visitorLock.lock()
+        visitorDataCache = vd
+        visitorDataAt = Date()
+        visitorLock.unlock()
         return vd
     }
 
@@ -302,7 +345,7 @@ enum Innertube {
             debugLog?("ytm fallback: \(error.localizedDescription)")
         }
         if shouldCancel?() == true { throw err("cancelled") }
-        let vd = try ensureVisitorData(shouldCancel: shouldCancel)
+        let vd = try ensureVisitorData(timeoutSec: min(timeoutSec, 12), deadlineSec: min(deadlineSec, 20), shouldCancel: shouldCancel)
         // Respaldo WEB primero (devuelve videoRenderer consistente); VISIONOS solo si WEB devuelve vacío.
         let webBody: [String: Any] = [
             "context": ["client": ["clientName": "WEB", "clientVersion": "2.20260707.01.00", "hl": "en", "gl": "US", "visitorData": vd]],
@@ -342,8 +385,8 @@ enum Innertube {
     /// Búsqueda de canciones en YouTube Music (WEB_REMIX + params Songs).
     /// Mismo formato de salida que la búsqueda general: [{id,title,author,durationSec}].
     private static func searchMusic(_ query: String, timeoutSec: TimeInterval = 30, deadlineSec: TimeInterval = 105, shouldCancel: (() -> Bool)? = nil) throws -> String {
-        let vd = try? ensureVisitorData(shouldCancel: shouldCancel)
-        var clientObj: [String: Any] = [
+        // WEB_REMIX sin mezclar visitorData de www.youtube.com (evita 400/vacíos en music.youtube.com).
+        let clientObj: [String: Any] = [
             "clientName": "WEB_REMIX",
             "clientVersion": "1.20260707.01.00",
             "platform": "DESKTOP",
@@ -351,13 +394,12 @@ enum Innertube {
             "hl": "en",
             "gl": "US",
         ]
-        if let vd { clientObj["visitorData"] = vd }
         let body: [String: Any] = [
             "context": ["client": clientObj],
             "query": query,
             "params": "EgWKAQIIAw==",
         ]
-        var hdrs = [
+        let hdrs = [
             "Content-Type": "application/json",
             "User-Agent": webUA,
             "Origin": "https://music.youtube.com",
@@ -365,7 +407,6 @@ enum Innertube {
             "X-YouTube-Client-Name": "67",
             "X-YouTube-Client-Version": "1.20260707.01.00",
         ]
-        if let vd { hdrs["X-Goog-Visitor-Id"] = vd }
         let resp = try httpPost("https://music.youtube.com/youtubei/v1/search?key=\(apiKey)&prettyPrint=false", body, hdrs, timeoutSec: timeoutSec, deadlineSec: deadlineSec, shouldCancel: shouldCancel)
         guard let data = resp.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw err("ytm ilegible") }
@@ -396,10 +437,10 @@ enum Innertube {
               let col0 = flex[0]["musicResponsiveListItemFlexColumnRenderer"] as? [String: Any],
               let runs0 = (col0["text"] as? [String: Any])?["runs"] as? [[String: Any]],
               let firstRun = runs0.first,
-              let title = firstRun["text"] as? String,
-              let nav = firstRun["navigationEndpoint"] as? [String: Any],
-              let watch = nav["watchEndpoint"] as? [String: Any],
-              let vid = watch["videoId"] as? String, !vid.isEmpty else { return nil }
+              let title = firstRun["text"] as? String else { return nil }
+        let navVid = ((firstRun["navigationEndpoint"] as? [String: Any])?["watchEndpoint"] as? [String: Any])?["videoId"] as? String
+        let plVid = (item["playlistItemData"] as? [String: Any])?["videoId"] as? String
+        guard let vid = (navVid?.isEmpty == false ? navVid : plVid), !vid.isEmpty else { return nil }
         var authorParts: [String] = []
         var durSec = 0
         if flex.count >= 2,
@@ -505,33 +546,83 @@ enum Innertube {
         return Date(timeIntervalSince1970: exp)
     }
 
-    /// Sonda ultracorta (~2 bytes via query range=0-1, o manifest HLS) para detectar HTTP 403 antes de entregar/cachear a AVPlayer.
-    private static func probePlayable(_ track: AudioTrack, isHLS: Bool, shouldCancel: (() -> Bool)?) -> Bool {
-        let probeURL: URL? = isHLS ? URL(string: track.url) : urlWithQueryRange(track.url, start: 0, end: 1)
-        guard let url = probeURL else { return false }
+    private static func syncProbeRequest(_ url: URL, headers: [String: String], rangeHeader: String? = nil, shouldCancel: (() -> Bool)?) -> (Int, Data) {
         var req = URLRequest(url: url, timeoutInterval: 6)
         req.httpMethod = "GET"
-        for (k, v) in track.headers { req.setValue(v, forHTTPHeaderField: k) }
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        if let rangeHeader { req.setValue(rangeHeader, forHTTPHeaderField: "Range") }
         var statusCode = -1
+        var body = Data()
         let sem = DispatchSemaphore(value: 0)
-        let task = URLSession.shared.dataTask(with: req) { _, resp, err in
-            if err == nil { statusCode = (resp as? HTTPURLResponse)?.statusCode ?? -1 }
+        let task = URLSession.shared.dataTask(with: req) { data, resp, err in
+            if err == nil {
+                statusCode = (resp as? HTTPURLResponse)?.statusCode ?? -1
+                body = data ?? Data()
+            }
             sem.signal()
         }
         task.resume()
         let deadline = Date().addingTimeInterval(7)
         while true {
-            if shouldCancel?() == true { task.cancel(); return false }
+            if shouldCancel?() == true { task.cancel(); return (-2, Data()) }
             if sem.wait(timeout: .now() + 0.1) == .success { break }
-            if Date() > deadline { task.cancel(); return false }
+            if Date() > deadline { task.cancel(); return (-1, Data()) }
         }
-        return statusCode == 200 || statusCode == 206
+        return (statusCode, body)
+    }
+
+    private static func firstChildPlaylistURL(inM3U8 text: String) -> URL? {
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if line.hasPrefix("#EXT-X-MEDIA"), line.contains("TYPE=AUDIO"),
+               let r = line.range(of: #"URI="([^"]+)""#, options: .regularExpression) {
+                let quoted = String(line[r]).dropFirst(5).dropLast(1)
+                if let u = URL(string: String(quoted)) { return u }
+            }
+        }
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty, !line.hasPrefix("#"), line.hasPrefix("http"), let u = URL(string: line) {
+                return u
+            }
+        }
+        return nil
+    }
+
+    /// Sonda real compatible con AVPlayer e Innertube.download:
+    /// - Audio directo: primero cabecera HTTP Range: bytes=0-1023; si 400/403, respalda con ?range=0-1023.
+    /// - HLS: comprueba #EXTM3U y también sondea la playlist hija de audio (descarta falsos 200 con segmentos 403).
+    private static func probePlayable(_ track: AudioTrack, isHLS: Bool, shouldCancel: (() -> Bool)?) -> (ok: Bool, code: Int) {
+        if isHLS {
+            guard let url = URL(string: track.url) else { return (false, -1) }
+            let (code, data) = syncProbeRequest(url, headers: track.headers, shouldCancel: shouldCancel)
+            guard code == 200, let txt = String(data: data, encoding: .utf8), txt.contains("#EXTM3U") else {
+                return (false, code)
+            }
+            if let child = firstChildPlaylistURL(inM3U8: txt) {
+                let (c2, _) = syncProbeRequest(child, headers: track.headers, shouldCancel: shouldCancel)
+                return (c2 == 200 || c2 == 206, c2)
+            }
+            return (true, code)
+        }
+        guard let directURL = URL(string: track.url) else { return (false, -1) }
+        let (code1, _) = syncProbeRequest(directURL, headers: track.headers, rangeHeader: "bytes=0-1023", shouldCancel: shouldCancel)
+        if code1 == 200 || code1 == 206 { return (true, code1) }
+        if code1 == -2 { return (false, -2) }
+        if (code1 == 400 || code1 == 403), let qURL = urlWithQueryRange(track.url, start: 0, end: 1023) {
+            let (code2, _) = syncProbeRequest(qURL, headers: track.headers, shouldCancel: shouldCancel)
+            return (code2 == 200 || code2 == 206, code2)
+        }
+        return (false, code1)
     }
 
     static func resolveAudio(videoId: String, allowHLS: Bool = false, verifyDirectURL: Bool = false, timeoutSec: TimeInterval = 30, deadlineSec: TimeInterval = 105, shouldCancel: (() -> Bool)? = nil) throws -> AudioTrack {
         var lastError: Error?
         for attempt in 0..<2 {
-            let vd = try ensureVisitorData(shouldCancel: shouldCancel)
+            let vd = try ensureVisitorData(timeoutSec: min(timeoutSec, 12), deadlineSec: min(deadlineSec, 20), shouldCancel: shouldCancel)
+            var hlsFallbacks: [(key: String, track: AudioTrack)] = []
+
+            // Pasada 1: buscar audio directo mp4/m4a verificable en todos los clientes.
             for c in orderedClients() {
                 if shouldCancel?() == true { throw err("cancelled") }
                 do {
@@ -549,8 +640,9 @@ enum Innertube {
                     let status = ps?["status"] as? String ?? ""
                     if status != "OK" {
                         let reason = ps?["reason"] as? String ?? ""
-                        lastError = err("\(c.nameV): \(status) \(reason)")
-                        if status == "LOGIN_REQUIRED" { markClientCooldown(c.nameV, seconds: 600) }
+                        lastError = err("\(c.key): \(status) \(reason)")
+                        debugLog?("yt-playability \(c.key) \(status)")
+                        if status == "LOGIN_REQUIRED" { markClientCooldown(c.key, seconds: 600) }
                         continue
                     }
                     let sd = d["streamingData"] as? [String: Any]
@@ -558,6 +650,11 @@ enum Innertube {
                     let fmts = sd?["adaptiveFormats"] as? [[String: Any]] ?? []
                     var h = ["User-Agent": c.uaV]
                     if let origin = c.originV { h["Origin"] = origin; h["Referer"] = origin + "/" }
+
+                    if allowHLS, let hlsURL = sd?["hlsManifestUrl"] as? String, !hlsURL.isEmpty {
+                        let lenMs = parseDurationMs([:], videoDetails: details)
+                        hlsFallbacks.append((c.key, AudioTrack(url: hlsURL, mime: "application/vnd.apple.mpegurl", bitrate: 128_000, headers: h, lengthMs: lenMs)))
+                    }
 
                     var best: (track: AudioTrack, isDefault: Bool, isDRC: Bool)?
                     for f in fmts {
@@ -580,33 +677,43 @@ enum Innertube {
                     }
 
                     if let chosen = best?.track {
-                        if !verifyDirectURL || probePlayable(chosen, isHLS: false, shouldCancel: shouldCancel) {
-                            clearClientCooldown(c.nameV)
+                        if !verifyDirectURL {
+                            clearClientCooldown(c.key)
                             return chosen
                         }
-                        debugLog?("stream-probe-403 \(c.nameV)")
-                        lastError = err("\(c.nameV): audio directo rechazado (403)")
-                        markClientCooldown(c.nameV, seconds: 300)
-                    }
-
-                    if allowHLS, let hlsURL = sd?["hlsManifestUrl"] as? String, !hlsURL.isEmpty {
-                        let lenMs = parseDurationMs([:], videoDetails: details)
-                        let hlsTrack = AudioTrack(url: hlsURL, mime: "application/vnd.apple.mpegurl", bitrate: 128_000, headers: h, lengthMs: lenMs)
-                        if !verifyDirectURL || probePlayable(hlsTrack, isHLS: true, shouldCancel: shouldCancel) {
-                            clearClientCooldown(c.nameV)
-                            debugLog?("stream-hls-ok \(c.nameV)")
-                            return hlsTrack
+                        let probe = probePlayable(chosen, isHLS: false, shouldCancel: shouldCancel)
+                        if probe.ok {
+                            clearClientCooldown(c.key)
+                            debugLog?("stream-ok \(c.key) direct")
+                            return chosen
                         }
-                        lastError = err("\(c.nameV): HLS rechazado")
-                    } else if best == nil {
-                        lastError = err("\(c.nameV): sin URLs de audio directas")
+                        debugLog?("stream-probe-fail \(c.key) code=\(probe.code)")
+                        lastError = err("\(c.key): audio directo rechazado (HTTP \(probe.code))")
+                        // Solo enfriar cliente por rechazo explícito 403 (nunca por timeout de red -1).
+                        if probe.code == 403 { markClientCooldown(c.key, seconds: 300) }
+                    } else {
+                        lastError = err("\(c.key): sin URLs de audio directas")
                     }
                 } catch {
                     if shouldCancel?() == true { throw error }
                     lastError = error
                 }
             }
-            if attempt == 0 { visitorLock.lock(); visitorDataCache = nil; visitorLock.unlock() }
+
+            // Pasada 2: solo si ningún cliente dio audio directo usable, probar HLS verificando playlist hija.
+            if allowHLS {
+                for cand in hlsFallbacks {
+                    if shouldCancel?() == true { throw err("cancelled") }
+                    let probe = probePlayable(cand.track, isHLS: true, shouldCancel: shouldCancel)
+                    if probe.ok {
+                        debugLog?("stream-hls-ok \(cand.key)")
+                        return cand.track
+                    }
+                    debugLog?("stream-hls-fail \(cand.key) code=\(probe.code)")
+                }
+            }
+
+            if attempt == 0 { invalidateVisitorData() }
         }
         throw lastError ?? err("ningún cliente Innertube respondió")
     }

@@ -525,8 +525,9 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         }
         downloader.onStatus = { [weak self] id, status in
             guard let self else { return }
-            if status.hasPrefix("error:") {
-                self.debugRing.append("[\(Date())] dl-err \(status)")
+            if status.hasPrefix("error:") || status.hasPrefix("done:") {
+                let tag = status.hasPrefix("done:") ? "dl-ok" : "dl-err"
+                self.debugRing.append("[\(Date())] \(tag) \(status)")
                 if self.debugRing.count > 300 { self.debugRing.removeFirst(self.debugRing.count - 300) }
                 self.flushDebugRing(force: false)
             }
@@ -628,6 +629,13 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             guard let self else { return }
             // Sin cambios no hay que despertar al WebContent (localState/debug se empujaban 0,5-2 s sin parar).
             if !force, self.pendingCache[cacheKey] == value { return }
+            if self.pendingCache.count > 80 {
+                let stale = self.pendingCache.keys.filter { $0.hasPrefix("dl:") || $0.hasPrefix("search:") }
+                for k in stale {
+                    self.pendingCache.removeValue(forKey: k)
+                    if self.pendingCache.count <= 60 { break }
+                }
+            }
             self.pendingCache[cacheKey] = value
             // Bloqueado: guardar sin despertar WKWebView en offline/nativo ni telemetría pasiva.
             if UIApplication.shared.applicationState != .active {

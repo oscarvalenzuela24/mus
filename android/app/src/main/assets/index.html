@@ -3883,27 +3883,44 @@ async function downloadLyricsFor(tracks){
 let downloadsCache = [], localAudio = null, localFile = '';
 function refreshDownloads(){
   try { downloadsCache = JSON.parse(NativeBridge.listDownloads() || '[]'); } catch (e) { downloadsCache = []; }
-  if (!window.__dlMetaHydrated) { window.__dlMetaHydrated = true; try { hydrateDlMeta(); } catch (e) {} }
+  if (downloadsCache.length) {
+    var checked = window.__dlMetaChecked || {};
+    var needsHydrate = downloadsCache.some(function(f){ return f && f.name && !dlMetaOf(f.name) && !checked[f.name]; });
+    if (needsHydrate && !window.__dlMetaHydrating) { try { hydrateDlMeta(); } catch (e) {} }
+  }
   return downloadsCache;
 }
 async function hydrateDlMeta(){
-  /* El sidecar .dlmeta.json sobrevive a la purga de localStorage: restaurar lo que falte (§45). */
-  refreshDownloads();
-  var missing = downloadsCache.filter(function(f){ return f && f.name && !dlMetaOf(f.name); });
-  if (!missing.length) return;
-  var restored = 0;
-  for (var hi = 0; hi < missing.length; hi += 6) {
-    var slice = missing.slice(hi, hi + 6);
-    await Promise.all(slice.map(async function(f){
-      try {
-        var r = await fetch(ORIGIN + '/local/' + encodeURIComponent(f.name + '.dlmeta.json'));
-        if (!r.ok) return;
-        var m = await r.json();
-        if (m && (m.title || m.spid)) { try { localStorage.setItem('dlmeta:' + f.name, JSON.stringify(m)); restored++; } catch (e) {} }
-      } catch (e) {}
-    }));
+  if (window.__dlMetaHydrating) return;
+  window.__dlMetaHydrating = true;
+  window.__dlMetaChecked = window.__dlMetaChecked || {};
+  try {
+    var list = [];
+    try { list = JSON.parse(NativeBridge.listDownloads() || '[]'); } catch (e) {}
+    downloadsCache = list;
+    var missing = list.filter(function(f){ return f && f.name && !dlMetaOf(f.name) && !window.__dlMetaChecked[f.name]; });
+    if (!missing.length) return;
+    var restored = 0;
+    for (var hi = 0; hi < missing.length; hi += 6) {
+      var slice = missing.slice(hi, hi + 6);
+      await Promise.all(slice.map(async function(f){
+        window.__dlMetaChecked[f.name] = 1;
+        try {
+          var r = await fetch(ORIGIN + '/local/' + encodeURIComponent(f.name + '.dlmeta.json'));
+          if (!r.ok) return;
+          var m = await r.json();
+          if (m && (m.title || m.spid || m.pl)) {
+            try { localStorage.setItem('dlmeta:' + f.name, JSON.stringify(m)); restored++; } catch (e) {}
+          }
+        } catch (e) {}
+      }));
+    }
+    if (restored > 0 && panelOpen && panelTab === 'lib' && $('panelTitle') && $('panelTitle').textContent === 'Descargado en este equipo') {
+      renderDownloads();
+    }
+  } finally {
+    window.__dlMetaHydrating = false;
   }
-  if (restored > 0) refreshDownloads();
 }
 function sanitizeFileBase(s){
   var out = String(s || 'cancion').replace(/[/\\:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim();
@@ -3985,10 +4002,9 @@ async function resolveVideoIds(track){
   return out.slice(0, 3);
 }
 async function resolveVideoId(track){ var vids = await resolveVideoIds(track); return vids.length ? vids[0] : null; }
-function storeDlMeta(fname, t, coverOverride, plName, ord){
+async function storeDlMeta(fname, t, coverOverride, plName, ord){
   var meta = { cover: coverOverride || (pickImg(t.album && t.album.images, 300)), dur: t.duration_ms || 0, spid: t.id || '', title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), pl: plName || '', ord: (typeof ord === 'number' ? ord : undefined) };
   try { localStorage.setItem('dlmeta:' + fname, JSON.stringify(meta)); } catch (e) {
-    /* Cuota llena (lrc: acumuladas): purgar letras viejas y reintentar para no perder el meta (§43). */
     try {
       var lrcKeys2 = [];
       for (var li2 = 0; li2 < localStorage.length; li2++) { var lk2 = localStorage.key(li2); if (lk2 && lk2.indexOf('lrc:') === 0) lrcKeys2.push(lk2); }
@@ -3996,8 +4012,14 @@ function storeDlMeta(fname, t, coverOverride, plName, ord){
       localStorage.setItem('dlmeta:' + fname, JSON.stringify(meta));
     } catch (e2) {}
   }
-  /* Sidecar en disco: sobrevive a la purga de localStorage de WKWebView. */
-  try { if (window.NativeBridge && NativeBridge.saveFile) NativeBridge.saveFile(fname + '.dlmeta.json', utf8ToBase64(JSON.stringify(meta))); } catch (e) {}
+  if (window.__dlMetaChecked) delete window.__dlMetaChecked[fname];
+  /* Sidecar en disco: await para garantizar escritura antes de avanzar/cerrar. */
+  try {
+    if (window.NativeBridge && NativeBridge.saveFile) {
+      return !!(await NativeBridge.saveFile(fname + '.dlmeta.json', utf8ToBase64(JSON.stringify(meta))));
+    }
+  } catch (e) {}
+  return false;
 }
 async function saveCoverForTrack(t, base){
   var url = pickImg(t.album && t.album.images, 640);
@@ -4023,43 +4045,65 @@ async function downloadAudioFor(tracks, groupName){
   if (window.__dlRunning) { toast('Ya hay una descarga en curso…', 3000, true); return; }
   window.__dlRunning = true;
   try {
-  refreshDownloads();
-  var known = {};
-  downloadsCache.forEach(function(f){ known[f.name.replace(/\.[^.]+$/, '')] = f.name; });
-  var ok = 0, fail = 0, done = 0, firstFail = '', lyricsOk = 0;
-  for (var i = 0; i < tracks.length; i++) {
-    var t = tracks[i];
-    if (!t || !t.name) continue;
-    var artist = (t.artists || []).map(function(a){ return a.name; }).join(', ');
-    var base = sanitizeFileBase(artist + ' - ' + t.name);
-    if (await ensureLyricsCached(t) === 'new') lyricsOk++;
-    if (t.album && t.album.images && t.album.images[0]) { var im2 = new Image(); im2.src = t.album.images[0].url; }
-    if (known[base]) { var cf0 = await saveCoverForTrack(t, base); storeDlMeta(known[base], t, cf0 ? ORIGIN + '/local/' + encodeURIComponent(cf0) : '', groupName, i); done++; continue; }
-    if (panelOpen && panelTab === 'lib') setPanelNote('Buscando en YouTube ' + (i + 1) + '/' + tracks.length + ': ' + t.name);
-    var vids = await resolveVideoIds(t);
-    if (!vids.length) { fail++; done++; continue; }
-    var doneName = '', lastSt = '';
-    for (var vi = 0; vi < vids.length && !doneName; vi++) {
-      var id = NativeBridge.ytDownload(vids[vi], base, t.duration_ms || 0);
-      var deadline = Date.now() + 240000, st = '';
-      while (Date.now() < deadline) {
-        await new Promise(function(res){ setTimeout(res, 800); });
-        try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
-        if (st.indexOf('done:') === 0 || st.indexOf('error:') === 0) break;
+    refreshDownloads();
+    var known = {};
+    downloadsCache.forEach(function(f){ known[f.name.replace(/\.[^.]+$/, '')] = f.name; });
+    var ok = 0, fail = 0, done = 0, firstFail = '', lyricsOk = 0;
+    for (var i = 0; i < tracks.length; i++) {
+      var t = tracks[i];
+      if (!t || !t.name) continue;
+      var artist = (t.artists || []).map(function(a){ return a.name; }).join(', ');
+      var base = sanitizeFileBase(artist + ' - ' + t.name);
+      if (await ensureLyricsCached(t) === 'new') lyricsOk++;
+      if (t.album && t.album.images && t.album.images[0]) { var im2 = new Image(); im2.src = t.album.images[0].url; }
+      if (known[base]) {
+        var cf0 = await saveCoverForTrack(t, base);
+        await storeDlMeta(known[base], t, cf0 ? ORIGIN + '/local/' + encodeURIComponent(cf0) : '', groupName, i);
+        ok++; done++; continue;
       }
-      if (st.indexOf('done:') !== 0 && st.indexOf('error:') !== 0) { try { if (window.NativeBridge && NativeBridge.ytCancel) NativeBridge.ytCancel(id); } catch (e) {} } /* timeout: que no siga escribiendo el .part (§45) */
-      lastSt = st;
-      if (st.indexOf('done:') === 0) doneName = st.slice(5);
+      if (panelOpen) setPanelNote('Buscando en YouTube ' + (i + 1) + '/' + tracks.length + ': ' + t.name);
+      var vids = await resolveVideoIds(t);
+      if (!vids.length) { fail++; done++; if (!firstFail) firstFail = 'sin resultados en YouTube'; continue; }
+      var doneName = '', lastSt = '';
+      for (var vi = 0; vi < vids.length && !doneName; vi++) {
+        var id = NativeBridge.ytDownload(vids[vi], base, t.duration_ms || 0);
+        var deadline = Date.now() + 240000, st = '';
+        while (Date.now() < deadline) {
+          await new Promise(function(res){ setTimeout(res, 800); });
+          try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
+          if (st.indexOf('done:') === 0 || st.indexOf('error:') === 0) break;
+        }
+        if (st.indexOf('done:') !== 0 && st.indexOf('error:') !== 0) {
+          try { if (window.NativeBridge && NativeBridge.ytCancel) NativeBridge.ytCancel(id); } catch (e) {}
+          /* Si terminó en disco justo antes/después de bloquear pantalla, recuperarlo del listado real. */
+          refreshDownloads();
+          var diskHit = downloadsCache.find(function(f){ return f && f.name && f.name.replace(/\.[^.]+$/, '') === base; });
+          if (diskHit) st = 'done:' + diskHit.name;
+        }
+        lastSt = st;
+        if (st.indexOf('done:') === 0) doneName = st.slice(5);
+      }
+      if (doneName) {
+        ok++;
+        known[doneName.replace(/\.[^.]+$/, '')] = doneName;
+        var cf1 = await saveCoverForTrack(t, base);
+        await storeDlMeta(doneName, t, cf1 ? ORIGIN + '/local/' + encodeURIComponent(cf1) : '', groupName, i);
+      } else {
+        fail++;
+        if (!firstFail) firstFail = lastSt.replace(/^error:/, '') || 'timeout';
+        console.log('ytDownload fail', t.name, lastSt);
+      }
+      done++;
+      if (panelOpen) setPanelNote('Descargando audio ' + done + '/' + tracks.length + ' · ' + ok + ' listo' + (fail ? ' · ' + fail + ' sin resolver' : ''));
+      await new Promise(function(res){ setTimeout(res, 150); });
     }
-    if (doneName) { ok++; known[doneName.replace(/\.[^.]+$/, '')] = doneName; var cf1 = await saveCoverForTrack(t, base); storeDlMeta(doneName, t, cf1 ? ORIGIN + '/local/' + encodeURIComponent(cf1) : '', groupName, i); }
-    else { fail++; if (!firstFail) firstFail = lastSt.replace(/^error:/, ''); console.log('ytDownload fail', t.name, lastSt); }
-    done++;
-    if (panelOpen && panelTab === 'lib') setPanelNote('Descargando audio ' + done + '/' + tracks.length + ' · ' + ok + ' listo' + (fail ? ' · ' + fail + ' sin resolver' : ''));
-    await new Promise(function(res){ setTimeout(res, 150); });
-  }
-  refreshDownloads();
-  if (panelOpen) if (panelOpen && panelTab === 'lib') setPanelNote(fail > 0 && ok === 0 ? 'Error: ' + firstFail.slice(0, 160) : '');
-  toast(ok === 0 && fail > 0 ? 'Sin descargar: ' + firstFail.slice(0, 130) : 'Descargado todo: ' + ok + ' audios nuevos' + (lyricsOk ? ', ' + lyricsOk + ' letras nuevas' : '') + (fail ? ', ' + fail + ' sin resolver' : '') + ' (de ' + tracks.length + ')', 5000, fail > 0 && ok === 0);
+    refreshDownloads();
+    if (panelOpen && panelTab === 'lib' && $('panelTitle') && $('panelTitle').textContent === 'Descargado en este equipo') {
+      renderDownloads();
+    } else if (panelOpen) {
+      setPanelNote(fail > 0 && ok === 0 ? 'Error: ' + firstFail.slice(0, 160) : '');
+    }
+    toast(ok === 0 && fail > 0 ? 'Sin descargar: ' + firstFail.slice(0, 130) : 'Descargado: ' + ok + ' audios' + (lyricsOk ? ', ' + lyricsOk + ' letras nuevas' : '') + (fail ? ', ' + fail + ' sin resolver' : '') + ' (de ' + tracks.length + ')', 5000, fail > 0 && ok === 0);
   } finally { window.__dlRunning = false; }
 }
 function refreshLocalBadges(){
@@ -4355,7 +4399,18 @@ async function renderDownloads(){
     if (!dlGroups[g]) { dlGroups[g] = []; dlOrder.push(g); }
     dlGroups[g].push(f);
   });
+  dlOrder.sort(function(a, b){
+    if (a === 'Descargado suelto') return 1;
+    if (b === 'Descargado suelto') return -1;
+    return a.localeCompare(b);
+  });
   dlOrder.forEach(function(g){
+    dlGroups[g].sort(function(a, b){
+      var ma = dlMetaOf(a.name), mb = dlMetaOf(b.name);
+      var oa = (ma && typeof ma.ord === 'number') ? ma.ord : 1e9;
+      var ob = (mb && typeof mb.ord === 'number') ? mb.ord : 1e9;
+      return oa !== ob ? oa - ob : a.name.localeCompare(b.name);
+    });
     var gfiles = dlGroups[g];
     var gtot = 0; gfiles.forEach(function(f){ gtot += f.size || 0; });
     var gh = document.createElement('div'); gh.className = 'plgroup';
