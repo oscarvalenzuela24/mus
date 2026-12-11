@@ -13,12 +13,36 @@ import Vision
 // ni cambios de brillo, decisión de producto): el primer fotograma es el
 // lienzo y el bucle no salta. Se genera una vez por portada y se cachea:
 //   art-<hash>_1x1v3.mp4   (720x720, zoom suave histórico)
-//   art-<hash>_3x4v12a/b.mp4 (720x960, canvas ambiental / recorte seguro)
+//   art-<hash>_3x4v13a/b.mp4 (720x960, canvas ambiental / recorte seguro)
 
 enum ArtworkMode { case square, tall }
 
 enum ArtworkComposer {
     static let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    private static let ditherTile: CGImage? = {
+        let n = 128
+        var bytes = [UInt8](repeating: 0, count: n * n)
+        var seed: UInt32 = 0x9E3779B9
+        for i in 0..<bytes.count {
+            seed = seed &* 1664525 &+ 1013904223
+            bytes[i] = UInt8(((seed >> 24) & 1) + ((seed >> 25) & 1)) // 0,1,2 (25/50/25 %)
+        }
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(width: n, height: n, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: n,
+                       space: CGColorSpaceCreateDeviceGray(),
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+    }()
+
+    private static func addBandDither(_ ctx: CGContext, rect: CGRect) {
+        guard let tile = ditherTile, rect.width > 0, rect.height > 0 else { return }
+        ctx.saveGState()
+        ctx.clip(to: rect)
+        ctx.setBlendMode(.plusLighter)
+        ctx.draw(tile, in: CGRect(x: rect.minX, y: rect.minY, width: 128, height: 128), byTiling: true)
+        ctx.restoreGState()
+    }
     static let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
     struct Layers { let cover: CGImage; let ext: CGImage; let extSoft: CGImage?; let fullBleed: Bool; let anchorX: CGFloat; let anchorY: CGFloat; let zoomFactor: CGFloat }
@@ -97,7 +121,7 @@ enum ArtworkComposer {
             let sc = 2048 / longest
             size = CGSize(width: (size.width * sc).rounded(), height: (size.height * sc).rounded())
         }
-        return UIGraphicsImageRenderer(size: size, format: f).image { ctx in ctx.cgContext.interpolationQuality = .high; image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage
+        return UIGraphicsImageRenderer(size: size, format: f).image { ctx in ctx.cgContext.interpolationQuality = .high; image.draw(in: CGRect(origin: .zero, size: size)) }.cgImage.map { ArtworkHybridV12.trimmedContent($0) }
     }
 
     /// Decisión v12 única y automática por portada: hay crop 3:4 solo si la
@@ -445,6 +469,8 @@ enum ArtworkComposer {
                 ctx.restoreGState()
             }
         }
+        let ditherY = max(0, seamY - 12)
+        addBandDither(ctx, rect: CGRect(x: 0, y: CGFloat(ditherY), width: CGFloat(W), height: CGFloat(H - ditherY)))
         guard let img = ctx.makeImage() else { return nil }
         return (img, nil)
     }
@@ -523,18 +549,18 @@ enum ArtworkVideoMaker {
         if let cg0 = ArtworkComposer.normalizedForDecision(image) {
             resolved = ArtworkComposer.resolvedFullBleed(cg: cg0, preferFull: fullBleed)
         } else { resolved = fullBleed }
-        let tallURL = dir.appendingPathComponent("art-\(hash)_3x4v12\(resolved ? "b" : "a").mp4")
-        let tallJpegURL = dir.appendingPathComponent("art-\(hash)_tall12\(resolved ? "b" : "a").jpg")
+        let tallURL = dir.appendingPathComponent("art-\(hash)_3x4v13\(resolved ? "b" : "a").mp4")
+        let tallJpegURL = dir.appendingPathComponent("art-\(hash)_tall13\(resolved ? "b" : "a").jpg")
         let tallOk = render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: resolved,
                             allowBackground: allowBackground, out: tallURL, jpegOut: tallJpegURL)
         if tallOk {
-            let nvMarker = dir.appendingPathComponent("art-\(hash)_3x4v12a.nv")
+            let nvMarker = dir.appendingPathComponent("art-\(hash)_3x4v13a.nv")
             if !resolved && (bgEntry || ArtworkComposer.isBackgrounded) {
                 try? Data().write(to: nvMarker) // _a provisional sin Vision: reevaluar al despertar (§44)
             } else {
                 try? FileManager.default.removeItem(at: nvMarker)
                 if resolved {
-                    try? FileManager.default.removeItem(at: dir.appendingPathComponent("art-\(hash)_3x4v12a.mp4"))
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent("art-\(hash)_3x4v13a.mp4"))
                 }
             }
             onTallDone?()

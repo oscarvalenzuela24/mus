@@ -2665,3 +2665,50 @@ del Lock online/offline repetidos con el guardián ya mudo, Aleatorio de
 playlist en streaming, y cola visible en local. Si Gemini entrega el
 archivo completo parcheado, se reconcilia contra esta §47 antes de
 sustituir nada.
+
+## §48 — Modo Connect Nativo (Alexa con 3:4 y Lock instantáneo) + Smart Crop v13
+
+Base `a0eac8f` (§47) + árbol v13 sin commitear hasta este punto. Dos auditorías
+externas (Capa 1 JS + Capa 2 Swift) verificadas contra el repo y adaptadas a
+§44–§47 (sin repetir lo ya presente):
+
+- **Origen `remoteConnect` en Swift (`LocalPlayer`)**: `connectActive` +
+  `ownsNowPlaying27` (fichero local/stream **o** Connect). `claimAudioSession`
+  no toca la sesión web con Connect pero reclama `becomeActive` clásico solo
+  sin `npModel`; `publish()` sincroniza el modelo 27 con Connect y publica
+  también por el centro clásico; `requestPrimary27`/`refreshElapsed`/
+  `scheduleRemoteReassert` tratan Connect como fuente nativa.
+- **Poller nativo**: burst tras entrar/comandar (450 ms → 3,6 s), poll al fin
+  de pista, cola N+1/N+2 precargada (`fetchConnectQueue`), token por puente
+  `setSpotifyAuth` con refresco a demanda (`onNeedSpotifyToken`), descarte de
+  fotos anteriores a un comando (`connectCommandSeq`), 401/429 con backoff,
+  3×204 = fin de Connect, y cesión limpia si la reproducción vuelve al SDK
+  local (`movedLocal`). Payload crudo a JS vía `JSONSerialization` (el
+  paquete lo intercalaba sin escapar y rompía `JSON.parse`).
+- **Keepalive silencioso solo mientras Alexa suena** (`keepAlivePlayer` en
+  `.playback`, ya pre-arrancado); en pausa, ventana de cortesía de 120 s.
+  Interrupciones, quitarse los AirPods y `mediaServices` **nunca** pausan a
+  Alexa: solo ceden/recuperan el looper. `setMediaInfo` ignorado en Connect;
+  `clearMedia` conserva la tarjeta en background; `stop()` no mata el
+  estado Connect cuando JS transfiere fuera.
+- **Capa 1 JS**: estado Connect canónico (`enterConnectNative`/`exitConnectNative`/
+  `__connectNativeState`); `pollPlayer` entrega el mando a Swift al detectar
+  dispositivo externo y programa el poll al fin de pista; `expectTrack` ya no
+  secuestra Alexa a YouTube a los 2,5 s (bug extra del auditor), igual que
+  `isExternalConnectActive()` ya no exige `localDeviceId` (bug extra en frío);
+  `recoverLocal`/`on404` enjaulados; `devIdSnap` nunca apunta al teléfono si
+  manda un externo; `spotifyControl` rutea el transporte directo a Swift,
+  errores REST ≥300 visibles y sin ciclar `keepalive.wav` al pausar;
+  foreground sincroniza foto+token sin despertar el guardián web. Enlaces de
+  salida: `enterLocalMode`/`enterStreamMode`/DJ/`transferLocal` salen de
+  Connect limpio; `logoutSpotify` sale con tarjeta limpia.
+- **Smart Crop v13** (árbol previo, mismo commit): motor Hybrid v13 local
+  (márgenes Vision, `trimmedContent` en `normalized`, dither anti-banding) y
+  sufijos `tall13`/`3x4v13` en Shell; `disco manda` invalida v12.
+
+Pendiente en dispositivo: transferir online→Alexa (Lock 3:4, `connect-enter`,
+`framework27 file=conn:... tall=true`), bloqueo >2 min con cambio de tema por
+voz, transporte desde el Lock bloqueado (`connect-cmd ... -> 204/200` sin
+404 ni secuestro), llamada/Reel o AirPods fuera sin pausar Alexa, vuelta a
+«esta pantalla»/offline sin residuos, y STARBOY con `reason=` de v13 tras
+«Regenerar portadas».

@@ -74,6 +74,14 @@ if (!window.NativeBridge) {
     debugRing: function(){ return __cache.debugRing || ''; },
     setMediaInfo: function(t, a, c, d, p, n, e){ var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {} call('setMediaInfo', [t, a, c, d, p, n, e, cb]); },
     clearMedia: function(){ call('clearMedia'); },
+    setSpotifyAuth: function(t, e){ call('setSpotifyAuth', [t || '', e || 0]); },
+    enterConnectMode: function(did, dname, t, a, c, d, p, n, tid, lid){
+      var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {}
+      call('enterConnectMode', [did || '', dname || '', t || '', a || '', c || '', d || 0, p || 0, n ? 1 : 0, tid || '', cb, lid || '']);
+    },
+    exitConnectMode: function(clr){ call('exitConnectMode', [clr ? 1 : 0]); },
+    connectCommand: function(cmd){ call('connectCommand', [cmd || '']); },
+    connectState: function(){ return __cache.connectState || ''; },
     prefetchCover: function(u){ call('prefetchCover', [u]); },
     prepareArtwork: function(u){ call('prepareArtwork', [u]); },
     haptic: function(){ call('haptic'); },
@@ -491,6 +499,23 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 self.webView?.evaluateJavaScript("window.__tallReady && window.__tallReady(\(jsQuote(hash)))", completionHandler: nil)
             }
         }
+        player.onConnectState = { [weak self] json in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.push(cacheKey: "connectState", value: json)
+                guard UIApplication.shared.applicationState == .active else { return }
+                self.webView?.evaluateJavaScript("window.__connectNativeState && window.__connectNativeState(\(jsQuote(json)))", completionHandler: nil)
+            }
+        }
+        player.onNeedSpotifyToken = { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.webView?.evaluateJavaScript(
+                    "if (window.spotifyToken) { spotifyToken(true).then(function(t){ if (t && window.NativeBridge && NativeBridge.setSpotifyAuth) NativeBridge.setSpotifyAuth(t, +localStorage.getItem('sp_expires') || 0); }).catch(function(){}); }",
+                    completionHandler: nil
+                )
+            }
+        }
         downloader.onStatus = { [weak self] id, status in
             guard let self else { return }
             if status.hasPrefix("error:") {
@@ -599,7 +624,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             self.pendingCache[cacheKey] = value
             // Bloqueado: guardar sin despertar WKWebView en offline/nativo ni telemetría pasiva.
             if UIApplication.shared.applicationState != .active {
-                let passive = (cacheKey == "nowPlayingDebug" || cacheKey == "debugRing" || cacheKey == "lowPower" || cacheKey == "downloads")
+                let passive = (cacheKey == "nowPlayingDebug" || cacheKey == "debugRing" || cacheKey == "lowPower" || cacheKey == "downloads" || cacheKey == "connectState")
                 if passive || self.player.isOfflineNativeActive || (cacheKey == "localState" && self.player.isNativeActive) {
                     return
                 }
@@ -860,6 +885,22 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             player.setMediaInfo(title: s(0), artist: s(1), cover: s(2),
                                 durationMs: n(3), posMs: n(5), playing: n(4) > 0, coverBase: s(7).isEmpty ? nil : s(7))
         case "clearMedia": player.clearMedia()
+        case "setSpotifyAuth":
+            player.setSpotifyAuth(token: s(0), expiresAtMs: n(1))
+        case "enterConnectMode":
+            webReassertWork?.cancel(); webReassertWork = nil
+            pendingMediaCmds.removeAll()
+            player.enterConnectMode(
+                deviceId: s(0), deviceName: s(1),
+                title: s(2), artist: s(3), cover: s(4),
+                durationMs: n(5), posMs: n(6), playing: n(7) > 0,
+                trackId: s(8), coverBase: s(9).isEmpty ? nil : s(9),
+                localSdkDeviceId: s(10)
+            )
+        case "exitConnectMode":
+            player.exitConnectMode(clearCard: n(0) > 0)
+        case "connectCommand":
+            player.handleRemoteCommand(s(0))
         case "prefetchCover": player.prefetchCover(urlString: s(0))
         case "prepareArtwork": player.prepareArtwork(cover: s(0))
         case "haptic": UIImpactFeedbackGenerator(style: .light).impactOccurred()

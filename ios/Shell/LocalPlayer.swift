@@ -21,6 +21,8 @@ final class LocalPlayer: NSObject {
     var onEnded: ((String) -> Void)?
     var onError: ((String, String) -> Void)?
     var onTallReady: ((String) -> Void)?
+    var onConnectState: ((String) -> Void)?
+    var onNeedSpotifyToken: (() -> Void)?
     private var wasPlayingBeforeInterruption = false
     private var interruptionActive = false
     private var mediaResetSnapSec: TimeInterval?
@@ -30,7 +32,37 @@ final class LocalPlayer: NSObject {
     private var readyNotified = false
     private var publishTimer: Timer?
     private var currentFile = "" { didSet { streamStateLock.lock(); _streamToken = currentFile; streamStateLock.unlock() } }
-    var isNativeActive: Bool { !currentFile.isEmpty }
+    private var connectActive = false
+    private var connectDeviceId = ""
+    private var connectDeviceName = ""
+    private var connectLocalSdkDeviceId = ""
+    private var connectTrackId = ""
+    private var connectAccessToken = ""
+    private var connectTokenExpiresAt: Date = .distantPast
+    private var connectPollWork: DispatchWorkItem?
+    private var connectPausedTimer: DispatchWorkItem?
+    private var connectCommandSeq: Int = 0
+    private var connectPollInFlight = false
+    private var connectBurstRemaining: [TimeInterval] = []
+    private var connectBurstPreTrackId = ""
+    private var connectBurstPrePlaying: Bool?
+    private var connectLastQueueTrackId = ""
+    private var connectLastQueueAt: Date = .distantPast
+    private var connectEmptyPolls = 0
+    private var connectBackoffUntil: Date = .distantPast
+    private var connectTokenRefreshRequestedAt: Date = .distantPast
+    private var connectLastCmdAt: Date = .distantPast
+    private lazy var connectSession: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 12
+        cfg.waitsForConnectivity = false
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: cfg)
+    }()
+    private var ownsNowPlaying27: Bool { !currentFile.isEmpty || connectActive }
+    var isConnectActive: Bool { connectActive }
+    var isNativeActive: Bool { !currentFile.isEmpty || connectActive }
     var isOfflineNativeActive: Bool { !currentFile.isEmpty && !currentFile.hasPrefix("stream:") }
     private var currentStreamURL: URL?
     private var currentStreamQuery = ""
@@ -165,7 +197,7 @@ final class LocalPlayer: NSObject {
     /// RESUELTA (Smart Crop v12 automático por portada). v12 rehecha
     /// todo (ventana conjunta + canvas de geometría única). Si un sitio queda con el nombre
     /// viejo, falla en silencio (caché servida para siempre).
-    func tallJpegName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_tall12\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").jpg" }
+    func tallJpegName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_tall13\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").jpg" }
     /// Decision resuelta para la portada actual (una por portada: se cachea
     /// por hash+preferencia; sin esto, cada publish repetía la miniatura
     /// de decisión hasta 10 veces por tick).
@@ -178,8 +210,8 @@ final class LocalPlayer: NSObject {
         // si el _b de esta portada existe, los nombres _a serian los erroneos.
         if !h.isEmpty {
             let dir = MusSchemeHandler.musDir
-            if FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_3x4v12b.mp4").path)
-                || FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_tall12b.jpg").path) {
+            if FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_3x4v13b.mp4").path)
+                || FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_tall13b.jpg").path) {
                 return true
             }
         }
@@ -217,7 +249,7 @@ final class LocalPlayer: NSObject {
                 guard self.artHash() == hash else { return }
                 let hadNV = self.tallClipNeedsVision(hash)
                 if hadNV && !val {
-                    try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v12a.nv"))
+                    try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v13a.nv"))
                 }
                 if prev?.hash != hash || prev?.value != val || (hadNV && val) {
                     if #available(iOS 26.0, *) {
@@ -393,9 +425,16 @@ final class LocalPlayer: NSObject {
         // (con título/artista y arte animado) sea el último escritor.
         let publishT = Timer(timeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self else { return }
-            if self.webPlaying && UIApplication.shared.applicationState != .active {
+            if (self.webPlaying || (self.connectActive && self.isPlayingNow)) && !self.interruptionActive && UIApplication.shared.applicationState != .active {
                 self.ensureKeepAlivePlayer()
-                if self.keepAlivePlayer?.timeControlStatus != .playing { self.setKeepAlive(true) }
+                if self.connectActive {
+                    if self.keepAlivePlayer?.timeControlStatus != .playing {
+                        self.claimAudioSession(force: true)
+                        self.keepAlivePlayer?.play()
+                    }
+                } else if self.keepAlivePlayer?.timeControlStatus != .playing {
+                    self.setKeepAlive(true)
+                }
             }
             let isActive = UIApplication.shared.applicationState == .active
             if self.artworkImage != nil, !ArtworkComposer.isBackgrounded { self.ensureAnimatedClips() }
@@ -412,11 +451,22 @@ final class LocalPlayer: NSObject {
             // categoria/sesion compartida con WebKit en este momento (la pausa).
             self.publish()
             self.requestPrimary27(force: !(self.primaryConfirmed && self.lastPrimaryTitle == self.title))
-            if self.webPlaying { self.ensureKeepAlivePlayer(); self.setKeepAlive(true) }
+            if self.connectActive && self.isPlayingNow {
+                self.ensureConnectKeepAlive(playing: true)
+            } else if self.webPlaying {
+                self.ensureKeepAlivePlayer(); self.setKeepAlive(true)
+            }
         }
         centerTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             ArtworkComposer.setBackgrounded(true)
+            if self.connectActive {
+                if self.isPlayingNow {
+                    self.ensureConnectKeepAlive(playing: true)
+                    self.scheduleConnectPoll(delay: min(4.5, max(1.0, self.remainingConnectSec() + 0.85)))
+                }
+                return
+            }
             if !self.webPlaying && self.currentFile.isEmpty && self.title.isEmpty { self.keepAlivePlayer?.pause(); return } // sin audio web ni local: no quedarse en segundo plano en silencio (con titulo web, webPlaying puede ir aun sin poner: NO matar el guardian en la carrera del bloqueo)
             if !self.currentFile.isEmpty && !self.streamTransitionActive && !self.isPlayingNow { return } // nativo pausado: sin keepAlive (el proceso duerme; §41)
             self.ensureKeepAlivePlayer()
@@ -446,6 +496,10 @@ final class LocalPlayer: NSObject {
             } else if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
                 self.player.play()
             }
+            if self.connectActive {
+                if self.isPlayingNow { self.ensureConnectKeepAlive(playing: true) }
+                self.scheduleConnectPoll(delay: 0.25)
+            }
             self.pushLocalState()
             self.requestPrimary27(force: !(self.primaryConfirmed && self.lastPrimaryTitle == self.title))
             self.publish()
@@ -456,6 +510,10 @@ final class LocalPlayer: NSObject {
             guard let self else { return }
             if self.artworkImage != nil { self.ensureAnimatedClips() }
             self.preheatNeighborsInForeground()
+            if self.connectActive {
+                if self.isPlayingNow { self.ensureConnectKeepAlive(playing: true) }
+                self.scheduleConnectPoll(delay: 0.3)
+            }
             guard !self.title.isEmpty else { return }
             self.requestPrimary27(force: !(self.primaryConfirmed && self.lastPrimaryTitle == self.title))
             if self.webPlaying { self.setKeepAlive(true) }
@@ -467,6 +525,20 @@ final class LocalPlayer: NSObject {
             guard let info = note.userInfo,
                   let typeRaw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+            if self.connectActive {
+                if type == .began {
+                    self.interruptionActive = true
+                    self.keepAlivePlayer?.pause()
+                } else if type == .ended {
+                    self.interruptionActive = false
+                    if self.isPlayingNow {
+                        self.ensureConnectKeepAlive(playing: true)
+                        self.requestPrimary27(force: true)
+                    }
+                    self.scheduleConnectPoll(delay: 0.5)
+                }
+                return
+            }
             if type == .began {
                 if !self.interruptionActive {
                     self.wasPlayingBeforeInterruption = self.currentFile.isEmpty ? self.webPlaying : self.isPlayingNow
@@ -506,6 +578,7 @@ final class LocalPlayer: NSObject {
                   let reasonRaw = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw),
                   reason == .oldDeviceUnavailable else { return }
+            if self.connectActive { return }
             self.userWantsPlaying = false // auriculares fuera: no reanudar al desbloquear
             if self.currentFile.isEmpty {
                 if self.webPlaying || self.keepAliveActive { self.onMediaCommand?("pause"); self.markPlaying(false); self.setKeepAlive(false) }
@@ -515,6 +588,11 @@ final class LocalPlayer: NSObject {
         }
         observe(AVAudioSession.mediaServicesWereLostNotification) { [weak self] _ in
             guard let self else { return }
+            if self.connectActive {
+                self.keepAlivePlayer = nil; self.keepAliveLooper = nil
+                if self.isPlayingNow { self.ensureConnectKeepAlive(playing: true) }
+                return
+            }
             if !self.currentFile.isEmpty {
                 self.mediaResetSnapSec = self.elapsedNow()
                 self.mediaResetWasPlaying = self.isPlayingNow || self.userWantsPlaying
@@ -527,6 +605,17 @@ final class LocalPlayer: NSObject {
         }
         observe(AVAudioSession.mediaServicesWereResetNotification) { [weak self] _ in
             guard let self else { return }
+            if self.connectActive {
+                self.lastClaimAt = .distantPast
+                self.interruptionActive = false
+                self.keepAlivePlayer = nil; self.keepAliveLooper = nil
+                if self.isPlayingNow {
+                    self.ensureConnectKeepAlive(playing: true)
+                    self.requestPrimary27(force: true)
+                }
+                self.scheduleConnectPoll(delay: 0.5)
+                return
+            }
             if !self.currentFile.isEmpty {
                 self.lastClaimAt = .distantPast
                 self.interruptionActive = false
@@ -577,6 +666,8 @@ final class LocalPlayer: NSObject {
         for token in centerTokens { NotificationCenter.default.removeObserver(token) }
         for token in localItemTokens { NotificationCenter.default.removeObserver(token) }
         keepAliveOff?.cancel()
+        connectPollWork?.cancel()
+        connectPausedTimer?.cancel()
         remoteReassertWork?.cancel()
         publishTimer?.invalidate()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
@@ -593,7 +684,7 @@ final class LocalPlayer: NSObject {
     /// en cada publicación. NUNCA tocar `playbackState` por KVC: en dispositivo altera
     /// la elección de la app.
     private func claimAudioSession(force: Bool = false) {
-        if currentFile.isEmpty && !title.isEmpty { return } // fuente web (suene o pausada): la sesion es de WebKit; no tocarla
+        if !ownsNowPlaying27 && !title.isEmpty { return } // fuente web (suene o pausada): la sesion es de WebKit; no tocarla
         if interruptionActive { return }
         let now = Date()
         guard force || now.timeIntervalSince(lastClaimAt) > 10 else { return }
@@ -602,7 +693,7 @@ final class LocalPlayer: NSObject {
             // Cualquier .playback sirve (WebKit puede usar modo/opciones propios):
             // NO reconfigurar la sesion compartida, solo re-activarla en silencio.
             do { try s.setActive(true); lastClaimAt = now } catch {}
-            if !currentFile.isEmpty {
+            if ownsNowPlaying27 {
                 let classicOK: Bool = if #available(iOS 27.0, *) { npModel == nil } else { true }
                 if classicOK { session?.becomeActiveIfPossible(completion: nil) }
             }
@@ -618,7 +709,7 @@ final class LocalPlayer: NSObject {
         }
         // Solo con fichero local y sin framework iOS 27: con npModel la clasica
         // le robaria el Lock 3:4 a NowPlayingSession durante el arranque (§42).
-        if !currentFile.isEmpty {
+        if ownsNowPlaying27 {
             let classicOK: Bool = if #available(iOS 27.0, *) { npModel == nil } else { true }
             if classicOK { session?.becomeActiveIfPossible(completion: nil) }
         }
@@ -635,6 +726,7 @@ final class LocalPlayer: NSObject {
             onError?("no se encontro el archivo", fileName)
             return
         }
+        if connectActive { exitConnectMode(clearCard: false) }
         streamRequestID += 1
         isResolvingStream = false
         currentStreamLocalFile = nil
@@ -708,6 +800,7 @@ final class LocalPlayer: NSObject {
         }()
         let realQuery = parsed.query
         guard localSafe != nil || !realQuery.isEmpty else { return }
+        if connectActive { exitConnectMode(clearCard: false) }
         currentTrackId = trackId
 
         streamRequestID += 1
@@ -1239,8 +1332,12 @@ final class LocalPlayer: NSObject {
         remoteReassertWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.title.isEmpty else { return }
-            if !self.currentFile.isEmpty {
-                guard self.userWantsPlaying, !self.isResolvingStream else { self.publish(); return }
+            if self.ownsNowPlaying27 {
+                if !self.currentFile.isEmpty {
+                    guard self.userWantsPlaying, !self.isResolvingStream else { self.publish(); return }
+                } else if self.connectActive {
+                    guard self.isPlayingNow else { self.publish(); return }
+                }
                 self.claimAudioSession(force: true)
                 self.publish()
                 self.requestPrimary27(force: true)
@@ -1275,6 +1372,10 @@ final class LocalPlayer: NSObject {
         // Traducir el toggle DESPUES del dedupe: si la 2ª entrega lo resolviera
         // antes, leeria isPlayingNow ya volteado y rebotaria pause->play (§42).
         let effectiveCmd = (cmd == "togglePlayPause") ? (isPlayingNow ? "pause" : "play") : cmd
+        if connectActive {
+            handleConnectRemoteCommand(effectiveCmd, rawCmd: cmd)
+            return
+        }
         if effectiveCmd == "play", !currentFile.isEmpty { resume(); return }
         if effectiveCmd == "pause", !currentFile.isEmpty { pause(); return }
         if cmd == "togglePlayPause" {
@@ -1446,14 +1547,18 @@ final class LocalPlayer: NSObject {
         nextLocalList = []; nativeHist = []; nextLocalRepeatTrack = false; nextLocalCtx = false; mirrorIdxFile = ""
         currentStreamURL = nil; currentStreamHeaders = [:]
         pausedTicks = 0; waitingTicks = 0; errStreak = 0; pendingStartMs = 0
-        setKeepAlive(false)
         player.pause()
         player.replaceCurrentItem(with: nil)
         currentFile = ""
         failedNotified = false
         readyNotified = false
-        markPlaying(false)
-        baseElapsed = 0
+        if !connectActive {
+            setKeepAlive(false)
+            markPlaying(false)
+            baseElapsed = 0
+        } else {
+            pushLocalState()
+        }
     }
 
     private func markPlaying(_ playing: Bool) {
@@ -1500,6 +1605,7 @@ final class LocalPlayer: NSObject {
     // MARK: Now Playing
 
     func setMediaInfo(title: String, artist: String, cover: String, durationMs: Double, posMs: Double, playing: Bool, coverBase: String?) {
+        if connectActive { return }
         // En streaming nativo Swift ya recibio titulo/artista/portada/playing en
         // playOnlineStream/playMirror; ignorar setMediaInfo rezagados de JS.
         if currentFile.hasPrefix("stream:"), !self.title.isEmpty { return }
@@ -1636,6 +1742,10 @@ final class LocalPlayer: NSObject {
         // limpiar nada — el JS dormido puede pedir clearMedia en un hueco
         // y el tema descargado debe seguir ahí al despertar.
         if !currentFile.isEmpty { publish(); return }
+        if connectActive {
+            if UIApplication.shared.applicationState != .active { publish(); return }
+            exitConnectMode(clearCard: false)
+        }
         resolvedCache = nil
         setKeepAlive(false)
         #if canImport(NowPlaying)
@@ -1669,7 +1779,7 @@ final class LocalPlayer: NSObject {
     /// expulsa a WebKit y pausa el audio — medido en dispositivo).
     private func requestPrimary27(force: Bool = false) {
         #if canImport(NowPlaying)
-        if #available(iOS 27.0, *), !title.isEmpty, !currentFile.isEmpty, let sess = npSession as? MediaSession<NowPlayingModel> {
+        if #available(iOS 27.0, *), !title.isEmpty, ownsNowPlaying27, let sess = npSession as? MediaSession<NowPlayingModel> {
             if primaryInFlight {
                 if force { pendingPrimaryForce = true }
                 return
@@ -1690,7 +1800,7 @@ final class LocalPlayer: NSObject {
                 }
                 var appOk = false, sysOk = false
                 do { try await sess.requestToBecomeApplicationPrimary(); appOk = true } catch { self.onDebug?("primaria27 app fallo: \((error as NSError).localizedDescription)") }
-                if (UIApplication.shared.applicationState == .active || force) && !self.currentFile.isEmpty {
+                if (UIApplication.shared.applicationState == .active || force) && self.ownsNowPlaying27 {
                     do { try await sess.requestToBecomeSystemPrimary(); sysOk = true } catch { self.onDebug?("primaria27 system fallo: \((error as NSError).localizedDescription)") }
                 }
                 if appOk && sysOk {
@@ -1722,7 +1832,7 @@ final class LocalPlayer: NSObject {
 
     private func tallClipNeedsVision(_ hash: String) -> Bool {
         guard !hash.isEmpty else { return false }
-        return FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v12a.nv").path)
+        return FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v13a.nv").path)
     }
 
     #if canImport(NowPlaying)
@@ -1823,7 +1933,7 @@ final class LocalPlayer: NSObject {
                 }
             }
             var staticImg = classicImg
-            // Si bloqueado falta el .mp4, usar el _tall12 estático ya presente en disco.
+            // Si bloqueado falta el .mp4, usar el _tall13 estático ya presente en disco.
             if !hasAnim, (ArtworkComposer.isBackgrounded || UIApplication.shared.applicationState != .active) {
                 let usingLastGood = (artworkImage == nil && !lastGoodHash.isEmpty)
                 let tjPath = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hash, fullBleed: usingLastGood ? lastGoodFullBleed : nil)).path
@@ -1839,7 +1949,7 @@ final class LocalPlayer: NSObject {
         if deferPublish { return }
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
-            if !currentFile.isEmpty {
+            if ownsNowPlaying27 {
                 syncModel27(m)
             } else if !title.isEmpty {
                 // Fuente web: el modelo framework SIEMPRE limpio (sin comparar
@@ -1850,7 +1960,7 @@ final class LocalPlayer: NSObject {
                 }
             }
             claimAudioSession()
-            if currentFile.isEmpty && !title.isEmpty {
+            if !ownsNowPlaying27 && !title.isEmpty {
                 // Fuente web (SDK en el WKWebView): la sesion primaria del sistema
                 // es la de WebKit (sin reclamar la nuestra el audio sigue en
                 // segundo plano). Solo publicamos metadatos por el centro
@@ -1861,7 +1971,7 @@ final class LocalPlayer: NSObject {
                 // timer de 2 s ya no repinta lo mismo; refreshElapsed sigue
                 // llevando el progreso). Con classicTrial siempre se escribe.
                 let hNow = artHash()
-                let hasTallClip = FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v12a.mp4").path) || FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v12b.mp4").path)
+                let hasTallClip = FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v13a.mp4").path) || FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v13b.mp4").path)
                 let webSig = "\(title)|\(artist)|\(hNow)|\(isPlayingNow ? 1 : 0)|\(hasTallClip ? 1 : 0)|\(currentFile)|\(artworkImage != nil ? 1 : 0)|\(lastGoodTallURL != nil ? 1 : 0)"
                 if Self.classicTrial || webSig != lastWebClassicSig {
                     lastWebClassicSig = webSig
@@ -1873,7 +1983,7 @@ final class LocalPlayer: NSObject {
                 // Si se enciende, becomeActive SIN tocar AVAudioSession: ver
                 // si pinta el 3:4 expandido sin cortar el audio al bloquear.
                 if Self.classicTrial { session?.becomeActiveIfPossible(completion: nil) }
-            } else if !currentFile.isEmpty && !title.isEmpty {
+            } else if ownsNowPlaying27 && !title.isEmpty {
                 // Fuente local: publicar tambien por la sesion clasica (ligada al
                 // player real) para que el sistema mantenga el audio en segundo
                 // plano; el framework sigue pintando el arte animado.
@@ -1881,7 +1991,7 @@ final class LocalPlayer: NSObject {
                 if let session { session.nowPlayingInfoCenter.nowPlayingInfo = info }
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = info
             }
-            let f27File = currentFile.isEmpty ? "web" : String(currentFile.prefix(14))
+            let f27File = connectActive ? "conn:\(connectDeviceName.prefix(8))" : (currentFile.isEmpty ? "web" : String(currentFile.prefix(14)))
             let f27Msg = "framework27 file=\(f27File) titulo=\(!title.isEmpty) portada=\(artworkImage != nil) tall=\(lastGoodTallURL != nil) sq=\(lastGoodSqURL != nil) anim=\(lastGoodAnimID) primaria=\(primaryConfirmed) web=\(webPlaying) keep=\(keepAlivePlayer?.timeControlStatus.rawValue ?? -1) cs=\(session?.isActive ?? false)"
             let nowF27 = Date()
             if f27Msg != lastFramework27Sig || nowF27.timeIntervalSince(lastFramework27At) > 30 {
@@ -1900,7 +2010,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func refreshElapsed() {
-        if #available(iOS 27.0, *), npModel != nil, currentFile.isEmpty { return }
+        if #available(iOS 27.0, *), npModel != nil, !ownsNowPlaying27 { return }
         guard !title.isEmpty, let session else { return }
         for center in [session.nowPlayingInfoCenter, MPNowPlayingInfoCenter.default()] {
             guard var info = center.nowPlayingInfo else { continue }
@@ -2014,14 +2124,14 @@ final class LocalPlayer: NSObject {
     private func existingTallClip(hash: String) -> (url: URL, fullBleed: Bool)? {
         guard !hash.isEmpty else { return nil }
         let dir = MusSchemeHandler.musDir
-        let ub = dir.appendingPathComponent("art-\(hash)_3x4v12b.mp4")
+        let ub = dir.appendingPathComponent("art-\(hash)_3x4v13b.mp4")
         if FileManager.default.fileExists(atPath: ub.path) { return (ub, true) }
-        let ua = dir.appendingPathComponent("art-\(hash)_3x4v12a.mp4")
+        let ua = dir.appendingPathComponent("art-\(hash)_3x4v13a.mp4")
         if FileManager.default.fileExists(atPath: ua.path) { return (ua, false) }
         return nil
     }
 
-    private func tallClipName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_3x4v12\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").mp4" }
+    private func tallClipName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_3x4v13\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").mp4" }
 
     /// Modo de portada elegido en la app (A entera / B pantalla completa):
     /// regenera tall/clips del tema actual en el nuevo modo.
@@ -2175,7 +2285,7 @@ final class LocalPlayer: NSObject {
         generateClipsDetached(image: img, hash: Self.stableHash(Self.canonicalCoverBase(name) ?? name))
     }
 
-    /// Precalienta en foreground (_3x4v12 + _1x1v3 + _tall12) de N+1 y N-1
+    /// Precalienta en foreground (_3x4v13 + _1x1v3 + _tall13) de N+1 y N-1
     /// para evitar codificar en background al saltar de pista desde el Lock.
     private func preheatNeighborsInForeground() {
         guard !ArtworkComposer.isBackgrounded, UIApplication.shared.applicationState == .active else { return }
@@ -2379,4 +2489,491 @@ final class LocalPlayer: NSObject {
         }
     }
 
+
+    // MARK: Spotify Connect Nativo (Alexa / altavoces externos con 3:4 y Lock instantáneo)
+
+    func setSpotifyAuth(token: String, expiresAtMs: Double) {
+        let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        connectAccessToken = t
+        connectTokenExpiresAt = expiresAtMs > 0
+            ? Date(timeIntervalSince1970: expiresAtMs / 1000.0)
+            : Date().addingTimeInterval(3000)
+        if connectActive {
+            scheduleConnectPoll(delay: 0.35)
+        }
+    }
+
+    func enterConnectMode(deviceId: String, deviceName: String,
+                          title: String, artist: String, cover: String,
+                          durationMs: Double, posMs: Double, playing: Bool,
+                          trackId: String, coverBase: String?, localSdkDeviceId: String) {
+        let wasActive = connectActive
+        if !localSdkDeviceId.isEmpty { connectLocalSdkDeviceId = localSdkDeviceId }
+        if !deviceId.isEmpty { connectDeviceId = deviceId }
+        if !deviceName.isEmpty { connectDeviceName = deviceName }
+        connectEmptyPolls = 0
+
+        if !wasActive {
+            // Salir limpiamente de cualquier audio local/stream antes de tomar Connect
+            streamRequestID += 1
+            isResolvingStream = false
+            endStreamTransition(stopKeepAlive: false)
+            for t in localItemTokens { NotificationCenter.default.removeObserver(t) }
+            localItemTokens.removeAll()
+            player.pause()
+            player.replaceCurrentItem(with: nil)
+            currentFile = ""
+            currentStreamURL = nil; currentStreamHeaders = [:]; currentStreamLocalFile = nil
+            webPlaying = false
+            connectActive = true
+            onDebug?("connect-enter dev=\(connectDeviceName) id=\(connectDeviceId.prefix(8))")
+        }
+
+        // Si acabamos de ejecutar un comando nativo desde Lock (<2,5 s), no pisar estado optimista
+        let recentNativeCmd = Date().timeIntervalSince(connectLastCmdAt) < 2.5
+        if !title.isEmpty && (!wasActive || !recentNativeCmd) {
+            applyConnectMeta(title: title, artist: artist, cover: cover,
+                             durationMs: durationMs, posMs: posMs, playing: playing,
+                             trackId: trackId, coverBase: coverBase, forcePublish: !wasActive)
+        } else if !wasActive {
+            ensureConnectKeepAlive(playing: playing)
+            publish()
+            requestPrimary27(force: true)
+        }
+
+        if !wasActive {
+            startConnectBurst([0.55, 1.4, 2.8], preTrackId: connectTrackId, prePlaying: nil)
+            fetchConnectQueue()
+        } else if connectPollWork == nil {
+            scheduleConnectPoll(delay: 4.5)
+        }
+    }
+
+    func exitConnectMode(clearCard: Bool = false) {
+        guard connectActive else { return }
+        connectActive = false
+        connectDeviceId = ""
+        connectDeviceName = ""
+        connectTrackId = ""
+        connectPollWork?.cancel(); connectPollWork = nil
+        connectPausedTimer?.cancel(); connectPausedTimer = nil
+        connectBurstRemaining = []
+        connectPollInFlight = false
+        connectCommandSeq += 1
+        connectEmptyPolls = 0
+        onDebug?("connect-exit clear=\(clearCard)")
+        if clearCard {
+            clearMedia()
+        } else if currentFile.isEmpty && !webPlaying {
+            setKeepAlive(false)
+        }
+    }
+
+    private func ensureConnectKeepAlive(playing: Bool) {
+        connectPausedTimer?.cancel(); connectPausedTimer = nil
+        if playing {
+            keepAliveOff?.cancel(); keepAliveOff = nil
+            ensureKeepAlivePlayer()
+            keepAliveActive = true
+            claimAudioSession(force: true)
+            if !interruptionActive, keepAlivePlayer?.timeControlStatus != .playing {
+                keepAlivePlayer?.play()
+            }
+        } else {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.connectActive, !self.isPlayingNow else { return }
+                self.keepAliveActive = false
+                self.keepAlivePlayer?.pause()
+                if UIApplication.shared.applicationState != .active {
+                    self.connectPollWork?.cancel(); self.connectPollWork = nil
+                }
+            }
+            connectPausedTimer = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: work)
+        }
+    }
+
+    private func remainingConnectSec() -> TimeInterval {
+        guard durationSec > 0 else { return 4.5 }
+        return max(0, durationSec - elapsedNow())
+    }
+
+    private func applyConnectMeta(title newTitle: String, artist newArtist: String, cover newCover: String,
+                                  durationMs: Double, posMs: Double, playing: Bool,
+                                  trackId: String, coverBase explicitBase: String?, forcePublish: Bool) {
+        let newBase = Self.canonicalCoverBase(explicitBase ?? newCover)
+        let sameCover = (newBase != nil && newBase == self.coverBase)
+            || (newCover == self.coverRef && !newCover.isEmpty)
+            || (newCover.isEmpty && self.coverRef.isEmpty)
+        let trackChanged = (!trackId.isEmpty && trackId != connectTrackId)
+            || newTitle != self.title
+            || newArtist != self.artist
+            || !sameCover
+        let playingChanged = (playing != isPlayingNow)
+        let newPosSec = max(0, posMs / 1000.0)
+        let drift = abs(elapsedNow() - newPosSec)
+
+        deferPublish = true
+        if !trackId.isEmpty { connectTrackId = trackId }
+        self.title = newTitle
+        self.artist = newArtist
+        self.coverRef = newCover
+        self.coverBase = newBase
+        if durationMs > 0 { self.durationSec = durationMs / 1000.0 }
+        else if trackChanged { self.durationSec = 0 }
+
+        if trackChanged || playingChanged || drift > 1.8 || forcePublish {
+            baseElapsed = newPosSec
+            startedAt = playing ? Date() : nil
+        }
+        isPlayingNow = playing
+        webPlaying = false
+
+        if trackChanged && !sameCover {
+            artworkImage = nil
+            resolvedCache = nil
+        }
+        if (trackChanged || artworkImage == nil), !newCover.isEmpty, (!sameCover || artworkImage == nil) {
+            loadArtwork(cover: newCover)
+        } else if let img = artworkImage, trackChanged || forcePublish {
+            let startedAsync = resolveFullBleedAsync(image: img, hash: artHash())
+            if !startedAsync { ensureAnimatedClips() }
+        }
+        ensureConnectKeepAlive(playing: playing)
+        deferPublish = false
+
+        if trackChanged || playingChanged || drift > 1.8 || forcePublish {
+            publish()
+            if trackChanged || forcePublish || playing {
+                requestPrimary27(force: trackChanged || forcePublish)
+            }
+        } else {
+            refreshElapsed()
+        }
+
+        if trackChanged {
+            fetchConnectQueue()
+        }
+    }
+
+    private func startConnectBurst(_ delays: [TimeInterval], preTrackId: String, prePlaying: Bool?) {
+        connectBurstRemaining = delays
+        connectBurstPreTrackId = preTrackId
+        connectBurstPrePlaying = prePlaying
+        if let first = connectBurstRemaining.first {
+            connectBurstRemaining.removeFirst()
+            scheduleConnectPoll(delay: first)
+        }
+    }
+
+    private func scheduleConnectPoll(delay: TimeInterval) {
+        connectPollWork?.cancel(); connectPollWork = nil
+        guard connectActive else { return }
+        let d = max(0.25, delay)
+        let work = DispatchWorkItem { [weak self] in self?.pollConnectNow() }
+        connectPollWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + d, execute: work)
+    }
+
+    private func requestFreshSpotifyTokenIfNeeded(force: Bool = false) {
+        let now = Date()
+        guard force || now >= connectTokenExpiresAt.addingTimeInterval(-90) else { return }
+        guard now.timeIntervalSince(connectTokenRefreshRequestedAt) > 15 else { return }
+        connectTokenRefreshRequestedAt = now
+        onNeedSpotifyToken?()
+    }
+
+    private func handleConnectRemoteCommand(_ effectiveCmd: String, rawCmd: String) {
+        connectCommandSeq += 1
+        connectLastCmdAt = Date()
+        let preTrack = connectTrackId
+        let prePlay = isPlayingNow
+
+        if effectiveCmd == "play" {
+            isPlayingNow = true
+            startedAt = Date()
+            ensureConnectKeepAlive(playing: true)
+            publish()
+            requestPrimary27(force: true)
+            sendConnectAPI(path: "/v1/me/player/play", method: "PUT", preferDeviceId: true) { [weak self] in
+                self?.startConnectBurst([0.5, 1.2, 2.4], preTrackId: preTrack, prePlaying: prePlay)
+            }
+            return
+        }
+        if effectiveCmd == "pause" {
+            baseElapsed = elapsedNow()
+            startedAt = nil
+            isPlayingNow = false
+            ensureConnectKeepAlive(playing: false)
+            publish()
+            sendConnectAPI(path: "/v1/me/player/pause", method: "PUT", preferDeviceId: false) { [weak self] in
+                self?.startConnectBurst([0.5, 1.2, 2.4], preTrackId: preTrack, prePlaying: prePlay)
+            }
+            return
+        }
+        if effectiveCmd == "next" {
+            beginStreamBackgroundTask()
+            sendConnectAPI(path: "/v1/me/player/next", method: "POST", preferDeviceId: false) { [weak self] in
+                self?.startConnectBurst([0.45, 1.05, 2.1, 3.6], preTrackId: preTrack, prePlaying: nil)
+            }
+            return
+        }
+        if effectiveCmd == "prev" {
+            if durationSec > 0 && elapsedNow() > 3.5 {
+                baseElapsed = 0
+                startedAt = isPlayingNow ? Date() : nil
+                publish()
+                refreshElapsed()
+                sendConnectAPI(path: "/v1/me/player/seek?position_ms=0", method: "PUT", preferDeviceId: false) { [weak self] in
+                    self?.startConnectBurst([0.65, 1.6], preTrackId: preTrack, prePlaying: nil)
+                }
+            } else {
+                beginStreamBackgroundTask()
+                sendConnectAPI(path: "/v1/me/player/previous", method: "POST", preferDeviceId: false) { [weak self] in
+                    self?.startConnectBurst([0.45, 1.05, 2.1, 3.6], preTrackId: preTrack, prePlaying: nil)
+                }
+            }
+            return
+        }
+        if rawCmd.hasPrefix("seek:") {
+            let rawMs = max(0, Double(rawCmd.dropFirst(5)) ?? 0)
+            let clampedMs = durationSec > 0 ? min(rawMs, durationSec * 1000.0) : rawMs
+            baseElapsed = clampedMs / 1000.0
+            startedAt = isPlayingNow ? Date() : nil
+            publish()
+            refreshElapsed()
+            sendConnectAPI(path: "/v1/me/player/seek?position_ms=\(Int(clampedMs))", method: "PUT", preferDeviceId: false) { [weak self] in
+                self?.startConnectBurst([0.7, 1.8], preTrackId: preTrack, prePlaying: nil)
+            }
+            return
+        }
+        onMediaCommand?(rawCmd)
+    }
+
+    private func sendConnectAPI(path: String, method: String, preferDeviceId: Bool, didRetry: Bool = false, completion: @escaping () -> Void) {
+        requestFreshSpotifyTokenIfNeeded()
+        guard !connectAccessToken.isEmpty else {
+            onNeedSpotifyToken?()
+            completion()
+            return
+        }
+        let useDev = preferDeviceId && !connectDeviceId.isEmpty
+        let fullPath: String
+        if useDev {
+            let sep = path.contains("?") ? "&" : "?"
+            let enc = connectDeviceId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? connectDeviceId
+            fullPath = path + sep + "device_id=" + enc
+        } else {
+            fullPath = path
+        }
+        guard let url = URL(string: "https://api.spotify.com" + fullPath) else { completion(); return }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("Bearer \(connectAccessToken)", forHTTPHeaderField: "Authorization")
+        connectSession.dataTask(with: req) { [weak self] _, resp, _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 401 {
+                    self.requestFreshSpotifyTokenIfNeeded(force: true)
+                } else if code == 429, let raStr = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"), let ra = Double(raStr) {
+                    self.connectBackoffUntil = Date().addingTimeInterval(min(60, max(3, ra)))
+                } else if code == 404, !didRetry, !self.connectDeviceId.isEmpty {
+                    self.sendConnectAPI(path: path, method: method, preferDeviceId: !preferDeviceId, didRetry: true, completion: completion)
+                    return
+                }
+                self.onDebug?("connect-cmd \(method) \(path.prefix(26)) -> \(code)")
+                completion()
+            }
+        }.resume()
+    }
+
+    private func pollConnectNow() {
+        guard connectActive else { return }
+        let now = Date()
+        if now < connectBackoffUntil {
+            scheduleConnectPoll(delay: connectBackoffUntil.timeIntervalSince(now) + 0.5)
+            return
+        }
+        requestFreshSpotifyTokenIfNeeded()
+        guard !connectAccessToken.isEmpty else {
+            scheduleConnectPoll(delay: 3.0)
+            return
+        }
+        guard !connectPollInFlight else {
+            scheduleConnectPoll(delay: 1.5)
+            return
+        }
+        connectPollInFlight = true
+        let reqSeq = connectCommandSeq
+        let t0 = Date()
+        guard let url = URL(string: "https://api.spotify.com/v1/me/player") else { connectPollInFlight = false; return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(connectAccessToken)", forHTTPHeaderField: "Authorization")
+
+        connectSession.dataTask(with: req) { [weak self] data, resp, _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.connectPollInFlight = false
+                guard self.connectActive else { return }
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let lagMs = Int(Date().timeIntervalSince(t0) * 1000)
+
+                if code == 429 {
+                    let ra = Double((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 6
+                    self.connectBackoffUntil = Date().addingTimeInterval(min(60, max(3, ra)))
+                    self.scheduleConnectPoll(delay: self.connectBackoffUntil.timeIntervalSinceNow + 0.5)
+                    return
+                }
+                if code == 401 {
+                    self.requestFreshSpotifyTokenIfNeeded(force: true)
+                    self.scheduleConnectPoll(delay: 4.0)
+                    return
+                }
+                if code == 204 {
+                    self.connectEmptyPolls += 1
+                    if self.connectEmptyPolls >= 3 {
+                        self.endStreamBackgroundTask()
+                        self.onConnectState?("{\"ended\":true}")
+                        self.exitConnectMode(clearCard: true)
+                        return
+                    }
+                    self.scheduleConnectPoll(delay: 5.0)
+                    return
+                }
+                guard code == 200, let data,
+                      let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                    self.scheduleConnectPoll(delay: 5.0)
+                    return
+                }
+
+                self.connectEmptyPolls = 0
+                let dev = obj["device"] as? [String: Any]
+                let devId = dev?["id"] as? String ?? ""
+                let devName = dev?["name"] as? String ?? ""
+
+                // Si la reproducción volvió al SDK local de este iPhone, ceder el control limpiamente
+                if !devId.isEmpty, !self.connectLocalSdkDeviceId.isEmpty, devId == self.connectLocalSdkDeviceId {
+                    self.endStreamBackgroundTask()
+                    self.onConnectState?("{\"movedLocal\":true}")
+                    self.exitConnectMode(clearCard: false)
+                    return
+                }
+                if !devId.isEmpty { self.connectDeviceId = devId }
+                if !devName.isEmpty { self.connectDeviceName = devName }
+
+                // Descartar fotos que arrancaron ANTES de un comando de Lock Screen
+                if reqSeq != self.connectCommandSeq {
+                    self.scheduleConnectPoll(delay: 0.45)
+                    return
+                }
+
+                let playing = (obj["is_playing"] as? Bool) ?? false
+                let progressMs = (obj["progress_ms"] as? NSNumber)?.doubleValue ?? 0
+                let item = obj["item"] as? [String: Any]
+                let tid = item?["id"] as? String ?? ""
+                let name = item?["name"] as? String ?? ""
+                let durMs = (item?["duration_ms"] as? NSNumber)?.doubleValue ?? 0
+                let artistStr: String = {
+                    if let arts = item?["artists"] as? [[String: Any]] {
+                        return arts.compactMap { $0["name"] as? String }.joined(separator: ", ")
+                    }
+                    if let show = item?["show"] as? [String: Any], let sn = show["name"] as? String { return sn }
+                    return ""
+                }()
+                let coverStr: String = {
+                    let imgs = ((item?["album"] as? [String: Any])?["images"] as? [[String: Any]])
+                        ?? (item?["images"] as? [[String: Any]]) ?? []
+                    if let best = imgs.first(where: { (($0["width"] as? Int) ?? 0) >= 500 }) ?? imgs.first {
+                        return best["url"] as? String ?? ""
+                    }
+                    return ""
+                }()
+
+                let prevTid = self.connectTrackId
+                let prevPlaying = self.isPlayingNow
+                if !name.isEmpty {
+                    let compPos = progressMs + (playing ? Double(lagMs) * 0.5 : 0)
+                    self.applyConnectMeta(title: name, artist: artistStr, cover: coverStr,
+                                          durationMs: durMs, posMs: compPos, playing: playing,
+                                          trackId: tid, coverBase: nil, forcePublish: false)
+                }
+
+                // Empujar la foto cruda de Spotify a JS para sincronizar la UI sin doble poll
+                // (JSONSerialization: intercalar el payload crudo sin escapar rompe el JSON)
+                if let rawStr = String(data: data, encoding: .utf8) {
+                    let changed = (tid != prevTid) || (playing != prevPlaying)
+                    if changed || UIApplication.shared.applicationState == .active,
+                       let pktData = try? JSONSerialization.data(withJSONObject: ["raw": rawStr, "lag": lagMs]),
+                       let pkt = String(data: pktData, encoding: .utf8) {
+                        self.onConnectState?(pkt)
+                    }
+                }
+
+                // Evaluar si el burst tras comando ya se reflejó en Spotify Cloud
+                let trackFlipped = !self.connectBurstPreTrackId.isEmpty && !tid.isEmpty && tid != self.connectBurstPreTrackId
+                let playFlipped = self.connectBurstPrePlaying.map { $0 != playing } ?? false
+                if trackFlipped || playFlipped {
+                    self.connectBurstRemaining = []
+                    self.endStreamBackgroundTask()
+                }
+
+                if let nextBurst = self.connectBurstRemaining.first {
+                    self.connectBurstRemaining.removeFirst()
+                    self.scheduleConnectPoll(delay: nextBurst)
+                    return
+                }
+                self.endStreamBackgroundTask()
+
+                if playing {
+                    let rem = self.remainingConnectSec()
+                    let nextDelay = (rem > 0.3 && rem < 4.5) ? (rem + 0.85) : 4.5
+                    self.scheduleConnectPoll(delay: nextDelay)
+                } else if UIApplication.shared.applicationState == .active {
+                    self.scheduleConnectPoll(delay: 8.0)
+                } else if self.keepAliveActive {
+                    self.scheduleConnectPoll(delay: 10.0)
+                }
+            }
+        }.resume()
+    }
+
+    private func fetchConnectQueue() {
+        guard connectActive, !connectAccessToken.isEmpty else { return }
+        let now = Date()
+        guard now >= connectBackoffUntil else { return }
+        if !connectTrackId.isEmpty, connectTrackId == connectLastQueueTrackId, now.timeIntervalSince(connectLastQueueAt) < 15 { return }
+        guard now.timeIntervalSince(connectLastQueueAt) > 6 else { return }
+        connectLastQueueTrackId = connectTrackId
+        connectLastQueueAt = now
+        guard let url = URL(string: "https://api.spotify.com/v1/me/player/queue") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.setValue("Bearer \(connectAccessToken)", forHTTPHeaderField: "Authorization")
+        connectSession.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self, (resp as? HTTPURLResponse)?.statusCode == 200, let data,
+                  let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let q = obj["queue"] as? [[String: Any]] else { return }
+            var urls: [String] = []
+            var seen = Set<String>()
+            for it in q.prefix(8) {
+                let imgs = ((it["album"] as? [String: Any])?["images"] as? [[String: Any]])
+                    ?? (it["images"] as? [[String: Any]]) ?? []
+                guard let best = imgs.first(where: { (($0["width"] as? Int) ?? 0) >= 500 }) ?? imgs.first,
+                      let u = best["url"] as? String, !u.isEmpty else { continue }
+                let h = Self.stableHash(Self.canonicalCoverBase(u) ?? u)
+                if seen.insert(h).inserted {
+                    urls.append(u)
+                    if urls.count >= 4 { break }
+                }
+            }
+            guard !urls.isEmpty else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.connectActive else { return }
+                for u in urls { self.prefetchCover(urlString: u) }
+            }
+        }.resume()
+    }
 }

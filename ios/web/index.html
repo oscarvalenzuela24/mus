@@ -2026,6 +2026,87 @@ function spotifyToState(p, ageMs){
   return { media: { title: it.name || '', artist: (it.artists || []).map(function(a){ return a.name; }).join(', '), album: it.album ? it.album.name : '', posMs: (p.progress_ms || 0) + (p.is_playing && ageMs ? Math.min(ageMs, 1500) : 0), durMs: it.duration_ms || 0, playing: !!p.is_playing, id: it.id || '', coverUrl: img.url || '', ctx: (p.context && p.context.uri) || '' } };
 }
 let lastPollTrack = null;
+function syncSpotifyAuthToNative(force){
+  if (!window.__musIOS || !window.NativeBridge || !NativeBridge.setSpotifyAuth || !isLogged()) return;
+  var tNow = Date.now();
+  if (!force && tNow - (window.__spAuthPushAt || 0) < 30000) return;
+  window.__spAuthPushAt = tNow;
+  spotifyToken(false).then(function(tok){
+    if (!tok) return;
+    var exp = 0; try { exp = +localStorage.getItem('sp_expires') || 0; } catch (e) {}
+    if (force || tok !== window.__spAuthLastTok) {
+      window.__spAuthLastTok = tok;
+      try { NativeBridge.setSpotifyAuth(tok, exp); } catch (e) {}
+    }
+  }).catch(function(){});
+}
+function enterConnectNative(devId, devName, rawJson){
+  if (!window.__musIOS || !window.NativeBridge || !NativeBridge.enterConnectMode || localMode || window.__musDJ) return;
+  window.__connectNativeOn = true;
+  try { disarmWebMediaForNative(); } catch (e) {}
+  syncSpotifyAuthToNative(true);
+  var it = rawJson && rawJson.item;
+  var t = (it && it.name) || (M && M.title) || '';
+  var a = it ? ((it.artists || []).map(function(x){ return x.name; }).join(', ') || (it.show && it.show.name) || '') : ((M && M.artist) || '');
+  var imgs = it ? ((it.album && it.album.images) || it.images || []) : [];
+  var cov = (imgs.length && (pickImg(imgs, 640) || imgs[0].url)) || (M && M.coverUrl) || '';
+  var dur = (it && it.duration_ms) || (M && M.dur) || 0;
+  var pos = (rawJson && typeof rawJson.progress_ms === 'number') ? rawJson.progress_ms : (M ? Math.round(now()) : 0);
+  var playing = rawJson ? !!rawJson.is_playing : !!(M && M.playing);
+  var tid = (it && it.id) || (M && M.id) || '';
+  try { NativeBridge.enterConnectMode(devId || '', devName || '', t, a, cov, dur, pos, playing, tid, localDeviceId || ''); } catch (e) {}
+}
+function exitConnectNative(clearCard){
+  if (!window.__connectNativeOn) return;
+  window.__connectNativeOn = false;
+  try { if (window.NativeBridge && NativeBridge.exitConnectMode) NativeBridge.exitConnectMode(!!clearCard); } catch (e) {}
+  if (!localMode) { try { rearmWebMediaForSdk(); } catch (e) {} }
+}
+function connectBurstPoll(){
+  try {
+    clearTimeout(window.__cbT1); clearTimeout(window.__cbT2); clearTimeout(window.__cbT3);
+    window.__cbT1 = setTimeout(function(){ if (!localMode && isLogged()) pollPlayer(); }, 500);
+    window.__cbT2 = setTimeout(function(){ if (!localMode && isLogged()) pollPlayer(); }, 1300);
+    window.__cbT3 = setTimeout(function(){ if (!localMode && isLogged()) pollPlayer(); }, 2600);
+  } catch (e) {}
+}
+window.__connectNativeState = function(raw){
+  try {
+    if (!raw || !window.__connectNativeOn || localMode) return;
+    var pkt = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!pkt) return;
+    if (pkt.ended) {
+      exitConnectNative(false);
+      localActive = false; currentDeviceName = ''; updateLocalBtn(); syncKeepAwake(false);
+      onState({ media: { title: '', artist: '', album: '', posMs: 0, durMs: 0, playing: false } });
+      try { setTxt($('devLine'), ''); } catch (e) {}
+      return;
+    }
+    if (pkt.movedLocal) {
+      exitConnectNative(false);
+      pollSoon();
+      return;
+    }
+    var j = pkt.raw;
+    if (!j) return;
+    localActive = false;
+    window.__preferLocal = false;
+    if (j.device && j.device.id) {
+      window.__lastDeviceId = j.device.id;
+      window.__lastDeviceAt = Date.now();
+      extDevice = j.device;
+    }
+    currentDeviceName = (j.device && j.device.name) || currentDeviceName;
+    curShuffle = !!j.shuffle_state;
+    curRepeat = j.repeat_state || 'off';
+    if (j.device && j.device.volume_percent != null) currentVolume = j.device.volume_percent;
+    bootHomeDone = true;
+    updateLocalBtn();
+    onState(spotifyToState(j, pkt.lag || 0));
+    try { setTxt($('devLine'), currentDeviceName ? 'Sonando en: ' + currentDeviceName : ''); } catch (e) {}
+  } catch (e) {}
+};
+
 function pollPlayer(){
   if (!isLogged()) return;
   if (localMode) {
@@ -2051,15 +2132,25 @@ function pollPlayer(){
     if (myPollGen !== (window.__pollGen || 0)) { schedulePoll(3000); return; }
     pollInFlight = false;
     if (r.status === 200 && r.json) {
-      localActive = !!(localDeviceId && r.json.device && r.json.device.id === localDeviceId);
-      if (!localActive && r.json.device && r.json.device.id !== localDeviceId) window.__preferLocal = false;
+      var dev = r.json.device;
+      localActive = !!(localDeviceId && dev && dev.id === localDeviceId);
+      var isExt = !!(dev && dev.id && (!localDeviceId || dev.id !== localDeviceId));
+      if (isExt) { window.__preferLocal = false; extDevice = dev; }
       if (localActive) { window.__localBlockAt = 0; window.__localReadyAt = Date.now(); }
       currentDeviceName = (r.json.device && r.json.device.name) || '';
       if (r.json.device && r.json.device.id) { window.__lastDeviceId = r.json.device.id; window.__lastDeviceAt = Date.now(); }
       curShuffle = !!r.json.shuffle_state; curRepeat = r.json.repeat_state || 'off';
       if (r.json.device && r.json.device.volume_percent != null) currentVolume = r.json.device.volume_percent;
       bootHomeDone = true;
-      if (window.__musDJ) expectTrack = null; /* DJ: sin expectativas ni rescates, todo Spotify */
+
+      /* En iOS, entregar el control del Lock Screen 3:4 y el poller a Swift cuando manda Alexa/Connect externo */
+      if (isExt && !window.__musDJ && !localMode) {
+        enterConnectNative(dev.id, dev.name || '', r.json);
+      } else if (localActive || window.__musDJ) {
+        exitConnectNative(false);
+      }
+
+      if (window.__musDJ || isExt) expectTrack = null; /* DJ y Connect externo (Alexa): jamás secuestrar a YouTube */
       /* Detector de rechazo en dispositivos Connect: si pedimos una pista y
          suena otra (salto) o no arranca, rescatarla por YouTube en este equipo */
       /* Salto automático en la cola (sin expectTrack): la pista anterior apenas sonó -> rescatarla (sin aprenderla: puede ser un skip manual tuyo fuera de mus) */
@@ -2074,21 +2165,31 @@ function pollPlayer(){
       if (expectTrack) {
         var expUri = r.json.item && r.json.item.uri, expAge = Date.now() - expectTrack.at;
         if (expUri && expUri === expectTrack.uri) expectTrack = null;
-        else if (!localMode && expAge > ((sdkReady && localActive) ? 6000 : 2500) && expectTrack.gen === (window.__transportGen || 0) && Date.now() - lastSkipAt > 3000 && expUri && expUri !== expectTrack.prevUri) {
+        else if (!localMode && !isExt && expAge > ((sdkReady && localActive) ? 6000 : 2500) && expectTrack.gen === (window.__transportGen || 0) && Date.now() - lastSkipAt > 3000 && expUri && expUri !== expectTrack.prevUri) {
           var itNow = r.json.item, et0 = expectTrack.track;
           var sameSong = itNow && et0 && itNow.name && et0.name && itNow.name.toLowerCase() === et0.name.toLowerCase() && ((itNow.artists || []).map(function(a){ return a.name; }).join(',').toLowerCase() === (et0.artists || []).map(function(a){ return a.name; }).join(',').toLowerCase());
           if (sameSong || (r.json.is_playing && (r.json.progress_ms || 0) > 1500)) expectTrack = null;
           else { var et = expectTrack.track; expectTrack = null; toast('Esa canción no suena ahí; probando YouTube…', 3500); playYouTubeInstead(et); }
         }
-        else if (!localMode && expAge > 12000) { var et2 = expectTrack.track; var etGenOk = expectTrack.gen === (window.__transportGen || 0); expectTrack = null; if (etGenOk) { toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et2); } }
+        else if (!localMode && !isExt && expAge > 12000) { var et2 = expectTrack.track; var etGenOk = expectTrack.gen === (window.__transportGen || 0); expectTrack = null; if (etGenOk) { toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et2); } }
       }
       syncKeepAwake(localActive && !!r.json.is_playing);
       updateLocalBtn();
       if (!(localActive && sdkReady && Date.now() - (window.__sdkStateAt || 0) < 12000)) onState(spotifyToState(r.json, Date.now() - __pollAge0)); /* en local manda el SDK, pero si lleva >12 s sin empujar el poll refresca la pantalla */
       try { setTxt($('devLine'), localActive ? 'Sonando en esta pantalla' : (currentDeviceName ? 'Sonando en: ' + currentDeviceName : '')); } catch (e) {}
       if (window.__pendingRelogin && !r.json.is_playing) forceRelogin();
-      schedulePoll(r.json.is_playing ? (window.__musDJ ? 8000 : (document.hidden ? 12000 : (localActive ? 15000 : 8000))) : 15000);
+      var nextMs;
+      if (window.__connectNativeOn) {
+        nextMs = document.hidden ? 20000 : 12000; /* Swift conduce el poller Connect en vivo */
+      } else if (isExt && r.json.is_playing && r.json.item && r.json.item.duration_ms) {
+        var rem = Math.max(0, r.json.item.duration_ms - (r.json.progress_ms || 0));
+        nextMs = rem < 6500 ? Math.max(900, rem + 900) : (document.hidden ? 10000 : 5000);
+      } else {
+        nextMs = r.json.is_playing ? (window.__musDJ ? 8000 : (document.hidden ? 12000 : (localActive ? 15000 : 6000))) : 15000;
+      }
+      schedulePoll(nextMs);
     } else if (r.status === 204) {
+      if (window.__connectNativeOn) { schedulePoll(12000); return; } /* Swift decide fin de Connect tras 3x204 */
       localActive = false; currentDeviceName = ''; updateLocalBtn(); syncKeepAwake(false);
       if (!bootHomeDone) { bootHomeDone = true; openHome(true); }
       if (!window.__musDJ && !localMode && expectTrack && Date.now() - expectTrack.at) { var et3 = expectTrack.track; var et3Ok = expectTrack.gen === (window.__transportGen || 0); expectTrack = null; if (et3Ok) { toast('Esa canción no arrancó ahí; probando YouTube…', 3500); playYouTubeInstead(et3); } }
@@ -2113,7 +2214,7 @@ function noDeviceToast(){
 function waitReady(ms){ return new Promise(function(res){ var t0 = Date.now();
   (function wk(){ if (sdkReady && localDeviceId) return res(true); if (Date.now() - t0 > ms) return res(false); setTimeout(wk, 250); })(); }); }
 function recoverLocal(force){
-  if (localMode) return Promise.resolve(false);
+  if (localMode || isExternalConnectActive()) return Promise.resolve(false);
   if (window.__recovering || !sdkPlayer || !isLogged()) return Promise.resolve(false);
   if (!force && spBackoffLeft('/me/player/devices', 'GET') > 0) return Promise.resolve(false);
   window.__recovering = true;
@@ -2163,7 +2264,7 @@ function recoverLocal(force){
     .then(function(v){ window.__recovering = false; if (!localMode && isLogged()) pollSoon(); return v; });
 }
 
-function on404(){ if (spBackoffLeft('/me/player/devices', 'GET') > 0) return; recoverLocal().then(function(ok){ if (!ok) noDeviceToast(); }); }
+function on404(){ if (isExternalConnectActive()) return; if (spBackoffLeft('/me/player/devices', 'GET') > 0) return; recoverLocal().then(function(ok){ if (!ok) noDeviceToast(); }); }
 /* Tras un 404 por dispositivo muerto: recuperar y reintentar la intencion una vez, sin device_id fijo. */
 function on404Retry(fn){
   return recoverLocal().then(function(ok){
@@ -2180,20 +2281,30 @@ function on404Retry(fn){
 }
 window.__musForeground = function(){
   try { localSyncTick(); } catch (e) {}
+  try { syncSpotifyAuthToNative(true); } catch (e) {}
+  try {
+    if (window.__connectNativeOn && window.NativeBridge && NativeBridge.connectState) {
+      var cs = NativeBridge.connectState();
+      if (cs) window.__connectNativeState(cs);
+    }
+  } catch (e) {}
   try { pollSoon(); } catch (e) {}
   try {
     registerMediaSessionHandlers();
-    if (!localMode && M && M.title && M.playing) reassertTopSession(true);
-    else if (!localMode && M && M.title) pushMedia(true);
+    if (!localMode && !window.__connectNativeOn && M && M.title && M.playing) reassertTopSession(true);
+    else if (!localMode && !window.__connectNativeOn && M && M.title) pushMedia(true);
   } catch (e) {}
   var wasLocal = false;
   try { wasLocal = !!window.__musWasLocal; window.__musWasLocal = false; } catch (e) {}
-  if (wasLocal && !localMode) { try { recoverLocal(); } catch (e) {} }
+  if (wasLocal && !localMode && !isExternalConnectActive()) { try { recoverLocal(); } catch (e) {} }
   try {
     var expF = 0; try { expF = +localStorage.getItem('sp_expires') || 0; } catch (e) {}
     if (isLogged() && expF && expF - Date.now() < 60000) {
       spotifyToken(true).then(function(t){
-        if (t && !localMode && sdkPlayer && !localDeviceId) {
+        if (t && window.__musIOS && window.NativeBridge && NativeBridge.setSpotifyAuth) {
+          NativeBridge.setSpotifyAuth(t, +localStorage.getItem('sp_expires') || 0);
+        }
+        if (t && !localMode && !isExternalConnectActive() && sdkPlayer && !localDeviceId) {
           try { var cp = sdkPlayer.connect(); if (cp && cp.catch) cp.catch(function(){}); } catch (e) {}
         }
       }).catch(function(){});
@@ -2211,7 +2322,7 @@ function spotifyControl(role, v){
      asíncrono enviaba la orden contraria (la pausa no servía). */
   try { if (window.NativeBridge && NativeBridge.haptic) NativeBridge.haptic(); } catch (e) {}
   var wasPlaying = !!(M && M.title && M.playing), hasTitle = !!(M && M.title);
-  var devIdSnap = (localDeviceId && (localActive || window.__preferLocal)) ? localDeviceId : '';
+  var devIdSnap = (!isExternalConnectActive() && localDeviceId && (localActive || window.__preferLocal)) ? localDeviceId : '';
   if (devIdSnap && !localActive && Date.now() - (window.__lastDeviceAt || 0) > 45000) devIdSnap = ''; /* foto vieja: mandar al dispositivo activo actual */
   /* Ordenes ABSOLUTAS (Lock/framework): endpoint absoluto SIN foto M.playing
      (una foto rancia invertia el sentido). El toggle del widget conserva la
@@ -2225,6 +2336,24 @@ function spotifyControl(role, v){
     if (localNativeOn) { if (wantPlay) { NativeBridge.resumeLocalNative(); nativePaused = false; } else { NativeBridge.pauseLocalNative(); nativePaused = true; } refreshLocalBadges(); }
     else if (localAudio) { if (wantPlay && localAudio.paused) localAudio.play().then(function(){ refreshLocalBadges(); }).catch(function(){}); else if (!wantPlay && !localAudio.paused) { localAudio.pause(); refreshLocalBadges(); } }
     return true;
+  }
+  /* Connect Nativo: el Lock y los botones mandan directo a Swift (API con feedback optimista) */
+  if (window.__connectNativeOn && !localMode && window.NativeBridge && NativeBridge.connectCommand) {
+    syncSpotifyAuthToNative(false);
+    if (role === 'seek') {
+      var sCon = Number(v); if (!isFinite(sCon) || sCon < 0) sCon = 0;
+      NativeBridge.connectCommand('seek:' + Math.round(sCon * 1000));
+      return true;
+    }
+    if (role === 'prev' || role === 'next') {
+      NativeBridge.connectCommand(role);
+      return true;
+    }
+    if (role === 'togglePlay' || role === 'toggle') {
+      var effC = (wantPlay !== null && wantPlay !== undefined) ? wantPlay : (hasTitle ? !wasPlaying : true);
+      NativeBridge.connectCommand(effC ? 'play' : 'pause');
+      return true;
+    }
   }
   if ((role === 'toggle' || role === 'togglePlay') && hasTitle && !localMode && (localNativeOn || localAudio)) stopLocalAudio();
   if ((role === 'toggle' || role === 'togglePlay') && localActive) activateSdk();
@@ -2283,6 +2412,7 @@ function spotifyControl(role, v){
   /* Confirmacion tardia: el pollSoon de 700 ms puede llegar antes de que
      Spotify registre el cambio; a los 2,5 s se confirma sin spam. */
   function confirmLater(){
+    try { if (isExternalConnectActive()) connectBurstPoll(); } catch (e) {}
     try {
       clearTimeout(window.__confirmPollT);
       window.__confirmPollT = setTimeout(function(){ if (!localMode && isLogged()) pollPlayer(); }, 2500);
@@ -2330,13 +2460,14 @@ function spotifyControl(role, v){
     spotifyToken(false).then(function(){
       if (role === 'seek') {
         return spotifyApi('/me/player/seek?position_ms=' + (isFinite(Number(v)) ? Math.max(0, Math.round(Number(v) * 1000)) : 0) + devQ('&'), { method: 'PUT' })
-          .then(function(r){ if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/seek?position_ms=' + Math.max(0, Math.round(v * 1000)), { method: 'PUT' }); }); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
+          .then(function(r){ if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/seek?position_ms=' + Math.max(0, Math.round(v * 1000)), { method: 'PUT' }); }); else if (r.status >= 300) toast('No se pudo controlar el dispositivo (' + r.status + ')', 3500, true); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
       }
       if (role === 'prev' || role === 'next') {
         var ep = '/me/player/' + (role === 'prev' ? 'previous' : 'next');
         return spotifyApi(ep + devQ('?'), { method: 'POST' })
           .then(function(r){
             if (r.status === 404) return on404Retry(function(){ return spotifyApi(ep, { method: 'POST' }); });
+            else if (r.status >= 300) toast('No se pudo controlar el dispositivo (' + r.status + ')', 3500, true);
             try { reassertTopSession(true); } catch (e) {}
             pollSoon(); confirmLater();
           });
@@ -2344,29 +2475,29 @@ function spotifyControl(role, v){
       if (role === 'togglePlay') {
         if (!wantPlay) {
           return spotifyApi('/me/player/pause' + devQ('?'), { method: 'PUT' }).then(function(r){
-            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
+            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); pollSoon(); confirmLater(); });
         }
         if (localActive && sdkReady && sdkPlayer && sdkPlayer.resume) {
           return activateSdk().then(function(){ try { var rp5p = sdkPlayer.resume(); if (rp5p && rp5p.catch) rp5p.catch(function(){}); } catch (e) {} return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }); }).then(function(r){
-            if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/play', { method: 'PUT' }); }); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
+            if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/play', { method: 'PUT' }); }); else if (r.status >= 300) toast('No se pudo controlar el dispositivo (' + r.status + ')', 3500, true); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
         }
         return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }).then(function(r){
-          if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/play', { method: 'PUT' }); }); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
+          if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/play', { method: 'PUT' }); }); else if (r.status >= 300) toast('No se pudo controlar el dispositivo (' + r.status + ')', 3500, true); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
       }
       if (role === 'toggle') {
         if (hasTitle && wasPlaying) {
           return spotifyApi('/me/player/pause' + devQ('?'), { method: 'PUT' }).then(function(r){
-            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
+            if (r.status === 404) on404(); else if (r.status >= 300) toast('No se pudo pausar (' + r.status + ')', 3500, true); pollSoon(); confirmLater(); });
         }
         if (hasTitle) {
           if (localActive && sdkReady && sdkPlayer && sdkPlayer.resume) {
             /* En este equipo: activar el elemento y reanudar EN el SDK (el play por
                API solo no desbloquea el elemento tras una interrupcion/pausa). */
             return activateSdk().then(function(){ try { var rp5 = sdkPlayer.resume(); if (rp5 && rp5.catch) rp5.catch(function(){}); } catch (e) {} return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }); }).then(function(r){
-              if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/play', { method: 'PUT' }); }); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
+              if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/play', { method: 'PUT' }); }); else if (r.status >= 300) toast('No se pudo controlar el dispositivo (' + r.status + ')', 3500, true); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
           }
           return spotifyApi('/me/player/play' + devQ('?'), { method: 'PUT' }).then(function(r){
-            if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/play', { method: 'PUT' }); }); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
+            if (r.status === 404) return on404Retry(function(){ return spotifyApi('/me/player/play', { method: 'PUT' }); }); else if (r.status >= 300) toast('No se pudo controlar el dispositivo (' + r.status + ')', 3500, true); try { reassertTopSession(true); } catch (e) {} pollSoon(); confirmLater(); });
         }
         /* Nada sonando en ningún lado: arrancar aquí (SDK local o app oficial de este equipo) */
         return startSomewhere().then(function(ok){ if (!ok) noDeviceToast(); pollSoon(); });
@@ -2429,7 +2560,7 @@ function rearmWebMediaForSdk(){
 }
 function registerMediaSessionHandlers(){
   if (!window.__musIOS || !navigator.mediaSession || !navigator.mediaSession.setActionHandler) return;
-  if (localMode) { clearWebMediaSession(); return; }
+  if (localMode || window.__connectNativeOn) { clearWebMediaSession(); return; }
   window.__webMediaCleared = false;
   window.__msHandlersCleared = false;
   try {
@@ -2446,7 +2577,7 @@ function registerMediaSessionHandlers(){
 function ensureSilentLoop(){
   registerMediaSessionHandlers();
   if (!window.__musIOS) return;
-  if (localMode) return; /* offline: el guardian JS pelea con el AVPlayer local por la sesion */
+  if (localMode || window.__connectNativeOn) return; /* offline/Connect: el guardian JS pelea con el AVPlayer local (o cede el Lock a Swift) */
   try {
     var a = window.__silentLoopEl;
     if (!a) {
@@ -2463,7 +2594,7 @@ function ensureSilentLoop(){
          sirve (recupera al desbloquear via __musForeground). */
       a.addEventListener('pause', function(){
         try {
-          if (window.__silentCycling || document.hidden || localMode) return;
+          if (window.__silentCycling || document.hidden || localMode || window.__connectNativeOn) return;
           if (!(M && M.title)) return;
           var tNow = Date.now(); if (tNow - (window.__silentRearmAt || 0) < 1000) return;
           window.__silentRearmAt = tNow;
@@ -2480,7 +2611,7 @@ function ensureSilentLoop(){
    (re-admision) y republicacion forzada de metadata. */
 function reassertTopSession(cycle, force){
   try {
-    if (localMode) { clearWebMediaSession(); return; }
+    if (localMode || window.__connectNativeOn) { clearWebMediaSession(); return; }
     if (cycle) {
       if (!window.__silentLoopEl) ensureSilentLoop();
       var a = window.__silentLoopEl;
@@ -2549,6 +2680,7 @@ window.__tallReady = function(){};
 function transferLocal(){
   if (!localDeviceId) { toast('Este equipo aún no puede reproducir localmente (' + sdkState + ')', 4500, true); return Promise.resolve(false); }
   window.__pendingSkip = null;
+  exitConnectNative(false);
   try { stopLocalAudio(); } catch (e) {}
   try { ensureSilentLoop(); } catch (e) {}
   activateSdk();
@@ -2581,10 +2713,16 @@ function findExternalDevice(){
     var devs = r.json.devices.filter(function(d){ return !d.is_restricted; });
     if (!devs.length) return null;
     var pick = null, i;
-    for (i = 0; i < devs.length; i++) if (isThisPhysicalDevice(devs[i])) { pick = devs[i]; break; }
+    if (extDevice && extDevice.id) {
+      for (i = 0; i < devs.length; i++) if (devs[i].id === extDevice.id) { pick = devs[i]; break; }
+    }
+    if (!pick) for (i = 0; i < devs.length; i++) if (isThisPhysicalDevice(devs[i])) { pick = devs[i]; break; }
     if (!pick) {
       var want = TV ? /tv|stb|fire|bravia/i : /smartphone|phone|mobile/i;
       for (i = 0; i < devs.length; i++) if (want.test((devs[i].name || '') + ' ' + (devs[i].type || '') + ' ' + (devs[i].manufacturer || ''))) { pick = devs[i]; break; }
+    }
+    if (!pick) {
+      for (i = 0; i < devs.length; i++) if (/speaker|cast|alexa|echo|avr|sonos/i.test((devs[i].name || '') + ' ' + (devs[i].type || ''))) { pick = devs[i]; break; }
     }
     if (!pick && devs.length === 1) pick = devs[0];
     return pick;
@@ -2600,17 +2738,25 @@ function transferToDevice(id, name){
     return r;
   }).then(function(r){
     if (r.status >= 200 && r.status < 300) {
-      var isSelf = (id === localDeviceId);
+      var isSelf = !!(localDeviceId && id === localDeviceId);
       window.__preferLocal = isSelf;
       localActive = isSelf;
       window.__lastDeviceId = id;
       window.__lastDeviceAt = Date.now();
-      if (!isSelf) extDevice = { id: id, name: name };
+      currentDeviceName = name || '';
       window.__pendingSkip = null;
+      expectTrack = null;
       try { stopLocalAudio(); } catch (e) {}
+      if (!isSelf) {
+        extDevice = { id: id, name: name || '' };
+        try { if (sdkPlayer && sdkPlayer.pause) { var spP = sdkPlayer.pause(); if (spP && spP.catch) spP.catch(function(){}); } } catch (e) {}
+        enterConnectNative(id, name || '', null);
+      } else {
+        exitConnectNative(false);
+      }
       updateLocalBtn();
       toast('Sonando en ' + name);
-      pollSoon();
+      connectBurstPoll();
       return true;
     }
     toast('No se pudo reproducir en ' + name + ' (' + r.status + ')', 4000, true);
@@ -3321,6 +3467,7 @@ function playDJ(force){
     return spotifyApi('/me/player/play?device_id=' + encodeURIComponent(localDeviceId), { method: 'PUT', json: { context_uri: DJ_URI } }).then(function(r){
       if (r.status >= 200 && r.status < 300) {
         window.__musDJ = true; window.__preferLocal = true; expectTrack = null; lastPollTrack = null; localActive = true;
+        exitConnectNative(false);
         window.__ytToken = (window.__ytToken || 0) + 1;
         try { stopLocalAudio(); } catch (e) {}
         if (panelOpen) setPanelOpen(false); if (homeOpen) setHomeOpen(false);
@@ -3931,6 +4078,7 @@ function enterLocalMode(fname, wasPlaying){
   /* Al entrar en local NO se destruye el elemento (solo pausa): al volver a
      online, ensureSilentLoop lo reanuda con la misma fuente sin recargar. */
   window.__localEnteredAt = Date.now();
+  exitConnectNative(false);
   /* Desarmar guardian, audio/video del DOM, MediaSession web y sesion del SDK. */
   window.__pendingSkip = null; clearTimeout(window.__confirmPollT);
   disarmWebMediaForNative();
@@ -4255,10 +4403,11 @@ function isNativeOnlineEnabled(){
 }
 function isExternalConnectActive(){
   try {
+    if (window.__connectNativeOn) return true;
     if (localActive || window.__preferLocal) return false;
     var ld = window.__lastDeviceId || '';
-    if (ld && localDeviceId && ld !== localDeviceId && Date.now() - (window.__lastDeviceAt || 0) < 45000) return true;
-    return !!(currentDeviceName && localDeviceId && currentDeviceName !== localDeviceName());
+    if (ld && (!localDeviceId || ld !== localDeviceId) && Date.now() - (window.__lastDeviceAt || 0) < 120000) return true;
+    return !!(currentDeviceName && currentDeviceName !== localDeviceName());
   } catch (e) { return false; }
 }
 function normalizeStreamTrack(t){
@@ -4461,6 +4610,7 @@ function enterStreamMode(track, opts){
   window.__musDJ = false;
   window.__ytToken = (window.__ytToken || 0) + 1;
   try { if (window.__streamFailIds && track.id) delete window.__streamFailIds[track.id]; } catch (e) {}
+  exitConnectNative(false);
   window.__pendingSkip = null; clearTimeout(window.__confirmPollT);
   disarmWebMediaForNative();
   var wasSp = !!(M && M.playing && !localMode);
@@ -4630,7 +4780,7 @@ async function playTrackSmart(t, contextUri){
   try { ensureSilentLoop(); } catch (e) {}
   /* Local primero: si ya esta descargada, suena la copia del equipo (tambien con internet), AUNQUE Spotify marque el stream como no reproducible o exista un fallback aprendido. El DJ nunca: su sesion es Spotify. */
   var pendingLocalHit = '';
-  if (t && t.id && !window.__musDJ && contextUri !== DJ_URI) {
+  if (t && t.id && !window.__musDJ && contextUri !== DJ_URI && !isExternalConnectActive()) {
     var hit = findLocalHit(t);
     if (hit && !(window.__musIOS && /\.webm$/i.test(hit))) {
       var keepPlaylist = !!(contextUri && isNativeOnlineEnabled() && !isExternalConnectActive());
@@ -4664,7 +4814,7 @@ async function playTrackSmart(t, contextUri){
   else playUris([t.uri]);
 }
 async function playYouTubeInstead(track, learn){
-  if (window.__musDJ || localMode) return false; /* DJ o local/stream nativo: nunca invadir con rescates YT (§41) */
+  if (window.__musDJ || localMode || isExternalConnectActive()) return false; /* DJ, local/stream o Connect externo: nunca invadir con rescates YT (§41/§48) */
   if (!(window.NativeBridge && NativeBridge.ytDownload)) {
     var nowT = Date.now();
     if (track && track.uri && (!window.__ytRetryAt || nowT - window.__ytRetryAt > 20000)) {
@@ -4875,7 +5025,7 @@ function pushMedia(force){
     var hasNative = !!(window.NativeBridge && NativeBridge.setMediaInfo);
     var has = !!(M && M.title);
     /* A2: el elemento de silencio es el guardian del WebContent; si algo lo pauso, re-armarlo antes del dedupe. */
-    if (has && !localMode) { try { clearTimeout(window.__silentOffT); if (M.playing && !window.__silentLoopEl && !document.hidden) ensureSilentLoop(); else if (M.playing && window.__silentLoopEl && window.__silentLoopEl.paused && !document.hidden) ensureSilentLoop(); } catch (e) {} }
+    if (has && !localMode && !window.__connectNativeOn) { try { clearTimeout(window.__silentOffT); if (M.playing && !window.__silentLoopEl && !document.hidden) ensureSilentLoop(); else if (M.playing && window.__silentLoopEl && window.__silentLoopEl.paused && !document.hidden) ensureSilentLoop(); } catch (e) {} }
     var key = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '') + '|' + (M.playing ? '1' : '0') + '|' + mediaEpoch + '|' + Math.round((M.dur || 0) / 1000)) : '';
     /* Online solo cuadrada 512 (el tall estático se recuadra 1:1): la clave de metadata no lleva sufijos tall ni versiones de sondeo. */
     var metaKey = has ? (M.title + '|' + M.artist + '|' + (M.coverUrl || '') + '|' + (M.id || '')) : '';
@@ -4903,8 +5053,8 @@ function pushMedia(force){
     }
     try { document.title = M.title + (M.artist ? ' — ' + M.artist : ''); } catch (e) {}
     window.__lastMetaKey = metaKey;
-    if (localMode) {
-      /* Offline y streaming nativo (§36): WebKit no anuncia sesion ni metadata. */
+    if (localMode || window.__connectNativeOn) {
+      /* Offline/streaming (§36) o Connect Nativo (§48): WebKit no anuncia sesion ni metadata; manda Swift. */
       clearWebMediaSession();
     } else {
       if (window.__msHandlersCleared) registerMediaSessionHandlers();
@@ -4929,7 +5079,7 @@ function pushMedia(force){
     /* (sin sondeo tall aquí: online va cuadrada 512; el tall v11 es del marco local) */
     var edge = '';
     try { edge = getComputedStyle(document.documentElement).getPropertyValue('--edge').trim(); } catch (e) {}
-    if (hasNative) { try { NativeBridge.setMediaInfo(M.title, M.artist || '', M.coverUrl || '', Math.round(M.dur || 0), M.playing ? 1 : 0, Math.round(now()), edge); } catch (e) {} }
+    if (hasNative && !window.__connectNativeOn) { try { NativeBridge.setMediaInfo(M.title, M.artist || '', M.coverUrl || '', Math.round(M.dur || 0), M.playing ? 1 : 0, Math.round(now()), edge); } catch (e) {} }
   } catch (e) { lastMediaKey = ''; }
 }
 window.__seenCmd = window.__seenCmd || {};
@@ -5071,6 +5221,7 @@ function clearPageCache(){
   try { Object.keys(pageCache).forEach(function(k){ delete pageCache[k]; }); } catch (e) {}
 }
 function logoutSpotify(){
+  exitConnectNative(true); window.__spAuthLastTok = ''; window.__spAuthPushAt = 0;
   window.__pendingRelogin = false;
   window.__loginInFlight = false;
   window.__exchangeCode = '';
