@@ -275,7 +275,7 @@ enum Innertube {
             debugLog?("ytm fallback: \(error.localizedDescription)")
         }
         if shouldCancel?() == true { throw err("cancelled") }
-        let vd = try ensureVisitorData()
+        let vd = try ensureVisitorData(shouldCancel: shouldCancel)
         let c = clients[0]
         let body: [String: Any] = ["context": ["client": buildClient(c, vd)], "query": query]
         let resp = try httpPost("https://www.youtube.com/youtubei/v1/search?key=\(apiKey)&prettyPrint=false", body, headers(c, vd), shouldCancel: shouldCancel)
@@ -488,6 +488,26 @@ enum Innertube {
         return Set(f.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count > 1 })
     }
 
+    static func invalidateStreamCache(query: String) {
+        let key = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        streamCacheLock.lock()
+        streamCache.removeValue(forKey: key)
+        streamCacheLock.unlock()
+    }
+
+    /// Rango tambien en la query sin re-escapar los parametros firmados de la URL (§46).
+    private static func urlWithQueryRange(_ rawURL: String, start: Int, end: Int) -> URL? {
+        let rangeVal = "range=\(start)-\(end)"
+        if let r = rawURL.range(of: #"(^|[?&])range=[^&]*"#, options: .regularExpression) {
+            let prefix = rawURL[r].first.map { ($0 == "?" || $0 == "&") ? String($0) : "" } ?? ""
+            var replaced = rawURL
+            replaced.replaceSubrange(r, with: prefix + rangeVal)
+            return URL(string: replaced)
+        }
+        return URL(string: rawURL + (rawURL.contains("?") ? "&" : "?") + rangeVal)
+    }
+
     static func resolveBestOnlineAudio(query: String, expectedMs: Double, shouldCancel: (() -> Bool)? = nil) throws -> AudioTrack {
         let key = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         streamCacheLock.lock()
@@ -537,8 +557,12 @@ enum Innertube {
                     continue
                 }
                 streamCacheLock.lock()
-                if streamCache.count > 40 { streamCache.removeAll() }
-                streamCache[key] = (track, Date().addingTimeInterval(45 * 60))
+                let nowC = Date()
+                if streamCache.count > 40 {
+                    streamCache = streamCache.filter { $0.value.expiresAt > nowC }
+                    if streamCache.count > 40 { streamCache.removeAll() }
+                }
+                streamCache[key] = (track, nowC.addingTimeInterval(45 * 60))
                 streamCacheLock.unlock()
                 return track
             } catch {
@@ -573,12 +597,19 @@ enum Innertube {
         FileManager.default.createFile(atPath: out.path, contents: nil)
         let handle = try FileHandle(forWritingTo: out)
         defer { try? handle.close() }
+        var useQueryRange = false
         while true {
             if shouldCancel?() == true { throw err("cancelled") }
-            guard let url = URL(string: t.url) else { throw err("URL inválida") }
+            let rangeEnd = written + chunk - 1
+            let reqURL: URL? = useQueryRange
+                ? urlWithQueryRange(t.url, start: written, end: rangeEnd)
+                : URL(string: t.url)
+            guard let url = reqURL else { throw err("URL inválida") }
             var req = URLRequest(url: url, timeoutInterval: 60)
             for (k, v) in t.headers { req.setValue(v, forHTTPHeaderField: k) }
-            req.setValue("bytes=\(written)-\(written + chunk - 1)", forHTTPHeaderField: "Range")
+            if !useQueryRange {
+                req.setValue("bytes=\(written)-\(rangeEnd)", forHTTPHeaderField: "Range")
+            }
             var code = -1
             var tmpURL: URL?
             var resp: HTTPURLResponse?
@@ -617,6 +648,7 @@ enum Innertube {
                     waited = sem.wait(timeout: .now() + 0.15) == .success
                 }
                 if let failure {
+                    if let junk = result?.1 { try? FileManager.default.removeItem(at: junk) }
                     if attempt < 3 { Thread.sleep(forTimeInterval: 0.6); continue chunkFetch }
                     throw failure
                 }
@@ -626,13 +658,10 @@ enum Innertube {
                 }
                 if r.0 != 200 && r.0 != 206 && r.0 != 416 && attempt < 3 && (r.0 == 403 || r.0 == 429 || r.0 >= 500) {
                     if let junk = r.1 { try? FileManager.default.removeItem(at: junk) }
-                    // Reintento con el rango tambien en la URL (?range=): algunos CDN firman distinto por query (§43).
-                    if var u2 = URLComponents(url: req.url ?? url, resolvingAgainstBaseURL: false) {
-                        var items = u2.queryItems ?? []
-                        items.removeAll { $0.name == "range" }
-                        items.append(URLQueryItem(name: "range", value: "\(written)-\(written + chunk - 1)"))
-                        u2.queryItems = items
-                        if let nu = u2.url { req.url = nu }
+                    if let nu = urlWithQueryRange(t.url, start: written, end: rangeEnd) {
+                        req.url = nu
+                        req.setValue(nil, forHTTPHeaderField: "Range")
+                        useQueryRange = true
                     }
                     Thread.sleep(forTimeInterval: 0.6)
                     continue chunkFetch
@@ -655,16 +684,18 @@ enum Innertube {
             if code == 206 && resp?.value(forHTTPHeaderField: "Content-Range") == nil { throw err("206 sin Content-Range") }
             if code == 416 { break }
             guard code == 200 || code == 206 else { throw err("HTTP \(code) al descargar") }
-            if code == 200, written > 0 {
-                try handle.truncate(atOffset: 0)
-                try handle.seek(toOffset: 0)
-                written = 0
-                expected = -1
+            if code == 200 && !useQueryRange {
+                if written > 0 {
+                    try handle.truncate(atOffset: 0)
+                    try handle.seek(toOffset: 0)
+                    written = 0
+                    expected = -1
+                }
             }
             if let cr = resp?.value(forHTTPHeaderField: "Content-Range"), let slash = cr.lastIndex(of: "/") {
                 expected = Int(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) ?? expected
             }
-            if expected < 0, code == 200, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
+            if expected < 0, code == 200, !useQueryRange, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
                 expected = Int(cl.trimmingCharacters(in: .whitespaces)) ?? -1
             }
             var chunkCount = 0
@@ -685,9 +716,10 @@ enum Innertube {
             }
             written += chunkCount
             if Date() > downloadDeadline { throw err("descarga excedio el tiempo") }
-            if code == 200 { break }
+            if code == 200 && !useQueryRange { break }
             if chunkCount == 0 { break }
             if chunkCount < chunk && (expected < 0 || written >= expected) { break }
+            if expected > 0 && written >= expected { break }
         }
         if written == 0 { throw err("descarga vacía") }
         if expected > 0, written != expected { throw err("descarga incompleta (\(written)/\(expected) bytes)") }

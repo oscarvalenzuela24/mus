@@ -22,6 +22,32 @@ enum ArtworkHybridV12 {
         let zoom: CGFloat
         let confidence: Float
         let reason: String
+        let topSafeFadeFrac: CGFloat
+        let hasTopTextOrFace: Bool
+
+        init(
+            useCrop: Bool,
+            offX: CGFloat,
+            offY: CGFloat,
+            anchorX: CGFloat,
+            anchorY: CGFloat,
+            zoom: CGFloat,
+            confidence: Float,
+            reason: String,
+            topSafeFadeFrac: CGFloat = 0.32,
+            hasTopTextOrFace: Bool = false
+        ) {
+            self.useCrop = useCrop
+            self.offX = offX
+            self.offY = offY
+            self.anchorX = anchorX
+            self.anchorY = anchorY
+            self.zoom = zoom
+            self.confidence = confidence
+            self.reason = reason
+            self.topSafeFadeFrac = topSafeFadeFrac
+            self.hasTopTextOrFace = hasTopTextOrFace
+        }
     }
 
     private enum RegionKind {
@@ -288,6 +314,23 @@ enum ArtworkHybridV12 {
             chosen.coverage >= 0.91 &&
             (!hasCritical || chosen.critical >= 0.92)
 
+        // Margen superior libre de regiones criticas (coordenadas Vision: y=1 arriba)
+        // para que el canvas ambiental nunca diluya titulos ni caras pegados arriba.
+        let criticalTopMaxY = allRegions
+            .filter { $0.kind.isCritical && $0.rect.maxY > 0.62 }
+            .map { $0.rect.maxY }
+            .max()
+        let topSafeFadeFrac: CGFloat
+        let hasTopTextOrFace: Bool
+        if let maxY = criticalTopMaxY {
+            let clearAbove = max(0, 1.0 - maxY)
+            topSafeFadeFrac = min(0.32, max(0.016, clearAbove * 0.85))
+            hasTopTextOrFace = maxY > 0.70
+        } else {
+            topSafeFadeFrac = 0.32
+            hasTopTextOrFace = false
+        }
+
         guard accepted else {
             let reason = !hasMeaningfulVision ? "weak-vision" :
                 chosen.loss > 0.215 ? "saliency-loss" :
@@ -300,7 +343,9 @@ enum ArtworkHybridV12 {
                 anchorY: 0.5,
                 zoom: 1,
                 confidence: vision.confidence,
-                reason: reason
+                reason: reason,
+                topSafeFadeFrac: topSafeFadeFrac,
+                hasTopTextOrFace: hasTopTextOrFace
             )
             analysisLock.lock(); decisionCache.setObject(DecisionBox(rejected), forKey: cacheKey as NSString, cost: 128); analysisLock.unlock()
             return rejected
@@ -447,9 +492,14 @@ enum ArtworkHybridV12 {
             return rect.insetBy(dx: -dx, dy: -dy).intersection(unitRect)
         }
 
-        for observation in face.results ?? [] {
+        for observation in face.results ?? [] where observation.confidence >= 0.40 {
             let box = observation.boundingBox
-            addRegion(expanded(box, x: 0.20, y: 0.24), kind: .face, weight: 5.0, confidence: 1)
+            addRegion(
+                expanded(box, x: 0.20, y: 0.24),
+                kind: .face,
+                weight: 5.0 * max(0.65, observation.confidence),
+                confidence: observation.confidence
+            )
         }
         for observation in text.results ?? [] {
             guard let candidate = try? observation.topCandidates(1).first,

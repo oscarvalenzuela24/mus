@@ -2575,3 +2575,48 @@ Pendiente en dispositivo: salto rápido ×5 online sin calor ni atascos;
 borrar localStorage y relanzar (metadatos restaurados); descargar una
 canción ya escuchada online (letra en disco) y borrarla (sidecar limpio);
 buscar un vivo y un remasterizado mirando `ytm ok/fallback` en el log.
+
+## §46 Segunda auditoría externa: STARBOY con márgenes Vision, promoción por disco y cero carreras (Texto 25)
+
+Segundo auditor independiente sobre 9c50646 (8 hallazgos nuevos; los de la
+primera tanda ya estaban en §44/§45 y no se repitieron). Verificado por
+lectura directa de cada bloque antes de tocarlo:
+
+- **STARBOY (P0)**: `topDetailU > 40` era inalcanzable con tipografía limpia
+  (real ~4–12): el fade quedaba en 230 px diluyendo el título y nunca se
+  aplicaba el blur horizontal (rayas al reloj). Ahora manda la fracción de
+  bordes (`edgeFrac > 0.025` o detalle > 12, en unifiedTall y ambientTall),
+  `Decision` expone `topSafeFadeFrac`/`hasTopTextOrFace` desde las cajas
+  Vision (el fade se acorta justo sobre el margen libre del título), una
+  dilución cromática vertical hacia el color de esquinas mata la columna
+  estirada, y las caras se filtran por confianza ≥ 0,40 con peso proporcional.
+- **Atasco 1:1 (P0)**: `MusicContent.id` cambia a `-anim` al aparecer el
+  clip (SpringBoard reevalúa el layout); `artQueue` pasa a `OperationQueue`
+  serie con prioridades (actual `.veryHigh`, vecinos `.low`, poda
+  `.veryLow`) vía `enqueueArt`; `animPromotedHash` corre también offline;
+  la ruta clásica solo publica `1x1` si hay `3x4`.
+- **Carreras**: `streamRequestID`/`currentFile`/`prefetchRequestID` se
+  espejan bajo `NSLock` (didSet cortos) y los cancelCheck leen el espejo;
+  `mediaServicesWereLost` ya no reconstruye con el demonio caído (solo
+  snapshot; reconstruye Reset, con relanzamiento si no hay URL/copia);
+  `markPlaying` no arranca el reloj resolviendo; `elapsedNow` respeta
+  `pendingStartMs`; `waitingTicks` se resetea en playing/paused.
+- **Red**: rango también en la query sin re-escapar firmas y un 200 con
+  `&range=` ya no trunca ni termina la descarga en 1 MB; temporales de
+  chunk limpiados también en fallo de red; `streamCache` se invalida ante
+  fallo de stream (cambio WiFi↔5G) y poda expirados al insertar;
+  `ensureVisitorData` propaga cancelación en la búsqueda general.
+- **WebKit/servidor**: callbacks del scheme handler siempre en main
+  (sin lock, sin llamadas desde global); `pendingCache` no hereda
+  `dl:`/`search:` viejos tras reload y acota `dl:` a 24; `fire()` para
+  llamadas sin retorno en el shim; puerto 8787 también en el fallback;
+  timeout de cabeceras cancelable en la cola del servidor; ETag con
+  milisegundos + 304; sin Content-Length en 204/304; `.nv` conservados
+  en el barrido v22 y limpiados con su grupo en la poda.
+- **Gate sin envenenar**: al vencer por hash cambiado, el artID es
+  `-pending` y no se actualiza lastGood; un fallo de red deja latch
+  (`artworkFailedHash`) para publicar el título real al instante.
+
+Pendiente en dispositivo: STARBOY tras regenerar portadas (título nítido,
+sin rayas al reloj); salto N+2 bloqueado expandiendo; WiFi→5G a mitad de
+stream; log con `ytm ok/fallback` en búsquedas.

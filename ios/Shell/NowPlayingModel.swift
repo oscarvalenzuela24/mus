@@ -88,8 +88,9 @@ final class NowPlayingModel: MediaSessionRepresentable {
         // Nunca publicar AnimatedArtwork solo [.square]: SpringBoard cachea animID como 1:1.
         let hasAnimated = (tall != nil)
         let hasTallStatic = !hasAnimated && (tj.map { FileManager.default.fileExists(atPath: $0.path) } ?? false)
+        let baseContentID = "mus-\(LocalPlayer.stableHash(title + "|" + artist))"
         return MusicContent(
-            id: "mus-\(LocalPlayer.stableHash(title + "|" + artist))",
+            id: hasAnimated ? "\(baseContentID)-anim" : baseContentID,
             songTitle: title,
             artistName: artist,
             albumName: "",

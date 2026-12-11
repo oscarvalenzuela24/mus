@@ -129,7 +129,11 @@ enum ArtworkComposer {
             if decision.useCrop, let fb = aspectFill(cg, size: size, offX: decision.offX, offY: decision.offY) {
                 return Layers(cover: fb, ext: fb, extSoft: nil, fullBleed: true, anchorX: decision.anchorX, anchorY: decision.anchorY, zoomFactor: decision.zoom)
             }
-            guard let pair = unifiedTall(cg, size: size, soft: soft) ?? ambientTall(cg, size: size, soft: soft) else { return nil }
+            guard let pair = unifiedTall(
+                cg, size: size, soft: soft,
+                topSafeFadeFrac: decision.topSafeFadeFrac,
+                hasTopCritical: decision.hasTopTextOrFace
+            ) ?? ambientTall(cg, size: size, soft: soft) else { return nil }
             return Layers(cover: cg, ext: pair.ext, extSoft: pair.soft, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
         }
         return Layers(cover: cg, ext: cg, extSoft: nil, fullBleed: false, anchorX: 0.5, anchorY: 0.5, zoomFactor: 1)
@@ -163,22 +167,30 @@ enum ArtworkComposer {
         // campo desde 1 fila, el campo coincide con la fila real de los
         // glifos y la mascara propia apenas los toca.
         var topDetail = 0.0
+        var topEdgeFrac = 0.0
         if let tc = CGContext(data: nil, width: W, height: coverH, bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb, bitmapInfo: bitmapInfo), let td = tc.data {
             tc.interpolationQuality = .high
             tc.draw(cg, in: CGRect(x: 0, y: 0, width: W, height: coverH))
             let tp = td.bindMemory(to: UInt8.self, capacity: W * coverH * 4)
-            let rows10 = max(2, Int(Double(coverH) * 0.10))
-            var eng = 0.0, cnt = 0
-            for yy in 0..<rows10 { for xx in 0..<(W - 1) {
+            let rows12 = max(2, Int(Double(coverH) * 0.12))
+            var eng = 0.0, edges = 0, cnt = 0
+            for yy in 0..<min(rows12, coverH) { for xx in 0..<(W - 1) {
                 let i0 = yy * W * 4 + xx * 4, i1 = i0 + 4
                 let l0 = 0.299 * Double(tp[i0 + 2]) + 0.587 * Double(tp[i0 + 1]) + 0.114 * Double(tp[i0])
                 let l1 = 0.299 * Double(tp[i1 + 2]) + 0.587 * Double(tp[i1 + 1]) + 0.114 * Double(tp[i1])
-                eng += abs(l1 - l0); cnt += 1
+                let d = abs(l1 - l0)
+                eng += d
+                if d > 22 { edges += 1 }
+                cnt += 1
             } }
-            if cnt > 0 { topDetail = eng / Double(cnt) }
+            if cnt > 0 {
+                topDetail = eng / Double(cnt)
+                topEdgeFrac = Double(edges) / Double(cnt)
+            }
         }
-        let fhEff = topDetail > 40 ? 12 : fh
-        let seamRowsEff = topDetail > 40 ? max(1, Int(Double(coverH) * 0.015)) : max(1, Int(Double(coverH) * 0.04))
+        let hasTopDetailA = topEdgeFrac > 0.025 || topDetail > 12.0
+        let fhEff = hasTopDetailA ? 12 : fh
+        let seamRowsEff = hasTopDetailA ? max(1, Int(Double(coverH) * 0.015)) : max(1, Int(Double(coverH) * 0.04))
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
         let ciCtx = isBackgrounded ? ciSoft : ci
         ctx.interpolationQuality = .high
@@ -285,7 +297,14 @@ enum ArtworkComposer {
     /// extendido por clamp + blur a media resolución. El fundido smoothstep
     /// solo cambia nitidez, nunca geometría: sin costura por construcción
     /// (sustituye al fondo aspect-fill torcido de v11, de otra escala).
-    private static func unifiedTall(_ cg: CGImage, size: CGSize, soft: Bool, neutral: Bool = false) -> (ext: CGImage, soft: CGImage?)? {
+    private static func unifiedTall(
+        _ cg: CGImage,
+        size: CGSize,
+        soft: Bool,
+        neutral: Bool = false,
+        topSafeFadeFrac: CGFloat = 0.32,
+        hasTopCritical: Bool = false
+    ) -> (ext: CGImage, soft: CGImage?)? {
         let W = Int(size.width.rounded()), H = Int(size.height.rounded())
         guard W > 2, H > 2 else { return nil }
         let coverH = Int((CGFloat(cg.height) * CGFloat(W) / CGFloat(max(1, cg.width))).rounded())
@@ -293,8 +312,6 @@ enum ArtworkComposer {
         let bot = 8
         let bandH = H - coverH - bot
         let ciCtx = isBackgrounded ? ciSoft : ci
-        // Fuente ya vertical o banda mínima: jamás recortar el frente a ciegas.
-        // Fondo = aspectFill difuminado; frente = arte entero (aspect-fit centrado).
         if bandH < 48 || coverH >= H - bot {
             guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
             ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
@@ -309,51 +326,87 @@ enum ArtworkComposer {
             ctx.interpolationQuality = .high
             ctx.draw(cg, in: CGRect(x: (CGFloat(W) - fw) * 0.5, y: (CGFloat(H) - fh) * 0.5, width: fw, height: fh))
             guard let canvas = ctx.makeImage() else { return nil }
-            return (canvas, nil) // tall estático: sin segunda variante que mezclar
-        }
-        // Frente nítido con el MISMO encuadre que el fondo; fundido smoothstep
-        // largo en su borde superior (se difumina EN el fondo, no sobre otra escala).
-        // Detalle en el borde superior (letras/pelo pegados): el fundido se
-        // acorta a 12 px como en ambientTall; si no, fundido largo normal.
-        var topDetailU = 0.0
-        if let tc = CGContext(data: nil, width: W, height: coverH, bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb, bitmapInfo: bitmapInfo), let td = tc.data {
-            tc.interpolationQuality = .high
-            tc.draw(cg, in: CGRect(x: 0, y: 0, width: W, height: coverH))
-            let tp = td.bindMemory(to: UInt8.self, capacity: W * coverH * 4)
-            let rows10 = max(2, Int(Double(coverH) * 0.10))
-            var eng = 0.0, cnt = 0
-            for yy in 0..<min(rows10, coverH) { for xx in 0..<(W - 1) {
-                let i0 = yy * W * 4 + xx * 4, i1 = i0 + 4
-                let l0 = 0.299 * Double(tp[i0 + 2]) + 0.587 * Double(tp[i0 + 1]) + 0.114 * Double(tp[i0])
-                let l1 = 0.299 * Double(tp[i1 + 2]) + 0.587 * Double(tp[i1 + 1]) + 0.114 * Double(tp[i1])
-                eng += abs(l1 - l0); cnt += 1
-            } }
-            if cnt > 0 { topDetailU = eng / Double(cnt) }
+            return (canvas, nil)
         }
 
-        // Mismo bitmap a media resolución: ancho completo, anclado abajo.
+        // Mismo bitmap a media resolucion (ahorra 4x memoria/CPU vs raster completo
+        // y sirve tanto para el fondo ambiental como para medir detalle/color superior).
         let W2 = max(2, W / 2), H2 = max(2, H / 2)
         let bottom2 = max(0, Int((CGFloat(bot) * CGFloat(H2) / CGFloat(H)).rounded()))
         let coverH2 = max(2, min(H2 - 1, Int((CGFloat(coverH) * CGFloat(H2) / CGFloat(H)).rounded())))
-        guard let coverContext = CGContext(data: nil, width: W2, height: coverH2, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
+        guard let coverContext = CGContext(data: nil, width: W2, height: coverH2, bitsPerComponent: 8, bytesPerRow: W2 * 4, space: srgb, bitmapInfo: bitmapInfo),
+              let cd = coverContext.data else { return nil }
         coverContext.interpolationQuality = .high
         coverContext.draw(cg, in: CGRect(x: 0, y: 0, width: W2, height: coverH2))
         guard let coverSmall = coverContext.makeImage() else { return nil }
+
+        // Medir bordes nitidos (letras/objetos) en el 15% superior y color medio de esquinas del 4% superior.
+        let cp = cd.bindMemory(to: UInt8.self, capacity: W2 * coverH2 * 4)
+        let rows15 = max(2, Int(Double(coverH2) * 0.15))
+        let rows4 = max(1, Int(Double(coverH2) * 0.04))
+        var eng = 0.0, edges = 0, cnt = 0
+        var cR = 0.0, cG = 0.0, cB = 0.0, cN = 0
+        let cornerW2 = max(4, W2 / 6)
+        for yy in 0..<min(rows15, coverH2) {
+            for xx in 0..<(W2 - 1) {
+                let i0 = yy * W2 * 4 + xx * 4, i1 = i0 + 4
+                let l0 = 0.299 * Double(cp[i0 + 2]) + 0.587 * Double(cp[i0 + 1]) + 0.114 * Double(cp[i0])
+                let l1 = 0.299 * Double(cp[i1 + 2]) + 0.587 * Double(cp[i1 + 1]) + 0.114 * Double(cp[i1])
+                let d = abs(l1 - l0)
+                eng += d
+                if d > 20 { edges += 1 }
+                cnt += 1
+                if yy < rows4 && (xx < cornerW2 || xx >= W2 - cornerW2) {
+                    cB += Double(cp[i0]); cG += Double(cp[i0 + 1]); cR += Double(cp[i0 + 2]); cN += 1
+                }
+            }
+        }
+        let topDetailU = cnt > 0 ? eng / Double(cnt) : 0
+        let topEdgeFrac = cnt > 0 ? Double(edges) / Double(cnt) : 0
+        let hasTopDetail = hasTopCritical || topEdgeFrac > 0.025 || topDetailU > 12.0
+        let cornerColor = cN > 0
+            ? UIColor(red: CGFloat(cR / Double(cN) / 255.0), green: CGFloat(cG / Double(cN) / 255.0), blue: CGFloat(cB / Double(cN) / 255.0), alpha: 1)
+            : UIColor.black
+
         let smallCanvas = CGRect(x: 0, y: 0, width: W2, height: H2)
         let aligned = CIImage(cgImage: coverSmall).transformed(by: CGAffineTransform(translationX: 0, y: CGFloat(bottom2)))
         var ambientCI = aligned.clampedToExtent()
-        if topDetailU > 40 {
-            // Disolver horizontalmente las columnas estiradas de letras/objetos del borde
-            // ANTES del gaussiano: sin esto quedan rayas de color hacia el reloj.
-            ambientCI = ambientCI.applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: 28.0, kCIInputAngleKey: 0.0])
+        if hasTopDetail {
+            // Disolver horizontalmente columnas de texto/objetos pegados al borde
+            // ANTES del gaussiano (radio ancho en W2=360 para matar letras grandes).
+            ambientCI = ambientCI.applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: 56.0, kCIInputAngleKey: 0.0])
         }
-        let ambient = ambientCI.applyingGaussianBlur(sigma: topDetailU > 40 ? 28 : 18).cropped(to: smallCanvas)
+        let ambient = ambientCI.applyingGaussianBlur(sigma: hasTopDetail ? 28 : 18).cropped(to: smallCanvas)
         let bgSmall = ciCtx.createCGImage(ambient, from: smallCanvas, format: .BGRA8, colorSpace: srgb)
+
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
         ctx.interpolationQuality = .high
         ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
         ctx.draw(bgSmall ?? coverSmall, in: CGRect(x: 0, y: 0, width: W, height: H))
-        let fadePx = topDetailU > 40 ? 12 : min(280, max(36, Int(Double(coverH) * 0.32)))
+
+        // Dilucion cromatica vertical sobre la banda estirada: en la costura (0)
+        // se respeta el fondo exacto (cero linea), hacia el reloj se funde hacia el
+        // color de esquinas eliminando cualquier columna/raya residual.
+        let seamY = bot + coverH
+        let washH = H - seamY
+        if washH > 0, let mWash = vMask(W, washH, stops: [(0, 0), (0.35, hasTopDetail ? 0.55 : 0.25), (1, hasTopDetail ? 0.88 : 0.45)]) {
+            ctx.saveGState()
+            ctx.clip(to: CGRect(x: 0, y: seamY, width: W, height: washH), mask: mWash)
+            ctx.setFillColor(cornerColor.cgColor)
+            ctx.fill(CGRect(x: 0, y: seamY, width: W, height: washH))
+            ctx.restoreGState()
+        }
+
+        // Fundido smoothstep de la portada: respeta el margen libre sobre texto/caras
+        // de Vision; si no hubo Vision pero hay bordes fuertes arriba, se acorta a 16-24 px.
+        let fadePx: Int
+        if hasTopCritical {
+            fadePx = min(240, max(12, Int((CGFloat(coverH) * topSafeFadeFrac).rounded())))
+        } else if hasTopDetail {
+            fadePx = min(24, max(12, Int(Double(coverH) * 0.03)))
+        } else {
+            fadePx = min(280, max(36, Int(Double(coverH) * 0.32)))
+        }
         let fadeFrac = CGFloat(fadePx) / CGFloat(max(1, coverH))
         var stops: [(CGFloat, CGFloat)] = [(0, 1), (1 - fadeFrac, 1)]
         for u in [0.25, 0.5, 0.75, 1.0] {
@@ -367,9 +420,7 @@ enum ArtworkComposer {
         } else {
             ctx.draw(cg, in: CGRect(x: 0, y: bot, width: W, height: coverH))
         }
-        // Oscurecido adaptativo superior SIEMPRE (neutro solo lo topa a 0,4: antes
-        // !neutral lo apagaba y el reloj quedaba sin protección en fallbacks).
-        // Se extiende sobre la zona fundida de la portada (alfa 0 abajo: sin línea).
+
         if bandH > 0, let snap = ctx.makeImage() {
             let stripH = max(1, H / 3)
             var Lb = 110.0
@@ -395,12 +446,9 @@ enum ArtworkComposer {
             }
         }
         guard let img = ctx.makeImage() else { return nil }
-        return (img, nil) // tall estático: sin segunda variante que mezclar
+        return (img, nil)
     }
 
-
-    /// Aspect-fill al tamaño dado con recorte desde (offX, offY) en píxeles de
-    /// la fuente (modo B). Sin offsets, centrado.
     private static func aspectFill(_ cg: CGImage, size: CGSize, offX: CGFloat = -1, offY: CGFloat = -1) -> CGImage? {
         guard let ctx = CGContext(data: nil, width: Int(size.width), height: Int(size.height),
                                   bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
