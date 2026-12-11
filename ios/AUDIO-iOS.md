@@ -2620,3 +2620,48 @@ lectura directa de cada bloque antes de tocarlo:
 Pendiente en dispositivo: STARBOY tras regenerar portadas (título nítido,
 sin rayas al reloj); salto N+2 bloqueado expandiendo; WiFi→5G a mitad de
 stream; log con `ytm ok/fallback` en búsquedas.
+
+## §47 Auditoría completa del <script> (Texto 25 + bloque medio): carreras, OAuth y controles finos
+
+Con el bloque medio entregado, Gemini cerró la auditoría JS sobre e484573;
+verificado bloque a bloque contra el repo e integrado (lo ya presente en
+§40–§46 no se duplicó):
+
+- **Carreras de arranque**: `__localLaunching` vive hasta confirmación del
+  token o timeout de 8 s (enterLocalMode ya no lo limpia síncrono);
+  `enterStreamMode` sin doble seek y con `__localEnteredAt` fresco; la
+  intercepción onState revalida identidad tras los awaits y ajusta la
+  posición por el tiempo transcurrido.
+- **Sesión/OAuth**: `logoutSpotify` reinicia `__sdkInitStarted`, para el
+  audio local, cierra panel/home y limpia página/tokenRefresh/flags
+  (helper `clearPageCache`); `forceRelogin` comparte la limpieza;
+  `spotifyLogin` no deja `__loginInFlight` colgado (Tizen/cancel/sha256 fail),
+  decodificación de código/state a prueba de excepciones, intercambio con
+  timeout y reintento posible, CSRF también si `state` viene vacío.
+- **Bloque medio**: el guardián no puede rearmarse ya dentro de `localMode`
+  (promesas `play()` pendientes se re-pausan al resolver); `recoverLocal`
+  re-chequea modo/sesión tras cada await, `status 0` ya no es éxito, sin
+  play vacío ni offset en contexto artist, y `on404Retry` sin doble
+  reconexión; transfers actualizan estado Connect al instante y en orden
+  correcto (parar local → guardian → SDK); foreground sin despertar el
+  guardián en pausa ni reconectar con el token caducado.
+- **Controles**: play/pause en localMode sin título ya no caen al vacío;
+  Prev reinicia una sola vez (posición local actualizada); seek saneado
+  en todos los caminos; fast-path SDK exige `hasTitle`, usa `seekMs`
+  saneado y conserva `on404Retry` en su fallback; confirmación tardía
+  única y cancelada al entrar en nativo o cerrar sesión.
+- **Poll/UI/letras**: `pollPlayer` en local respeta sesión y backoff 429;
+  `playBody` no pisa `localMode` y usa duración del track; Aleatorio de
+  playlist usa `playContext(..., {shuffle:true})` en ambos caminos;
+  `heroFocal` aplica su caché; `loadLyrics` no pisa mensajes ajenos;
+  `fetchOneLrc` respeta el cortacircuitos 429; cola visible también en
+  local (stream y descargas) sin consultar a Spotify; volumen por clic
+  proporcional; Escape cierra lo superior; `vividTV` a prueba de colores
+  no-hex; `@keyframes fadeIn` único; hash sin literales BigInt (parsea en
+  Tizen viejo); `__tallReady` no-op (el tall lo sirve Swift desde disco).
+
+Pendiente en dispositivo: login/logout completos sin SDK muerto, controles
+del Lock online/offline repetidos con el guardián ya mudo, Aleatorio de
+playlist en streaming, y cola visible en local. Si Gemini entrega el
+archivo completo parcheado, se reconcilia contra esta §47 antes de
+sustituir nada.
