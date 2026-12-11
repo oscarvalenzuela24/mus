@@ -380,12 +380,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // Al volver a primer plano, avisar al JS: puede haber perdido el
         // dispositivo Connect (404) y necesita reconectar/reanudar.
         shellTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            guard let self else { return }
             // iOS cierra los sockets de escucha al suspender la app: revivir el servidor local.
             LocalServer.shared.ensureRunning()
-            self.player.forcePushLocalState() // estado fresco en pendingCache y enviado SIN rebote async
+            self?.player.forcePushLocalState() // estado fresco en pendingCache y enviado SIN rebote async
             // Estado fresco ANTES que cualquier entrega (un solo conductor):
-            self.replayPending()
+            self?.replayPending()
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
             // El fin/error pendiente va ANTES que los comandos Y solo se limpia
             // si la entrega tiene exito; si lo hubo, los next/prev/toggle
