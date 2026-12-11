@@ -468,30 +468,49 @@ enum ArtworkComposer {
 
 enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, allowBackground: Bool = false, onTallDone: (() -> Void)? = nil) {
-        if ArtworkComposer.isBackgrounded && !allowBackground { return }
-        // El nombre lo decide la imagen QUE SE GENERA (resuelta), no la
-        // preferencia del llamador: si no, con auto-B el clip se escribe
-        // como v8a y los lectores lo buscan como v8b (nunca aparece).
+        let bgEntry = ArtworkComposer.isBackgrounded
+        if bgEntry && !allowBackground { return }
+        // El nombre lo decide la imagen QUE SE GENERA (resuelta), no la preferencia del llamador.
         let resolved: Bool
         if let cg0 = ArtworkComposer.normalizedForDecision(image) {
             resolved = ArtworkComposer.resolvedFullBleed(cg: cg0, preferFull: fullBleed)
         } else { resolved = fullBleed }
-        render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: resolved,
-               out: dir.appendingPathComponent("art-\(hash)_3x4v12\(resolved ? "b" : "a").mp4"))
-        onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
+        let tallURL = dir.appendingPathComponent("art-\(hash)_3x4v12\(resolved ? "b" : "a").mp4")
+        let tallJpegURL = dir.appendingPathComponent("art-\(hash)_tall12\(resolved ? "b" : "a").jpg")
+        let tallOk = render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: resolved,
+                            allowBackground: allowBackground, out: tallURL, jpegOut: tallJpegURL)
+        if tallOk {
+            let nvMarker = dir.appendingPathComponent("art-\(hash)_3x4v12a.nv")
+            if !resolved && (bgEntry || ArtworkComposer.isBackgrounded) {
+                try? Data().write(to: nvMarker) // _a provisional sin Vision: reevaluar al despertar (§44)
+            } else {
+                try? FileManager.default.removeItem(at: nvMarker)
+                if resolved {
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent("art-\(hash)_3x4v12a.mp4"))
+                }
+            }
+            onTallDone?()
+        }
         if ArtworkComposer.isBackgrounded && !allowBackground { return }
-        render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
-               out: dir.appendingPathComponent("art-\(hash)_1x1v3.mp4"))
+        _ = render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
+                   allowBackground: allowBackground, out: dir.appendingPathComponent("art-\(hash)_1x1v3.mp4"))
     }
 
-    private static func render(image: UIImage, size: CGSize, mode: ArtworkMode, fullBleed: Bool = false, out: URL) {
-        if ArtworkComposer.isBackgrounded { return }
+    @discardableResult
+    private static func render(image: UIImage, size: CGSize, mode: ArtworkMode, fullBleed: Bool = false,
+                               allowBackground: Bool = false, out: URL, jpegOut: URL? = nil) -> Bool {
+        if ArtworkComposer.isBackgrounded && !allowBackground { return false }
         let fm = FileManager.default
-        if fm.fileExists(atPath: out.path) { return }
-        guard let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall, fullBleed: fullBleed) else { return }
+        if fm.fileExists(atPath: out.path) { return true }
+        guard let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall, fullBleed: fullBleed) else { return false }
+        if mode == .tall, let jpegOut, !fm.fileExists(atPath: jpegOut.path),
+           let frame = ArtworkComposer.firstFrame(L, size: size, mode: .tall),
+           let data = frame.jpegData(compressionQuality: 0.90) {
+            try? data.write(to: jpegOut, options: .atomic)
+        }
         let tmpOut = out.deletingLastPathComponent().appendingPathComponent(out.lastPathComponent + ".tmp-" + UUID().uuidString + ".mp4")
         try? fm.removeItem(at: tmpOut)
-        guard let writer = try? AVAssetWriter(outputURL: tmpOut, fileType: .mp4) else { return }
+        guard let writer = try? AVAssetWriter(outputURL: tmpOut, fileType: .mp4) else { return false }
         let settings: [String: Any] = [
             AVVideoCodecKey: AVVideoCodecType.h264,
             AVVideoWidthKey: size.width, AVVideoHeightKey: size.height,
@@ -512,10 +531,9 @@ enum ArtworkVideoMaker {
         writer.add(input)
         writer.startWriting()
         writer.startSession(atSourceTime: .zero)
-        guard let pool = adaptor.pixelBufferPool else { writer.cancelWriting(); return }
+        guard let pool = adaptor.pixelBufferPool else { writer.cancelWriting(); try? fm.removeItem(at: tmpOut); return false }
 
-        // Tall ESTATICO: se rasteriza UNA vez y se copia a cada buffer (6 fps x 5 s;
-        // antes: 60 draw+blend identicos). Square conserva su respiro a 12 fps.
+        // Tall ESTATICO: se rasteriza UNA vez y se copia a cada buffer (6 fps x 5 s).
         let fps = mode == .tall ? 6 : 12, frames = fps * 5
         var staticFrame: Data?
         var staticBpr = 0
@@ -541,7 +559,7 @@ enum ArtworkVideoMaker {
             }
             if abort { break }
             var pb: CVPixelBuffer?
-            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb) == kCVReturnSuccess, let buffer = pb else { break }
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pb) == kCVReturnSuccess, let buffer = pb else { abort = true; break }
             CVPixelBufferLockBaseAddress(buffer, [])
             defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
             if let sf = staticFrame {
@@ -562,7 +580,7 @@ enum ArtworkVideoMaker {
                 guard let ctx = CGContext(data: CVPixelBufferGetBaseAddress(buffer),
                                           width: Int(size.width), height: Int(size.height), bitsPerComponent: 8,
                                           bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                                          space: ArtworkComposer.srgb, bitmapInfo: ArtworkComposer.bitmapInfo) else { break }
+                                          space: ArtworkComposer.srgb, bitmapInfo: ArtworkComposer.bitmapInfo) else { abort = true; break }
                 ArtworkComposer.draw(L, in: ctx, size: size, phase: Double(f) / Double(frames), mode: mode)
             }
             if adaptor.append(buffer, withPresentationTime: CMTime(value: Int64(f), timescale: Int32(fps))) { written += 1 }
@@ -570,15 +588,24 @@ enum ArtworkVideoMaker {
         input.markAsFinished()
         let sem = DispatchSemaphore(value: 0)
         writer.finishWriting { [writer] in
-            _ = writer // retenerlo hasta que el sistema confirme el fin: soltarlo antes puede colgar el pipeline
+            _ = writer // retenerlo hasta que el sistema confirme el fin
             sem.signal()
         }
         if sem.wait(timeout: .now() + 10) == .timedOut {
             writer.cancelWriting()
-            if sem.wait(timeout: .now() + 20) == .timedOut { return }
+            if sem.wait(timeout: .now() + 20) == .timedOut { try? fm.removeItem(at: tmpOut); return false }
         }
         if writer.status == .completed && written == frames && !abort {
-            try? fm.removeItem(at: out); try? fm.moveItem(at: tmpOut, to: out)
-        } else { try? fm.removeItem(at: tmpOut) }
+            do {
+                _ = try fm.replaceItemAt(out, withItemAt: tmpOut)
+            } catch {
+                try? fm.removeItem(at: out)
+                try? fm.moveItem(at: tmpOut, to: out)
+            }
+            return fm.fileExists(atPath: out.path)
+        } else {
+            try? fm.removeItem(at: tmpOut)
+            return false
+        }
     }
 }

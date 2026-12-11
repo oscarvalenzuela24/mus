@@ -39,7 +39,7 @@ struct MusApp: App {
         // Barrer descargas interrumpidas (.part) de sesiones anteriores. Síncrono
         // a propósito: en async podría borrar el .part de una descarga temprana.
         if let names = try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path) {
-            for name in names where name.contains(".part-") {
+            for name in names where name.contains(".part-") || (name.hasPrefix("art-") && name.contains(".tmp-")) {
                 try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(name))
             }
         }

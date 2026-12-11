@@ -2496,3 +2496,46 @@ Pendiente en dispositivo: descargar 2 canciones (aparecen con portada,
 sobreviven a reabrir, suenan en modo avión); playlist online Play→2 s→
 bloquear→Siguiente×3 en 3:4 con controles sanos; sesiones largas
 bloqueadas con título/portada/barra fieles a lo que suena.
+
+## §44 Auditoría completa: render real en background, sin carreras al desbloquear y disco mandando (Texto 23)
+
+Gemini auditó el snapshot entero (14 bugs); verificado por lectura directa
+del repo (los agentes se interrumpieron; cada bloque se contrastó con el
+código real antes de tocarlo). Hallazgo central confirmado: `render()` de
+`ArtworkVideoMaker` ignoraba `allowBackground` (abortaba siempre en
+background) y `makeClips` disparaba `onTallDone` aunque no escribiera
+nada — el fix de §43 para la pista actual era inoperante.
+
+- **ArtworkVideoMaker reescrito**: `render` devuelve Bool real y respeta
+  `allowBackground`; `onTallDone` solo si el tall se escribió; escritura
+  atómica con `replaceItemAt` (fallback remove+move); el JPEG tall se
+  genera desde el mismo Layers; marca `.nv` para `_a` provisionales sin
+  Vision (se reevalúa al despertar y se retira el `_a` al llegar el `_b`).
+- **WebShell sin carreras**: el timeout del shim resuelve `''` en vez de
+  colgar la Promise; `push()` se aplica inline si ya está en main y
+  `didBecomeActive` fuerza `forcePushLocalState()` antes de replay+foreground;
+  reintentos de fin con identidad de fichero; `webView` opcional en los
+  evaluate calientes; `saveFile` decodifica/escribe en cola utility y
+  responde en main (sin bloquear la UI con hasta 5 MiB).
+- **LocalPlayer**: `gateHash` (el gate vencido publica título real con
+  artID `-pending` sin envenenar lastGood); fallo de ítem bloqueado avanza
+  por espejo o libera con `onError` (sin rescate falso); fin de stream sin
+  espejo mantiene bgTask para que JS avance; `startedAt` no corre en vacío
+  al resolver; resets de promoción/pausa por pista; Prev fiable también en
+  stream; repeat-context de un tema en stream; dedupe único de renders
+  (`generatingHashes` compartido, nombre resuelto en foreground); disco
+  manda en la ruta clásica `animatedArtwork`; mediaServices reconstruye
+  con `pendingStartMs` (sin seek prematuro) y relanza el stream si no hay
+  URL, o usa la copia local si la hay.
+- **LocalServer/MusApp**: `bind()` con NSLock (sin carrera ok/signaled al
+  vencer el timeout), `Cache-Control: no-cache` en `art-*` (un tall
+  regenerado ya no queda congelado en WebKit), timeout idle de conexión
+  30 s (auditoría propia), y limpieza de `.tmp-*.mp4` huérfanos al arrancar.
+
+Auditoría propia adicional: 0 force-unwraps/`try!` en todo el shell Swift;
+sin otros riesgos nuevos claros (JSON.parse de JS concentrado en rutas con
+try/catch; el resto ya cubierto por §36–§43).
+
+Pendiente en dispositivo: playlist online bloqueada (next/prev/pausa/fin
+sin perder 3:4 ni soltar la sesión), desbloqueo tras horas en 2.º plano
+con título/portada fieles, y descargas offline intactas.

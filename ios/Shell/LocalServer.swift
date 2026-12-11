@@ -59,26 +59,41 @@ final class LocalServer {
         guard let l = try? NWListener(using: params) else { return false }
         l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
         let sem = DispatchSemaphore(value: 0)
+        let stateLock = NSLock()
         var ok = false
-        var signaled = false // el handler corre siempre en `queue` (serie)
+        var signaled = false
         l.stateUpdateHandler = { [weak self, weak l] st in
             switch st {
             case .ready:
-                if !signaled { signaled = true; ok = true; sem.signal() }
+                stateLock.lock()
+                let first = !signaled
+                if first { signaled = true; ok = true }
+                stateLock.unlock()
+                if first { sem.signal() }
             case .failed, .cancelled:
-                if !signaled { signaled = true; sem.signal() }
+                stateLock.lock()
+                let first = !signaled
+                if first { signaled = true }
+                stateLock.unlock()
+                if first { sem.signal() }
                 else { self?.listenerDied(l) }
             default: break
             }
         }
         l.start(queue: queue)
         _ = sem.wait(timeout: .now() + 3)
-        if ok { listener = l; running = true } else { l.cancel() }
-        return ok
+        stateLock.lock()
+        let bound = ok
+        signaled = true
+        stateLock.unlock()
+        if bound { listener = l; running = true } else { l.cancel() }
+        return bound
     }
 
     private func handle(_ conn: NWConnection) {
         conn.start(queue: queue)
+        // Conexion idle (slow-loris local): cancelar a los 30 s sin respuesta completa.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { conn.cancel() }
         readRequest(conn, buffer: Data())
     }
 
@@ -156,7 +171,7 @@ final class LocalServer {
             var h = extra
             h["Content-Type"] = MusSchemeHandler.mime(for: name)
             if name.hasPrefix("art-") {
-                h["Cache-Control"] = "public, max-age=31536000, immutable"
+                h["Cache-Control"] = "no-cache" // un _tall12 regenerado no debe quedar congelado en WebKit (§44)
                 if let attrs = try? FileManager.default.attributesOfItem(atPath: MusSchemeHandler.musDir.appendingPathComponent(name).path),
                    let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 {
                     h["ETag"] = "\"\(total)-\(Int(mt))\""

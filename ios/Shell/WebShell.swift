@@ -27,7 +27,7 @@ if (!window.NativeBridge) {
     return new Promise(function(res) {
       var id = ++__seq; __pending[id] = res;
       window.webkit.messageHandlers.musBridge.postMessage({ id: id, m: m, a: a || [] });
-      setTimeout(function(){ delete __pending[id]; }, 30000);
+      setTimeout(function(){ if (__pending[id]) { var fn = __pending[id]; delete __pending[id]; fn(''); } }, 30000);
     });
   }
   /* Base canonica de portada (variable de clausura: las propiedades de un
@@ -380,10 +380,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // Al volver a primer plano, avisar al JS: puede haber perdido el
         // dispositivo Connect (404) y necesita reconectar/reanudar.
         shellTokens.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
             // iOS cierra los sockets de escucha al suspender la app: revivir el servidor local.
             LocalServer.shared.ensureRunning()
+            self.player.forcePushLocalState() // estado fresco en pendingCache y enviado SIN rebote async
             // Estado fresco ANTES que cualquier entrega (un solo conductor):
-            self?.replayPending()
+            self.replayPending()
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
             // El fin/error pendiente va ANTES que los comandos Y solo se limpia
             // si la entrega tiene exito; si lo hubo, los next/prev/toggle
@@ -436,13 +438,13 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                     self.pendingLocalEnded = true
                     return
                 }
-                self.webView.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(endedFile)))") { [weak self] _, error in
+                self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(endedFile)))") { [weak self] _, error in
                     guard let self, error != nil else { return }
                     self.pendingEndedFile = endedFile
                     self.pendingLocalEnded = true
                     for d in [2.0, 6.0, 15.0] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
-                            guard let self, self.pendingLocalEnded else { return }
+                            guard let self, self.pendingLocalEnded, self.pendingEndedFile == endedFile else { return }
                             self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(endedFile)))") { [weak self] _, e2 in
                                 if e2 == nil, self?.pendingEndedFile == endedFile { self?.pendingLocalEnded = false; self?.pendingEndedFile = "" }
                             }
@@ -460,7 +462,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                     self.pendingLocalError = (msg, failedFile)
                     return
                 }
-                self.webView.evaluateJavaScript(js) { [weak self] _, error in
+                self.webView?.evaluateJavaScript(js) { [weak self] _, error in
                     guard let self, error != nil else { return }
                     self.pendingLocalError = (msg, failedFile)
                     for d in [2.0, 6.0, 15.0] {
@@ -526,7 +528,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         }, completion: { [weak self] _ in
             guard let self else { return }
             self.webView.frame = CGRect(origin: .zero, size: size)
-            self.webView.evaluateJavaScript("window.dispatchEvent(new Event('resize'))", completionHandler: nil)
+            self.webView?.evaluateJavaScript("window.dispatchEvent(new Event('resize'))", completionHandler: nil)
         })
     }
 
@@ -589,7 +591,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private func push(cacheKey: String, value: String, force: Bool = false) {
-        DispatchQueue.main.async { [weak self] in
+        let apply = { [weak self] in
             guard let self else { return }
             // Sin cambios no hay que despertar al WebContent (localState/debug se empujaban 0,5-2 s sin parar).
             if !force, self.pendingCache[cacheKey] == value { return }
@@ -604,6 +606,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             let js = "window.__bridgePush && window.__bridgePush(\(jsQuote(cacheKey)), \(jsQuote(value)))"
             self.webView?.evaluateJavaScript(js, completionHandler: nil)
         }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
 
     private func replayPending() {
@@ -670,7 +673,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         DispatchQueue.main.async { [weak self] in
             if originalAt == nil { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
             var answered = false
-            self?.webView.evaluateJavaScript(js) { [weak self] _, error in
+            self?.webView?.evaluateJavaScript(js) { [weak self] _, error in
                 answered = true
                 guard let self else { return }
                 if error != nil {
@@ -802,13 +805,20 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             if let u = URL(string: s(0)), let sch = u.scheme, (sch == "http" || sch == "https") { UIApplication.shared.open(u) }
         case "listDownloads": refreshDownloadsCache()
         case "saveFile":
-            let okSave = downloader.saveFile(name: s(0), base64: s(1))
-            if !okSave {
-                debugRing.append("[\(Date())] save-err \(s(0))")
-                if debugRing.count > 300 { debugRing.removeFirst(debugRing.count - 300) }
-                flushDebugRing(force: false)
+            let fname = s(0), b64 = s(1)
+            fsQueue.async { [weak self] in
+                guard let self else { return }
+                let okSave = self.downloader.saveFile(name: fname, base64: b64)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if !okSave {
+                        self.debugRing.append("[\(Date())] save-err \(fname)")
+                        if self.debugRing.count > 300 { self.debugRing.removeFirst(self.debugRing.count - 300) }
+                        self.flushDebugRing(force: false)
+                    }
+                    self.reply(id: id, value: okSave ? "1" : "")
+                }
             }
-            reply(id: id, value: okSave ? "1" : "")
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
         case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)), expectedMs: n(3))
         case "playOnlineStreamNative":
