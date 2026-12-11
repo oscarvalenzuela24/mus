@@ -516,11 +516,8 @@ final class LocalPlayer: NSObject {
         observe(AVAudioSession.mediaServicesWereLostNotification) { [weak self] _ in
             guard let self else { return }
             if !self.currentFile.isEmpty {
-                let wasPlaying = self.isPlayingNow || self.userWantsPlaying
-                let ct = self.player.currentTime()
                 self.mediaResetSnapSec = self.elapsedNow()
                 self.mediaResetWasPlaying = self.isPlayingNow || self.userWantsPlaying
-                }
             }
             if self.webPlaying {
                 self.keepAlivePlayer = nil; self.keepAliveLooper = nil
@@ -533,7 +530,6 @@ final class LocalPlayer: NSObject {
             if !self.currentFile.isEmpty {
                 self.lastClaimAt = .distantPast
                 self.interruptionActive = false
-                let wasPlaying = self.isPlayingNow || self.userWantsPlaying
                 let snapSec = self.mediaResetSnapSec ?? self.elapsedNow()
                 let wasPlaying = self.mediaResetSnapSec != nil ? self.mediaResetWasPlaying : (self.isPlayingNow || self.userWantsPlaying)
                 self.mediaResetSnapSec = nil
