@@ -519,10 +519,12 @@ enum Innertube {
             return sc
         }
         // Orden estricto con desempate por indice (la tolerancia ±4 s anterior no era transitiva).
-        let ranked = items.enumerated()
-            .map { (idx: $0.offset, item: $0.element, score: score($0.element)) }
-            .sorted { $0.score == $1.score ? $0.idx < $1.idx : $0.score < $1.score }
-            .map { $0.item }
+        var scored: [(idx: Int, item: [String: Any], score: Double)] = []
+        for (i, it) in items.enumerated() { scored.append((idx: i, item: it, score: score(it))) }
+        scored.sort { (a: (idx: Int, item: [String: Any], score: Double), b: (idx: Int, item: [String: Any], score: Double)) -> Bool in
+            a.score == b.score ? a.idx < b.idx : a.score < b.score
+        }
+        let ranked = scored.map { $0.item }
 
         var lastErr: Error?
         for item in ranked.prefix(5) {
