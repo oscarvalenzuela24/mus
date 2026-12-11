@@ -2712,3 +2712,148 @@ voz, transporte desde el Lock bloqueado (`connect-cmd ... -> 204/200` sin
 404 ni secuestro), llamada/Reel o AirPods fuera sin pausar Alexa, vuelta a
 «esta pantalla»/offline sin residuos, y STARBOY con `reason=` de v13 tras
 «Regenerar portadas».
+
+## §49 — Un solo poller Connect, tolerancia a item:null/204 y UI optimista (sin compilar aún)
+
+Sobre `fb18e00` (§48). Auditoría externa de 6 fallos verificada contra el repo;
+aplicada **sin compilar** (pendiente `./scripts/sync-web.sh` + verify + CI):
+
+- **Doble poller**: con Connect Nativo, `pollPlayer()` queda vigilante (solo
+  respalda si Swift lleva >18 s sin latido `__connectLastStateTs`) y el poll
+  principal pide `additional_types=track,episode`; sin `item` nunca se llama
+  a `onState` (ni en `pollPlayer` ni en `__connectNativeState`). Adiós 429.
+- **Swift**: `additional_types=track,episode` también en `pollConnectNow`;
+  `item:null` reintenta (1,4 s ×3, luego 4,5 s) sin vaciar UI; `204` tolerante
+  (pausa reflejada a los 3, fin de Connect recién a los 12, 429 logueado
+  `connect-429`); cada foto a JS lleva `ts` y se serializa con
+  `JSONSerialization` (adaptación: el paquete intercalaba crudo sin escapar).
+- **Caché/token**: `ended`/`movedLocal` ya no quedan en
+  `pendingCache["connectState"]` (se limpia al entrar/salir y en JS vía
+  `__bridgePush('connectState','')`); el refresco usa
+  `window.__refreshSpotifyTokenForNative` (la versión anterior buscaba
+  `window.spotifyToken`, que puede no ser global); fotos con `ts` >15 s o
+  anteriores a la última aplicada se descartan en JS.
+- **Sincronía app↔Swift**: `connectPoke()` (burst limpio tras elegir pista/
+  playlist/shuffle/volumen desde la app) disparado por tap en `spotifyApi`
+  para toda mutación `/me/player*` 2xx y al transferir a un externo;
+  `enterConnectMode` con el mismo dispositivo ya no pisa el estado de Swift
+  y limpia `localState` (push "none") al entrar. `play` desde el Lock sin
+  `device_id` primero (403 en Echo activa; el reintento 404 ya existía).
+- **UI optimista**: `spotifyControl` en Connect actualiza al instante con
+  `resync()` (adaptación: `now()` usa `base/at` globales, no `M.at`, y no
+  existe `render()` en este index), `posDirty`, `setPlay()` y `pending` 6 s.
+- **No duplicado**: el reintento `device_id` de `playBody` (404/403 + descarga
+  de externo) ya existía verificado; se conserva tal cual.
+
+Pendiente al compilar: `sync-web.sh`, `verify.sh all`, CI `xcode-27`, IPA.
+
+## §50 — Online local destrabado: fuera el secuestro Connect en pausa, reintento de stream y watchdog (sin compilar aún)
+
+Sobre §49 (árbol sin compilar). Auditoría externa verificada contra el repo:
+
+- **Poll/sec secuestro**: `pollPlayer()` ya solo entra en Connect con el
+  externo **sonando** (`isExt && r.json.is_playing`); un Alexa en pausa ya no
+  pausa el SDK ni borra el `AVPlayerItem`. `isExternalConnectActive()` jamás
+  devuelve `true` en `localMode`/activo local/preferencia local, exige
+  `M.playing` y baja la ventana `__lastDeviceId` a 45 s (sin la rama por
+  `currentDeviceName` viejo): ya no bloquea `recoverLocal`/`on404`/
+  `playTrackSmart` ni deja `devIdSnap=''` pegado. Al arrancar nativo
+  (`playOnlineStreamNative`/`playLocalFileNative`), WebShell limpia
+  `connectState` y avisa con `window.__exitConnectFromNative()`: Swift y JS
+  salen de Connect a la vez. `exitConnectMode(..., stopKeepAlive:false)` al
+  entrar en local/stream: sin doble pausa/play del looper contra
+  `resetPlayerPreservingMirror`.
+- **Stream robusto**: `retryCurrentStreamOnce` (un reintento por token:
+  invalida caché Innertube y re-resuelve desde la posición actual) enganchado
+  en `item.status == .failed`, `AVPlayerItemFailedToPlayToEndTime` y watchdog
+  de arranque (10 s sin `.readyToPlay` desde el attach; si el reintento ya se
+  usó, `onError` «stream colgado al iniciar»). Solo si `userWantsPlaying`.
+- **Fuera el corte por altavoz**: el rescate de `timeObserver` ya no aborta
+  por `routeIsSpeakerOnly()` (desenchufar auriculares ya lo gestiona
+  `routeChangeNotification`); rescata directo con claim+play.
+- **Sesión**: `claimAudioSession(force:)` reconfigura a
+  `.playback/.default/[]` si WebKit dejó mode/opciones propios (solo force +
+  fuente nativa); `play`/`playOnlineStream`/`resume` limpian
+  `interruptionActive` colgada antes de reclamar.
+
+Pendiente (orden del usuario: no compilar hasta los siguientes fixes):
+`sync-web.sh`, `verify.sh all`, commit/push, CI e IPA de §49+§50 juntos.
+Paquete para el auditor en `~/Descargas/mus-auditoria-online-local.md`
+(Innertube completo vía `Downloads.swift` + funciones online-local); falta
+su volcado `debugRing` desde el iPhone.
+
+## §51 — Smart Crop v13b: portada intacta en ambiental + verificación del recorte (sin compilar aún)
+
+Sobre §50 (árbol sin compilar). Paquete externo verificado contra el repo
+(`SMART-CROP-V13(1).md`, `ArtworkHybridV12(2).swift`,
+`ArtworkComposer-unifiedTall.swift`):
+
+- **Composición**: `unifiedTall` nuevo — en ambiental la portada se dibuja
+  una sola vez, opaca y sin máscara/fundido/oscurecido (ningún píxel suyo se
+  toca aunque Vision falle). La extensión superior sale de la fila superior
+  real (costura idéntica), el desenfoque horizontal crece con la distancia
+  (`boxBlurRow` en CPU con σ = 1.3·d o 2.4·d si hay detalle arriba), se mezcla
+  con el campo lejano (promedio 6 % superior) y se lava a esquinas; el
+  oscurecido del reloj vive solo en la extensión y el dither triangular se
+  aplica al cuantizar. Sin CoreImage en la ruta principal (solo queda en la
+  rama de lienzo casi lleno, sobre el fondo, nunca sobre la portada).
+- **Motor**: `ArtworkHybridV12.swift` reemplazado (misma API `Decision`/
+  `analyze`, `revision = 13`): análisis global a 1024 px y **verificación del
+  recorte** — antes de aceptar un full-bleed, OCR `.accurate` + caras solo
+  sobre las franjas que se cortarían (+10 % de solape), hasta 3 rondas; si ya
+  no cabe → ambiental con `reason=verify-cut`. Se omite con térmica
+  seria/crítica. Se mantienen umbral relativo, lisas, marcos, letterbox,
+  texto menor, caras diminutas y centrado óptico de v13.
+- **Integración**: `normalized` ya envolvía `trimmedContent` y
+  `normalizedForDecision` delega en él (paso 3 de la guía ya cumplido);
+  `sed tall12→tall13 / 3x4v12→3x4v13` ejecutado (sin restos; el repo ya
+  estaba en 13 desde §48). Ojo: v13b comparte sufijos `tall13` con la v13
+  anterior — en un iPhone que ya hubiera generado tall13 viejos manda el
+  botón «Regenerar portadas» una vez tras instalar.
+
+Pendiente (orden del usuario: no compilar hasta los siguientes fixes):
+`sync-web.sh`, `verify.sh all`, commit/push, CI e IPA de §49+§50+§51 juntos.
+Prueba esperada: STARBOY `critical-region-cut` con título nítido, retrato
+centrado `safe-joint-window`, polaroid `framed-cover`, y ninguna letra/cara
+del borde superior difuminada en ambiental.
+
+## §52 — Innertube blindado (IOS + sonda 403 + HLS + expire) y online local sin carreras
+
+Sobre §51. Auditoría externa sobre `Downloads.swift` + funciones online de
+`index.html` (verificada símbolo a símbolo contra el repo):
+
+- **Innertube**: tercer cliente `IOS` (20.10.4) entre `VISIONOS` y `TVHTML5`,
+  con cooldown por cliente (403/LOGIN_REQUIRED) y ordenación sanos→enfriados.
+  `request/httpGet/httpPost` con `timeoutSec/deadlineSec` configurables
+  (streaming usa 10/20-22 s, no los 30/105 de descargas; firmas compatibles
+  con `DownloadManager`). `searchMusic` corrige el parseo de runs (fuera
+  `"Song"`/`"12M plays"` como autor/duración; duración real vía
+  `parseDurationText`) y sube `clientVersion` WEB_REMIX; respaldo de búsqueda
+  general ahora `WEB` primero y `VISIONOS` solo si viene vacío, con soporte
+  `videoWithContextRenderer` en `collectVideos`.
+- **Resolución de stream**: `resolveAudio` elige por `audioIsDefault` y
+  rechazo de DRC/dobladas (`xtags drc=1`), sonda de 2 bytes anti-403
+  (`stream-probe-403` + cooldown 300 s) y respaldo `hlsManifestUrl`
+  (`stream-hls-ok`) solo en streaming. Caché de stream consciente de
+  `expire=` (no sirve URLs a <120 s de caducar) y tolerancia de duración
+  ±60 s con fallback (`stream-dur-fallback`) en vez de descarte duro a los 25 s.
+- **Online local sin pisadas**: `localSyncTick` ya no hace `resync` con el
+  `localState` viejo mientras hay lanzamiento en curso;
+  `enterStreamMode` limpia la caché `localState`, pausa Spotify sin esperar
+  (fire-and-forget, 700 ms fuera del arranque) e hidrata la cola en segundo
+  plano; `playTrackSmart`/`playContext` no bloquean tras `await` (750 ms de
+  carrera + guarda `__transportGen`) y no ejecutan `activateSdk()` en Connect.
+- **Connect sin interferencias al elegir en la app**: `playBody` prueba sin
+  `device_id` primero con Alexa activa (sin 403 de Echo) y avisa con
+  `pokeConnectNative()` en vez de 3×`pollPlayer`; `stopLocalAudio()` ya no
+  re-arma la MediaSession web en Connect ni para el nativo si no había local;
+  `pollPlayer` refresca `__connectLastStateTs` también desde JS y el rescate
+  por 204 exige >8000 ms (antes: 1 ms). `onState` acota a 1500 ms los fetch de
+  contexto/cola y revalida `isExternalConnectActive()` tras los awaits.
+  `spotifyControl` local con `resync()` optimista; `__localNativeError`
+  limpia `__localLaunching` al fallar el token en curso.
+
+Verificación en dispositivo (§52): 4 arranques online seguidos <2 s sin
+parpadeo a pausa/minuto viejo (`ytm ok`, `stream-probe-403`→IOS/HLS si toca),
+play/pause con altavoz sin corte a los 2 s, y en Alexa elegir pista tras >1 min
+sin robo al iPhone ni rearme web (Lock 3:4 <1 s vía poke).

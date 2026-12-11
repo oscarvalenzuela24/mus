@@ -1,6 +1,6 @@
 // ArtworkHybridV12.swift
 // Deterministic, content-aware 3:4 artwork analysis for mus iOS.
-// REVISIÓN 13 (drop-in): mismo API que v12 (`analyze`, `Decision`), el enum conserva el
+// REVISIÓN 13b (drop-in): mismo API que v12 (`analyze`, `Decision`), el enum conserva el
 // nombre para no tocar ningún call site. Cambios: ver SMART-CROP-V13.md.
 // Requires iOS 17+ (Vision, CoreGraphics, CoreVideo).
 
@@ -351,9 +351,121 @@ enum ArtworkHybridV12 {
             ))
         }
 
+        let grid = Grid(
+            mapWidth: mapWidth, mapHeight: mapHeight,
+            winWidth: winWidth, winHeight: winHeight,
+            slackX: slackX, slackY: slackY
+        )
+        let baseImportance = buildImportanceMap(raster, saliency: vision.saliency)
+        var regions = vision.regions
+
+        func rejected(_ reason: String, _ regs: [Region]) -> Decision {
+            // Margen superior libre de regiones críticas (coordenadas Vision: y=1 arriba).
+            let criticalTopMaxY = regs
+                .filter { ($0.kind.isCritical || $0.kind == .minorText) && $0.rect.maxY > 0.62 }
+                .map { $0.rect.maxY }
+                .max()
+            let topSafeFadeFrac: CGFloat
+            let hasTopTextOrFace: Bool
+            if let maxY = criticalTopMaxY {
+                let clearAbove = max(0, 1.0 - maxY)
+                topSafeFadeFrac = min(0.32, max(0.016, clearAbove * 0.85))
+                hasTopTextOrFace = maxY > 0.70
+            } else {
+                topSafeFadeFrac = 0.32
+                hasTopTextOrFace = false
+            }
+            return store(Decision(
+                useCrop: false,
+                offX: centered.offX, offY: centered.offY,
+                anchorX: 0.5, anchorY: 0.5, zoom: 1,
+                confidence: vision.confidence,
+                reason: reason,
+                topSafeFadeFrac: topSafeFadeFrac,
+                hasTopTextOrFace: hasTopTextOrFace
+            ))
+        }
+
+        // Buscar → verificar lo que se cortaría → (si Vision halla algo nuevo en las
+        // franjas eliminadas) añadirlo y buscar otra vez. Máx. 3 rondas.
+        for _ in 0..<3 {
+            var map = baseImportance
+            addRegionPriors(regions, to: &map, width: mapWidth, height: mapHeight)
+            map = smooth(map, width: mapWidth, height: mapHeight)
+            guard let outcome = searchWindow(map, regions: regions, visionConfidence: vision.confidence, grid: grid) else {
+                return rejected("no-window", regions)
+            }
+            guard outcome.accepted else { return rejected(outcome.reason, regions) }
+            let chosen = outcome.chosen
+
+            let extra = verifyCutStrips(image, chosen: chosen, grid: grid)
+            if !extra.isEmpty {
+                regions.append(contentsOf: extra)
+                continue
+            }
+
+            let focus = weightedCentroid(
+                map, width: mapWidth, height: mapHeight,
+                x0: chosen.x, y0: chosen.y,
+                widthInMap: winWidth, heightInMap: winHeight
+            )
+            let localX = (focus.x - CGFloat(chosen.x)) / CGFloat(winWidth)
+            let localY = (focus.y - CGFloat(chosen.y)) / CGFloat(winHeight)
+            return store(Decision(
+                useCrop: true,
+                offX: CGFloat(chosen.x) / CGFloat(mapWidth) * sourceWidth,
+                offY: CGFloat(chosen.y) / CGFloat(mapHeight) * sourceHeight,
+                anchorX: min(0.82, max(0.18, localX)),
+                // The rendering context is bottom-up while the UI anchor is top-down.
+                anchorY: min(0.82, max(0.18, 1 - localY)),
+                zoom: 1, // Never add a second, unscored zoom after selecting the crop.
+                confidence: min(1, max(0, vision.confidence * chosen.coverage * (1 - chosen.loss))),
+                reason: "safe-joint-window"
+            ))
+        }
+        return rejected("verify-cut", regions)
+    }
+
+    // MARK: - Ventana conjunta
+
+    private struct Grid {
+        let mapWidth: Int
+        let mapHeight: Int
+        let winWidth: Int
+        let winHeight: Int
+        let slackX: Int
+        let slackY: Int
+    }
+
+    private struct Candidate {
+        let x: Int
+        let y: Int
+        let score: Float
+        let loss: Float
+        let coverage: Float
+        let critical: Float
+        let sliced: Int
+    }
+
+    private struct SearchOutcome {
+        let chosen: Candidate
+        let accepted: Bool
+        let reason: String
+    }
+
+    private static func searchWindow(
+        _ importance: [Float],
+        regions allRegions: [Region],
+        visionConfidence: Float,
+        grid: Grid
+    ) -> SearchOutcome? {
+        let mapWidth = grid.mapWidth, mapHeight = grid.mapHeight
+        let winWidth = grid.winWidth, winHeight = grid.winHeight
+        let slackX = grid.slackX, slackY = grid.slackY
+        let totalEnergy = importance.reduce(0, +)
+        guard totalEnergy.isFinite, totalEnergy > 0.0005 else { return nil }
+
         let integral = summedArea(importance, width: mapWidth, height: mapHeight)
-        // Integrales ponderadas por posición: centroide de importancia dentro de cada
-        // ventana en O(1) (centrado óptico del sujeto).
         var xWeighted = importance
         var yWeighted = importance
         for yy in 0..<mapHeight {
@@ -365,13 +477,10 @@ enum ArtworkHybridV12 {
         }
         let integralX = summedArea(xWeighted, width: mapWidth, height: mapHeight)
         let integralY = summedArea(yWeighted, width: mapWidth, height: mapHeight)
-
-        let allRegions = vision.regions
         let hasCriticalRegion = allRegions.contains { $0.kind.isCritical }
         let stride = mapWidth + 1
-        var best: (x: Int, y: Int, score: Float, loss: Float, coverage: Float, critical: Float, sliced: Int)?
+        var best: Candidate?
 
-        // Search the complete 2D window.
         for y in 0...slackY {
             for x in 0...slackX {
                 let retained = rectSum(
@@ -394,27 +503,22 @@ enum ArtworkHybridV12 {
                 var marginPenalty: Float = 0
                 for region in allRegions {
                     let coverage = regionCoverage(region.rect, in: cropRect)
-                    // Los salientObject son señal blanda: con caras/texto presentes
-                    // pesan 0.4 en la puerta de cobertura.
                     let effW = (region.kind == .salientObject && hasCriticalRegion) ? region.weight * 0.4 : region.weight
                     var effCoverage = Float(coverage)
                     if region.kind == .minorText {
                         if coverage <= 0.04 {
-                            effCoverage = 1 // quitado limpio: no es una pérdida
+                            effCoverage = 1
                         } else if coverage < region.kind.minimumCoverage {
-                            sliced += 1 // partido a medias: lo peor visualmente
+                            sliced += 1
                         }
                     }
                     regionWeight += effW
                     retainedRegionWeight += effW * effCoverage
                     if region.kind.isCritical {
                         worstCritical = min(worstCritical, Float(coverage))
-                        // A text line wider than the crop is still a critical miss.
                         if coverage < region.kind.minimumCoverage {
                             hardMiss = true
                         } else {
-                            // Aire mínimo entre el sujeto/título y el borde del recorte,
-                            // solo en los ejes donde hay holgura que elegir.
                             var m: CGFloat = 1
                             if slackX > 0 {
                                 m = min(m, (region.rect.minX - cropRect.minX) / cropRect.width)
@@ -428,16 +532,13 @@ enum ArtworkHybridV12 {
                         }
                     }
                 }
-                let weightedCoverage = regionWeight > 0
-                    ? retainedRegionWeight / regionWeight : 1
+                let weightedCoverage = regionWeight > 0 ? retainedRegionWeight / regionWeight : 1
                 let edge = boundaryEnergy(
                     importance, width: mapWidth, height: mapHeight,
                     x: x, y: y, windowWidth: winWidth, windowHeight: winHeight,
                     insideEnergy: retained
                 )
 
-                // Centrado óptico: el centroide de importancia de la ventana debe caer
-                // cerca de su centro (en los ejes con holgura).
                 var subjectCenter: Float = 0
                 if retained > 0.0001 {
                     if slackX > 0 {
@@ -453,7 +554,6 @@ enum ArtworkHybridV12 {
                     subjectCenter = min(1, subjectCenter)
                 }
 
-                // Desempate estable hacia el centro de la fuente (muy bajo peso).
                 let dx = slackX > 0
                     ? abs((Float(x) + Float(winWidth) * 0.5) / Float(mapWidth) - 0.5) /
                         max(0.001, Float(slackX) / Float(mapWidth) * 0.5)
@@ -470,23 +570,17 @@ enum ArtworkHybridV12 {
                     hardMissPenalty + 3.0 * Float(sliced)
 
                 if best == nil || score < best!.score {
-                    best = (x, y, score, loss, weightedCoverage, worstCritical, sliced)
+                    best = Candidate(x: x, y: y, score: score, loss: loss,
+                                     coverage: weightedCoverage, critical: worstCritical, sliced: sliced)
                 }
             }
         }
+        guard let chosen = best else { return nil }
 
-        guard let chosen = best else { return centered }
-
-        let hasCritical = hasCriticalRegion
-        let weakVision = allRegions.isEmpty && vision.confidence < 0.08
-
-        // Umbral de pérdida relativo al área que se quita: si lo recortado pesa menos
-        // que el promedio de la imagen, el recorte es inocuo (retrato con fondo muy
-        // detallado, patrones, texturas). Tope 0.34 para no aceptar nunca recortes
-        // enormes (p. ej. banner 16:9) solo porque el contenido sea difuso.
+        let weakVision = allRegions.isEmpty && visionConfidence < 0.08
         let baseline = 1 - Float(winWidth * winHeight) / Float(mapWidth * mapHeight)
         let rawLimit: Float
-        if hasCritical {
+        if hasCriticalRegion {
             rawLimit = max(0.215, baseline * 0.95)
         } else if weakVision {
             rawLimit = max(0.215, baseline * 0.98)
@@ -494,65 +588,147 @@ enum ArtworkHybridV12 {
             rawLimit = max(0.215, baseline + 0.03)
         }
         let lossLimit = min(0.34, rawLimit)
-
         let accepted = chosen.loss <= lossLimit &&
             chosen.coverage >= 0.91 &&
-            (!hasCritical || chosen.critical >= 0.92) &&
+            (!hasCriticalRegion || chosen.critical >= 0.92) &&
             chosen.sliced == 0
+        let reason = chosen.sliced > 0 ? "text-sliced" :
+            chosen.loss > lossLimit ? "saliency-loss" :
+            chosen.coverage < 0.91 ? "region-retention" : "critical-region-cut"
+        return SearchOutcome(chosen: chosen, accepted: accepted, reason: reason)
+    }
 
-        // Margen superior libre de regiones críticas (coordenadas Vision: y=1 arriba)
-        // para que el canvas ambiental nunca diluya títulos ni caras pegados arriba.
-        let criticalTopMaxY = allRegions
-            .filter { ($0.kind.isCritical || $0.kind == .minorText) && $0.rect.maxY > 0.62 }
-            .map { $0.rect.maxY }
-            .max()
-        let topSafeFadeFrac: CGFloat
-        let hasTopTextOrFace: Bool
-        if let maxY = criticalTopMaxY {
-            let clearAbove = max(0, 1.0 - maxY)
-            topSafeFadeFrac = min(0.32, max(0.016, clearAbove * 0.85))
-            hasTopTextOrFace = maxY > 0.70
-        } else {
-            topSafeFadeFrac = 0.32
-            hasTopTextOrFace = false
-        }
+    // MARK: - Verificación quirúrgica de lo que se corta
 
-        guard accepted else {
-            let reason = chosen.sliced > 0 ? "text-sliced" :
-                chosen.loss > lossLimit ? "saliency-loss" :
-                chosen.coverage < 0.91 ? "region-retention" : "critical-region-cut"
-            return store(Decision(
-                useCrop: false,
-                offX: centered.offX,
-                offY: centered.offY,
-                anchorX: 0.5,
-                anchorY: 0.5,
-                zoom: 1,
-                confidence: vision.confidence,
-                reason: reason,
-                topSafeFadeFrac: topSafeFadeFrac,
-                hasTopTextOrFace: hasTopTextOrFace
+    private static func expandRect(_ rect: CGRect, x: CGFloat, y: CGFloat) -> CGRect {
+        let dx = max(0.003, rect.width * x)
+        let dy = max(0.004, rect.height * y)
+        return rect.insetBy(dx: -dx, dy: -dy).intersection(unitRect)
+    }
+
+    /// Segunda opinión solo sobre las franjas que el recorte elimina (más un solape del
+    /// 10 % hacia dentro para ver los objetos partidos casi enteros): OCR `.accurate` +
+    /// caras sobre un recorte pequeño y a escala local, que atrapa texto/caras pequeños
+    /// pegados al borde que el pase global (`.fast`, imagen entera) no vio. Devuelve las
+    /// regiones nuevas que el recorte cortaría o quitaría; vacío = recorte verificado.
+    /// Con térmica seria/crítica se omite (el pase global ya aceptó).
+    private static func verifyCutStrips(_ image: CGImage, chosen: Candidate, grid: Grid) -> [Region] {
+        let thermal = ProcessInfo.processInfo.thermalState
+        if thermal == .serious || thermal == .critical { return [] }
+
+        let mw = CGFloat(grid.mapWidth), mh = CGFloat(grid.mapHeight)
+        let window = CGRect(
+            x: CGFloat(chosen.x) / mw, y: CGFloat(chosen.y) / mh,
+            width: CGFloat(grid.winWidth) / mw, height: CGFloat(grid.winHeight) / mh
+        )
+        let overlapX = window.width * 0.10
+        let overlapY = window.height * 0.10
+        var probes: [(strip: CGRect, probe: CGRect)] = []
+        if window.minX > 0.004 {
+            probes.append((
+                CGRect(x: 0, y: 0, width: window.minX, height: 1),
+                CGRect(x: 0, y: 0, width: min(1, window.minX + overlapX), height: 1)
             ))
         }
+        if window.maxX < 0.996 {
+            let x0 = max(0, window.maxX - overlapX)
+            probes.append((
+                CGRect(x: window.maxX, y: 0, width: 1 - window.maxX, height: 1),
+                CGRect(x: x0, y: 0, width: 1 - x0, height: 1)
+            ))
+        }
+        if window.minY > 0.004 {
+            probes.append((
+                CGRect(x: 0, y: 0, width: 1, height: window.minY),
+                CGRect(x: 0, y: 0, width: 1, height: min(1, window.minY + overlapY))
+            ))
+        }
+        if window.maxY < 0.996 {
+            let y0 = max(0, window.maxY - overlapY)
+            probes.append((
+                CGRect(x: 0, y: window.maxY, width: 1, height: 1 - window.maxY),
+                CGRect(x: 0, y: y0, width: 1, height: 1 - y0)
+            ))
+        }
+        guard !probes.isEmpty else { return [] }
 
-        let focus = weightedCentroid(
-            importance, width: mapWidth, height: mapHeight,
-            x0: chosen.x, y0: chosen.y,
-            widthInMap: winWidth, heightInMap: winHeight
-        )
-        let localX = (focus.x - CGFloat(chosen.x)) / CGFloat(winWidth)
-        let localY = (focus.y - CGFloat(chosen.y)) / CGFloat(winHeight)
-        return store(Decision(
-            useCrop: true,
-            offX: CGFloat(chosen.x) / CGFloat(mapWidth) * sourceWidth,
-            offY: CGFloat(chosen.y) / CGFloat(mapHeight) * sourceHeight,
-            anchorX: min(0.82, max(0.18, localX)),
-            // The rendering context is bottom-up while the UI anchor is top-down.
-            anchorY: min(0.82, max(0.18, 1 - localY)),
-            zoom: 1, // Never add a second, unscored zoom after selecting the crop.
-            confidence: min(1, max(0, vision.confidence * chosen.coverage * (1 - chosen.loss))),
-            reason: "safe-joint-window"
-        ))
+        let imgW = CGFloat(image.width), imgH = CGFloat(image.height)
+        var found: [Region] = []
+        func isDuplicate(_ r: CGRect) -> Bool {
+            found.contains { existing in
+                let inter = existing.rect.intersection(r)
+                if inter.isNull { return false }
+                let union = existing.rect.width * existing.rect.height + r.width * r.height - inter.width * inter.height
+                return union > 0 && (inter.width * inter.height) / union > 0.5
+            }
+        }
+        func touches(_ r: CGRect, _ strip: CGRect) -> Bool {
+            let i = r.intersection(strip)
+            return !i.isNull && i.width * i.height > 0.06 * r.width * r.height
+        }
+
+        for (strip, probe) in probes {
+            let pixelRect = CGRect(
+                x: (probe.minX * imgW).rounded(.down),
+                y: ((1 - probe.maxY) * imgH).rounded(.down),
+                width: (probe.width * imgW).rounded(.up),
+                height: (probe.height * imgH).rounded(.up)
+            ).intersection(CGRect(x: 0, y: 0, width: imgW, height: imgH)).integral
+            guard pixelRect.width >= 24, pixelRect.height >= 24,
+                  let crop = image.cropping(to: pixelRect) else { continue }
+
+            let faces = VNDetectFaceRectanglesRequest()
+            if let supported = VNDetectFaceRectanglesRequest.supportedRevisions.max() {
+                faces.revision = supported
+            }
+            let texts = VNRecognizeTextRequest()
+            texts.recognitionLevel = .accurate
+            texts.usesLanguageCorrection = false
+            // 1.2 % de la altura de la imagen completa, expresado sobre este recorte.
+            texts.minimumTextHeight = Float(min(0.5, 0.012 / max(0.05, probe.height)))
+            let handler = VNImageRequestHandler(cgImage: crop, orientation: .up, options: [:])
+            try? handler.perform([faces])
+            try? handler.perform([texts])
+
+            func toFull(_ b: CGRect) -> CGRect {
+                CGRect(
+                    x: probe.minX + b.minX * probe.width,
+                    y: probe.minY + b.minY * probe.height,
+                    width: b.width * probe.width,
+                    height: b.height * probe.height
+                )
+            }
+
+            for obs in faces.results ?? [] where obs.confidence >= 0.50 {
+                let r = toFull(obs.boundingBox)
+                if r.width * r.height < 0.0030 { continue }
+                guard touches(r, strip), regionCoverage(r, in: window) < RegionKind.face.minimumCoverage else { continue }
+                let e = expandRect(r, x: 0.20, y: 0.24)
+                if isDuplicate(e) { continue }
+                found.append(Region(rect: e, kind: .face,
+                                    weight: 5.0 * max(0.65, obs.confidence), confidence: obs.confidence))
+            }
+            for obs in texts.results ?? [] {
+                guard let cand = obs.topCandidates(1).first, cand.confidence >= 0.45,
+                      cand.string.trimmingCharacters(in: .whitespacesAndNewlines).count >= 2 else { continue }
+                let r = toFull(obs.boundingBox)
+                guard touches(r, strip) else { continue }
+                let cov = regionCoverage(r, in: window)
+                let minor = r.height < 0.026 && r.width < 0.36
+                if minor {
+                    // Texto pequeño: quitado limpio es válido; solo molesta si queda partido.
+                    guard cov > 0.04, cov < RegionKind.minorText.minimumCoverage else { continue }
+                } else {
+                    guard cov < RegionKind.text.minimumCoverage else { continue }
+                }
+                let e = expandRect(r, x: 0.08, y: 0.12)
+                if isDuplicate(e) { continue }
+                found.append(Region(rect: e, kind: minor ? .minorText : .text,
+                                    weight: (minor ? 2.2 : 4.4) * max(0.55, Float(cand.confidence)),
+                                    confidence: Float(cand.confidence)))
+            }
+        }
+        return found
     }
 
     // MARK: - Raster and identity
@@ -690,8 +866,8 @@ enum ArtworkHybridV12 {
     private static func runVision(_ image: CGImage, mapWidth: Int, mapHeight: Int) -> VisionData? {
         let longest = CGFloat(max(image.width, image.height))
         let source: CGImage
-        if longest > 768 {
-            let scale = 768 / longest
+        if longest > 1024 {
+            let scale = 1024 / longest
             let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
             let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
             let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()

@@ -49,6 +49,7 @@ final class LocalPlayer: NSObject {
     private var connectLastQueueTrackId = ""
     private var connectLastQueueAt: Date = .distantPast
     private var connectEmptyPolls = 0
+    private var connectNullItemRetries = 0
     private var connectBackoffUntil: Date = .distantPast
     private var connectTokenRefreshRequestedAt: Date = .distantPast
     private var connectLastCmdAt: Date = .distantPast
@@ -107,10 +108,6 @@ final class LocalPlayer: NSObject {
     private var waitingTicks = 0
     private var lastRescueAt: Date = .distantPast
     private var errStreak = 0 // errores consecutivos en avance nativo (tope 3)
-    private func routeIsSpeakerOnly() -> Bool {
-        let outs = AVAudioSession.sharedInstance().currentRoute.outputs
-        return !outs.isEmpty && outs.allSatisfy { $0.portType == .builtInSpeaker }
-    }
     /// Ensayo aislado (logico, sin tocar AVAudioSession): activar la sesion
     /// clasica para fuente web. APAGADO por defecto; encender solo para
     /// probar si pinta el 3:4 expandido sin cortar el audio al bloquear.
@@ -324,6 +321,9 @@ final class LocalPlayer: NSObject {
                     if failedFile.hasPrefix("stream:"), !self.currentStreamQuery.isEmpty {
                         Innertube.invalidateStreamCache(query: self.currentStreamQuery)
                     }
+                    if self.userWantsPlaying, self.retryCurrentStreamOnce(reason: "item-failed", failedFile: failedFile) {
+                        return
+                    }
                     let errMsg = item.error?.localizedDescription ?? "no se pudo reproducir el archivo"
                     var advanced = false
                     if UIApplication.shared.applicationState != .active, !failedFile.isEmpty, self.errStreak < 3 {
@@ -346,6 +346,8 @@ final class LocalPlayer: NSObject {
                     }
                 } else if item.status == .readyToPlay, !self.readyNotified {
                     self.readyNotified = true
+                    self.streamAttachAt = nil
+                    self.streamRetryToken = ""
                     self.errStreak = 0 // suena con progreso: la racha de errores se corta aquí
                     if self.pendingStartMs > 0 {
                         let seekMs = self.pendingStartMs
@@ -396,14 +398,10 @@ final class LocalPlayer: NSObject {
                     self.pausedTicks += 1
                     if self.userWantsPlaying, self.pausedTicks >= 4, Date().timeIntervalSince(self.lastRescueAt) > 5 {
                         self.lastRescueAt = Date()
-                        if self.routeIsSpeakerOnly() {
-                            self.userWantsPlaying = false
-                            self.onDebug?("rescate abortado: solo altavoz")
-                        } else {
-                            self.onDebug?("rescate play (pausedTicks=\(self.pausedTicks))")
-                            self.claimAudioSession(force: true)
-                            self.player.play(); self.markPlaying(true)
-                        }
+                        self.onDebug?("rescate play (pausedTicks=\(self.pausedTicks))")
+                        self.claimAudioSession(force: true)
+                        self.player.play()
+                        self.markPlaying(true)
                     }
                 } else if self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate, self.userWantsPlaying, !self.currentFile.isEmpty {
                     // .waiting eterno (sesion inactiva): claim forzado + play
@@ -415,6 +413,18 @@ final class LocalPlayer: NSObject {
                         self.claimAudioSession(force: true)
                         self.player.play()
                     }
+                }
+            }
+            if !self.readyNotified, !self.failedNotified, self.currentFile.hasPrefix("stream:"),
+               !self.isResolvingStream, self.userWantsPlaying, self.currentStreamLocalFile == nil,
+               let attachAt = self.streamAttachAt, Date().timeIntervalSince(attachAt) > 10.0 {
+                self.streamAttachAt = nil
+                let stalledFile = self.currentFile
+                if !self.retryCurrentStreamOnce(reason: "stall-10s", failedFile: stalledFile) {
+                    self.failedNotified = true
+                    self.markPlaying(false)
+                    self.endStreamTransition(stopKeepAlive: true)
+                    self.onError?("stream colgado al iniciar", stalledFile)
                 }
             }
             self.pushLocalState()
@@ -684,14 +694,13 @@ final class LocalPlayer: NSObject {
     /// en cada publicación. NUNCA tocar `playbackState` por KVC: en dispositivo altera
     /// la elección de la app.
     private func claimAudioSession(force: Bool = false) {
-        if !ownsNowPlaying27 && !title.isEmpty { return } // fuente web (suene o pausada): la sesion es de WebKit; no tocarla
+        if !ownsNowPlaying27 && !title.isEmpty { return }
         if interruptionActive { return }
         let now = Date()
         guard force || now.timeIntervalSince(lastClaimAt) > 10 else { return }
         let s = AVAudioSession.sharedInstance()
-        if s.category == .playback {
-            // Cualquier .playback sirve (WebKit puede usar modo/opciones propios):
-            // NO reconfigurar la sesion compartida, solo re-activarla en silencio.
+        let needsReconfig = s.category != .playback || (force && ownsNowPlaying27 && (s.mode != .default || !s.categoryOptions.isEmpty))
+        if !needsReconfig {
             do { try s.setActive(true); lastClaimAt = now } catch {}
             if ownsNowPlaying27 {
                 let classicOK: Bool = if #available(iOS 27.0, *) { npModel == nil } else { true }
@@ -704,11 +713,9 @@ final class LocalPlayer: NSObject {
             try s.setActive(true)
             lastClaimAt = now
         } catch {
-            lastClaimAt = now // no reintentar en cada publish si falla
+            lastClaimAt = now
             return
         }
-        // Solo con fichero local y sin framework iOS 27: con npModel la clasica
-        // le robaria el Lock 3:4 a NowPlayingSession durante el arranque (§42).
         if ownsNowPlaying27 {
             let classicOK: Bool = if #available(iOS 27.0, *) { npModel == nil } else { true }
             if classicOK { session?.becomeActiveIfPossible(completion: nil) }
@@ -726,7 +733,11 @@ final class LocalPlayer: NSObject {
             onError?("no se encontro el archivo", fileName)
             return
         }
-        if connectActive { exitConnectMode(clearCard: false) }
+        if connectActive { exitConnectMode(clearCard: false, stopKeepAlive: false) }
+        wasPlayingBeforeInterruption = false
+        interruptionActive = false
+        streamAttachAt = nil
+        streamRetryToken = ""
         streamRequestID += 1
         isResolvingStream = false
         currentStreamLocalFile = nil
@@ -787,6 +798,24 @@ final class LocalPlayer: NSObject {
         return (rest.trimmingCharacters(in: .whitespacesAndNewlines), "")
     }
 
+    /// Reintento unico por token ante URL caducada/403 o cuelgue de arranque:
+    /// invalida la cache Innertube y vuelve a resolver desde la posicion actual.
+    private func retryCurrentStreamOnce(reason: String, failedFile: String) -> Bool {
+        guard failedFile.hasPrefix("stream:"),
+              currentStreamLocalFile == nil,
+              !currentStreamQuery.isEmpty,
+              streamRetryToken != failedFile else { return false }
+        streamRetryToken = failedFile
+        Innertube.invalidateStreamCache(query: currentStreamQuery)
+        let resumeMs = elapsedNow() * 1000.0
+        onDebug?("stream-retry(\(reason)) tok=\(failedFile) ms=\(Int(resumeMs))")
+        playOnlineStream(query: currentStreamQuery, title: title, artist: artist,
+                         cover: coverRef, durationMs: durationSec * 1000.0,
+                         startMs: resumeMs, token: failedFile,
+                         coverBase: coverBase, trackId: currentTrackId)
+        return true
+    }
+
     func playOnlineStream(query: String, title: String, artist: String, cover: String,
                           durationMs: Double, startMs: Double = 0, token: String, coverBase: String? = nil, trackId: String = "") {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -800,7 +829,9 @@ final class LocalPlayer: NSObject {
         }()
         let realQuery = parsed.query
         guard localSafe != nil || !realQuery.isEmpty else { return }
-        if connectActive { exitConnectMode(clearCard: false) }
+        if connectActive { exitConnectMode(clearCard: false, stopKeepAlive: false) }
+        if token != streamRetryToken { streamRetryToken = "" }
+        streamAttachAt = nil
         currentTrackId = trackId
 
         streamRequestID += 1
@@ -943,6 +974,7 @@ final class LocalPlayer: NSObject {
                     self.player.automaticallyWaitsToMinimizeStalling = true
                     self.registerLocalItemObservers(item)
                     self.player.replaceCurrentItem(with: item)
+                    self.streamAttachAt = Date()
                     if self.durationSec <= 0, track.lengthMs > 0 { self.durationSec = track.lengthMs / 1000.0 }
                     self.claimAudioSession(force: true)
                     self.configureRemoteCommands()
@@ -1287,6 +1319,7 @@ final class LocalPlayer: NSObject {
             if failedFile.hasPrefix("stream:"), !self.currentStreamQuery.isEmpty {
                 Innertube.invalidateStreamCache(query: self.currentStreamQuery)
             }
+            if self.userWantsPlaying, self.retryCurrentStreamOnce(reason: "play-failed", failedFile: failedFile) { return }
             // Avance nativo en error (igual que en fin), con tope de 3 seguidos:
             // sin JS despierto no debe quedarse mudo hasta desbloquear.
             self.errStreak += 1
@@ -1309,6 +1342,7 @@ final class LocalPlayer: NSObject {
         wasPlayingBeforeInterruption = false
         interruptionActive = false
         userWantsPlaying = false
+        streamAttachAt = nil
         pausedTicks = 0; waitingTicks = 0
         remoteReassertWork?.cancel(); remoteReassertWork = nil
         if !currentFile.isEmpty && !webPlaying {
@@ -1417,6 +1451,8 @@ final class LocalPlayer: NSObject {
         onMediaCommand?(cmd)
     }
     func resume() {
+        interruptionActive = false
+        wasPlayingBeforeInterruption = false
         userWantsPlaying = true
         pausedTicks = 0; waitingTicks = 0
         if currentFile.hasPrefix("stream:"), currentStreamLocalFile == nil, !currentStreamQuery.isEmpty {
@@ -1542,6 +1578,8 @@ final class LocalPlayer: NSObject {
         remoteReassertWork?.cancel(); remoteReassertWork = nil
         wasPlayingBeforeInterruption = false
         interruptionActive = false
+        streamAttachAt = nil
+        streamRetryToken = ""
         userWantsPlaying = false
         lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil; lastGoodFullBleed = false
         nextLocalList = []; nativeHist = []; nextLocalRepeatTrack = false; nextLocalCtx = false; mirrorIdxFile = ""
@@ -2430,6 +2468,8 @@ final class LocalPlayer: NSObject {
     private var lastPlayPauseAt: Date = .distantPast
     private var streamRequestID: Int = 0 { didSet { streamStateLock.lock(); _streamGen = streamRequestID; streamStateLock.unlock() } }
     private var isResolvingStream = false
+    private var streamRetryToken = ""
+    private var streamAttachAt: Date?
 
     private func configureRemoteCommands() {
         if #available(iOS 27.0, *), npModel != nil {
@@ -2495,12 +2535,15 @@ final class LocalPlayer: NSObject {
     func setSpotifyAuth(token: String, expiresAtMs: Double) {
         let t = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
+        let changed = (t != connectAccessToken)
         connectAccessToken = t
-        connectTokenExpiresAt = expiresAtMs > 0
+        let nowMs = Date().timeIntervalSince1970 * 1000.0
+        connectTokenExpiresAt = (expiresAtMs > nowMs)
             ? Date(timeIntervalSince1970: expiresAtMs / 1000.0)
             : Date().addingTimeInterval(3000)
-        if connectActive {
-            scheduleConnectPoll(delay: 0.35)
+        if connectActive && (changed || connectPollWork == nil) {
+            connectBackoffUntil = .distantPast
+            scheduleConnectPoll(delay: 0.25)
         }
     }
 
@@ -2509,13 +2552,14 @@ final class LocalPlayer: NSObject {
                           durationMs: Double, posMs: Double, playing: Bool,
                           trackId: String, coverBase: String?, localSdkDeviceId: String) {
         let wasActive = connectActive
+        let devChanged = !deviceId.isEmpty && deviceId != connectDeviceId
         if !localSdkDeviceId.isEmpty { connectLocalSdkDeviceId = localSdkDeviceId }
         if !deviceId.isEmpty { connectDeviceId = deviceId }
         if !deviceName.isEmpty { connectDeviceName = deviceName }
         connectEmptyPolls = 0
+        connectNullItemRetries = 0
 
         if !wasActive {
-            // Salir limpiamente de cualquier audio local/stream antes de tomar Connect
             streamRequestID += 1
             isResolvingStream = false
             endStreamTransition(stopKeepAlive: false)
@@ -2527,30 +2571,42 @@ final class LocalPlayer: NSObject {
             currentStreamURL = nil; currentStreamHeaders = [:]; currentStreamLocalFile = nil
             webPlaying = false
             connectActive = true
+            pushLocalState() // limpiar localState a "none" de inmediato para que JS no mezcle estados
             onDebug?("connect-enter dev=\(connectDeviceName) id=\(connectDeviceId.prefix(8))")
         }
 
-        // Si acabamos de ejecutar un comando nativo desde Lock (<2,5 s), no pisar estado optimista
-        let recentNativeCmd = Date().timeIntervalSince(connectLastCmdAt) < 2.5
-        if !title.isEmpty && (!wasActive || !recentNativeCmd) {
-            applyConnectMeta(title: title, artist: artist, cover: cover,
-                             durationMs: durationMs, posMs: posMs, playing: playing,
-                             trackId: trackId, coverBase: coverBase, forcePublish: !wasActive)
-        } else if !wasActive {
-            ensureConnectKeepAlive(playing: playing)
-            publish()
-            requestPrimary27(force: true)
-        }
-
-        if !wasActive {
+        // Si ya estábamos en Connect con el mismo dispositivo, manda Swift (no pisar con fotos viejas de JS)
+        if !wasActive || devChanged {
+            let recentNativeCmd = Date().timeIntervalSince(connectLastCmdAt) < 2.5
+            if !title.isEmpty && (!wasActive || !recentNativeCmd) {
+                applyConnectMeta(title: title, artist: artist, cover: cover,
+                                 durationMs: durationMs, posMs: posMs, playing: playing,
+                                 trackId: trackId, coverBase: coverBase, forcePublish: true)
+            } else if !wasActive {
+                ensureConnectKeepAlive(playing: playing)
+                publish()
+                requestPrimary27(force: true)
+            }
             startConnectBurst([0.55, 1.4, 2.8], preTrackId: connectTrackId, prePlaying: nil)
             fetchConnectQueue()
         } else if connectPollWork == nil {
-            scheduleConnectPoll(delay: 4.5)
+            scheduleConnectPoll(delay: 0.5)
         }
     }
 
-    func exitConnectMode(clearCard: Bool = false) {
+    /// Llamado desde JS tras elegir nueva pista/playlist/shuffle/volumen en la app:
+    /// descarta cualquier poll en vuelo viejo y dispara burst limpio.
+    func connectPoke() {
+        guard connectActive else { return }
+        connectCommandSeq += 1
+        connectLastCmdAt = Date()
+        connectEmptyPolls = 0
+        connectNullItemRetries = 0
+        connectBackoffUntil = .distantPast
+        startConnectBurst([0.45, 1.15, 2.3, 3.8], preTrackId: connectTrackId, prePlaying: isPlayingNow)
+    }
+
+    func exitConnectMode(clearCard: Bool = false, stopKeepAlive: Bool = true) {
         guard connectActive else { return }
         connectActive = false
         connectDeviceId = ""
@@ -2562,10 +2618,11 @@ final class LocalPlayer: NSObject {
         connectPollInFlight = false
         connectCommandSeq += 1
         connectEmptyPolls = 0
+        connectNullItemRetries = 0
         onDebug?("connect-exit clear=\(clearCard)")
         if clearCard {
             clearMedia()
-        } else if currentFile.isEmpty && !webPlaying {
+        } else if stopKeepAlive && currentFile.isEmpty && !webPlaying {
             setKeepAlive(false)
         }
     }
@@ -2696,7 +2753,7 @@ final class LocalPlayer: NSObject {
             ensureConnectKeepAlive(playing: true)
             publish()
             requestPrimary27(force: true)
-            sendConnectAPI(path: "/v1/me/player/play", method: "PUT", preferDeviceId: true) { [weak self] in
+            sendConnectAPI(path: "/v1/me/player/play", method: "PUT", preferDeviceId: false) { [weak self] in
                 self?.startConnectBurst([0.5, 1.2, 2.4], preTrackId: preTrack, prePlaying: prePlay)
             }
             return
@@ -2808,7 +2865,10 @@ final class LocalPlayer: NSObject {
         connectPollInFlight = true
         let reqSeq = connectCommandSeq
         let t0 = Date()
-        guard let url = URL(string: "https://api.spotify.com/v1/me/player") else { connectPollInFlight = false; return }
+        guard let url = URL(string: "https://api.spotify.com/v1/me/player?additional_types=track,episode") else {
+            connectPollInFlight = false
+            return
+        }
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("Bearer \(connectAccessToken)", forHTTPHeaderField: "Authorization")
@@ -2824,23 +2884,36 @@ final class LocalPlayer: NSObject {
                 if code == 429 {
                     let ra = Double((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 6
                     self.connectBackoffUntil = Date().addingTimeInterval(min(60, max(3, ra)))
+                    self.onDebug?("connect-429 retry=\(Int(ra))s")
                     self.scheduleConnectPoll(delay: self.connectBackoffUntil.timeIntervalSinceNow + 0.5)
                     return
                 }
                 if code == 401 {
                     self.requestFreshSpotifyTokenIfNeeded(force: true)
-                    self.scheduleConnectPoll(delay: 4.0)
+                    self.scheduleConnectPoll(delay: 3.0)
                     return
                 }
                 if code == 204 {
                     self.connectEmptyPolls += 1
-                    if self.connectEmptyPolls >= 3 {
+                    if self.connectEmptyPolls <= 2 {
+                        self.scheduleConnectPoll(delay: 3.5)
+                        return
+                    }
+                    // Alexa en standby o transición larga: reflejar pausa sin borrar UI ni salir al primer bache
+                    if self.isPlayingNow {
+                        self.baseElapsed = self.elapsedNow()
+                        self.startedAt = nil
+                        self.isPlayingNow = false
+                        self.ensureConnectKeepAlive(playing: false)
+                        self.publish()
+                    }
+                    if self.connectEmptyPolls >= 12 {
                         self.endStreamBackgroundTask()
                         self.onConnectState?("{\"ended\":true}")
                         self.exitConnectMode(clearCard: true)
                         return
                     }
-                    self.scheduleConnectPoll(delay: 5.0)
+                    self.scheduleConnectPoll(delay: UIApplication.shared.applicationState == .active ? 8.0 : 12.0)
                     return
                 }
                 guard code == 200, let data,
@@ -2854,7 +2927,6 @@ final class LocalPlayer: NSObject {
                 let devId = dev?["id"] as? String ?? ""
                 let devName = dev?["name"] as? String ?? ""
 
-                // Si la reproducción volvió al SDK local de este iPhone, ceder el control limpiamente
                 if !devId.isEmpty, !self.connectLocalSdkDeviceId.isEmpty, devId == self.connectLocalSdkDeviceId {
                     self.endStreamBackgroundTask()
                     self.onConnectState?("{\"movedLocal\":true}")
@@ -2864,7 +2936,6 @@ final class LocalPlayer: NSObject {
                 if !devId.isEmpty { self.connectDeviceId = devId }
                 if !devName.isEmpty { self.connectDeviceName = devName }
 
-                // Descartar fotos que arrancaron ANTES de un comando de Lock Screen
                 if reqSeq != self.connectCommandSeq {
                     self.scheduleConnectPoll(delay: 0.45)
                     return
@@ -2876,6 +2947,16 @@ final class LocalPlayer: NSObject {
                 let tid = item?["id"] as? String ?? ""
                 let name = item?["name"] as? String ?? ""
                 let durMs = (item?["duration_ms"] as? NSNumber)?.doubleValue ?? 0
+
+                // Alexa suele devolver item:null durante 1-3 s al cambiar pista o en grupos Echo: NO vaciar la app
+                if name.isEmpty {
+                    self.connectNullItemRetries += 1
+                    let d: TimeInterval = self.connectNullItemRetries <= 3 ? 1.4 : 4.5
+                    self.scheduleConnectPoll(delay: d)
+                    return
+                }
+                self.connectNullItemRetries = 0
+
                 let artistStr: String = {
                     if let arts = item?["artists"] as? [[String: Any]] {
                         return arts.compactMap { $0["name"] as? String }.joined(separator: ", ")
@@ -2894,25 +2975,22 @@ final class LocalPlayer: NSObject {
 
                 let prevTid = self.connectTrackId
                 let prevPlaying = self.isPlayingNow
-                if !name.isEmpty {
-                    let compPos = progressMs + (playing ? Double(lagMs) * 0.5 : 0)
-                    self.applyConnectMeta(title: name, artist: artistStr, cover: coverStr,
-                                          durationMs: durMs, posMs: compPos, playing: playing,
-                                          trackId: tid, coverBase: nil, forcePublish: false)
-                }
+                let compPos = progressMs + (playing ? Double(lagMs) * 0.5 : 0)
+                self.applyConnectMeta(title: name, artist: artistStr, cover: coverStr,
+                                      durationMs: durMs, posMs: compPos, playing: playing,
+                                      trackId: tid, coverBase: nil, forcePublish: false)
 
-                // Empujar la foto cruda de Spotify a JS para sincronizar la UI sin doble poll
-                // (JSONSerialization: intercalar el payload crudo sin escapar rompe el JSON)
+                // Foto cruda a JS con ts (JSONSerialization: intercalar sin escapar rompe el JSON)
                 if let rawStr = String(data: data, encoding: .utf8) {
                     let changed = (tid != prevTid) || (playing != prevPlaying)
+                    let tsMs = Int(Date().timeIntervalSince1970 * 1000)
                     if changed || UIApplication.shared.applicationState == .active,
-                       let pktData = try? JSONSerialization.data(withJSONObject: ["raw": rawStr, "lag": lagMs]),
+                       let pktData = try? JSONSerialization.data(withJSONObject: ["raw": rawStr, "lag": lagMs, "ts": tsMs]),
                        let pkt = String(data: pktData, encoding: .utf8) {
                         self.onConnectState?(pkt)
                     }
                 }
 
-                // Evaluar si el burst tras comando ya se reflejó en Spotify Cloud
                 let trackFlipped = !self.connectBurstPreTrackId.isEmpty && !tid.isEmpty && tid != self.connectBurstPreTrackId
                 let playFlipped = self.connectBurstPrePlaying.map { $0 != playing } ?? false
                 if trackFlipped || playFlipped {
@@ -2932,7 +3010,7 @@ final class LocalPlayer: NSObject {
                     let nextDelay = (rem > 0.3 && rem < 4.5) ? (rem + 0.85) : 4.5
                     self.scheduleConnectPoll(delay: nextDelay)
                 } else if UIApplication.shared.applicationState == .active {
-                    self.scheduleConnectPoll(delay: 8.0)
+                    self.scheduleConnectPoll(delay: 6.0)
                 } else if self.keepAliveActive {
                     self.scheduleConnectPoll(delay: 10.0)
                 }

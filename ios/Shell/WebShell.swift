@@ -81,6 +81,7 @@ if (!window.NativeBridge) {
     },
     exitConnectMode: function(clr){ call('exitConnectMode', [clr ? 1 : 0]); },
     connectCommand: function(cmd){ call('connectCommand', [cmd || '']); },
+    connectPoke: function(){ call('connectPoke'); },
     connectState: function(){ return __cache.connectState || ''; },
     prefetchCover: function(u){ call('prefetchCover', [u]); },
     prepareArtwork: function(u){ call('prepareArtwork', [u]); },
@@ -502,8 +503,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         player.onConnectState = { [weak self] json in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.push(cacheKey: "connectState", value: json)
-                guard UIApplication.shared.applicationState == .active else { return }
+                let isTerminal = json.contains("\"ended\":true") || json.contains("\"movedLocal\":true")
+                if isTerminal {
+                    self.pendingCache.removeValue(forKey: "connectState")
+                    self.webView?.evaluateJavaScript("window.__bridgePush && window.__bridgePush('connectState', '')", completionHandler: nil)
+                } else {
+                    self.push(cacheKey: "connectState", value: json)
+                }
+                guard UIApplication.shared.applicationState == .active || isTerminal else { return }
                 self.webView?.evaluateJavaScript("window.__connectNativeState && window.__connectNativeState(\(jsQuote(json)))", completionHandler: nil)
             }
         }
@@ -511,7 +518,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.webView?.evaluateJavaScript(
-                    "if (window.spotifyToken) { spotifyToken(true).then(function(t){ if (t && window.NativeBridge && NativeBridge.setSpotifyAuth) NativeBridge.setSpotifyAuth(t, +localStorage.getItem('sp_expires') || 0); }).catch(function(){}); }",
+                    "window.__refreshSpotifyTokenForNative && window.__refreshSpotifyTokenForNative(true)",
                     completionHandler: nil
                 )
             }
@@ -852,6 +859,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             webReassertWork?.cancel(); webReassertWork = nil
             pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
             pendingMediaCmds.removeAll()
+            pendingCache.removeValue(forKey: "connectState")
+            webView?.evaluateJavaScript("window.__exitConnectFromNative && window.__exitConnectFromNative()", completionHandler: nil)
             player.playOnlineStream(query: s(0), title: s(1), artist: s(2), cover: s(3),
                                      durationMs: n(4), startMs: n(5), token: s(6),
                                      coverBase: s(7).isEmpty ? nil : s(7))
@@ -871,6 +880,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 webReassertWork?.cancel(); webReassertWork = nil
                 pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
                 pendingMediaCmds.removeAll()
+                pendingCache.removeValue(forKey: "connectState")
+                webView?.evaluateJavaScript("window.__exitConnectFromNative && window.__exitConnectFromNative()", completionHandler: nil)
                 player.play(fileName: safe, startMs: n(1), durationMs: n(2))
             }
         case "setNextLocal":
@@ -890,6 +901,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "enterConnectMode":
             webReassertWork?.cancel(); webReassertWork = nil
             pendingMediaCmds.removeAll()
+            pendingCache.removeValue(forKey: "connectState")
             player.enterConnectMode(
                 deviceId: s(0), deviceName: s(1),
                 title: s(2), artist: s(3), cover: s(4),
@@ -898,9 +910,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 localSdkDeviceId: s(10)
             )
         case "exitConnectMode":
+            pendingCache.removeValue(forKey: "connectState")
             player.exitConnectMode(clearCard: n(0) > 0)
         case "connectCommand":
             player.handleRemoteCommand(s(0))
+        case "connectPoke":
+            player.connectPoke()
         case "prefetchCover": player.prefetchCover(urlString: s(0))
         case "prepareArtwork": player.prepareArtwork(cover: s(0))
         case "haptic": UIImpactFeedbackGenerator(style: .light).impactOccurred()

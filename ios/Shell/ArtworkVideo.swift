@@ -316,11 +316,6 @@ enum ArtworkComposer {
         return (img, nil)
     }
 
-    /// Canvas ambiental v12: fondo y frente parten del MISMO bitmap ya
-    /// escalado (misma escala y ancla abajo); el fondo es ese bitmap
-    /// extendido por clamp + blur a media resolución. El fundido smoothstep
-    /// solo cambia nitidez, nunca geometría: sin costura por construcción
-    /// (sustituye al fondo aspect-fill torcido de v11, de otra escala).
     private static func unifiedTall(
         _ cg: CGImage,
         size: CGSize,
@@ -336,6 +331,9 @@ enum ArtworkComposer {
         let bot = 8
         let bandH = H - coverH - bot
         let ciCtx = isBackgrounded ? ciSoft : ci
+
+        // Portada casi tan alta como el lienzo: sin banda útil. Portada íntegra (centrada,
+        // sin tocar) sobre fondo difuminado. Igual que v12.
         if bandH < 48 || coverH >= H - bot {
             guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
             ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
@@ -353,126 +351,191 @@ enum ArtworkComposer {
             return (canvas, nil)
         }
 
-        // Mismo bitmap a media resolucion (ahorra 4x memoria/CPU vs raster completo
-        // y sirve tanto para el fondo ambiental como para medir detalle/color superior).
-        let W2 = max(2, W / 2), H2 = max(2, H / 2)
-        let bottom2 = max(0, Int((CGFloat(bot) * CGFloat(H2) / CGFloat(H)).rounded()))
-        let coverH2 = max(2, min(H2 - 1, Int((CGFloat(coverH) * CGFloat(H2) / CGFloat(H)).rounded())))
-        guard let coverContext = CGContext(data: nil, width: W2, height: coverH2, bitsPerComponent: 8, bytesPerRow: W2 * 4, space: srgb, bitmapInfo: bitmapInfo),
-              let cd = coverContext.data else { return nil }
-        coverContext.interpolationQuality = .high
-        coverContext.draw(cg, in: CGRect(x: 0, y: 0, width: W2, height: coverH2))
-        guard let coverSmall = coverContext.makeImage() else { return nil }
+        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4, space: srgb, bitmapInfo: bitmapInfo),
+              let rawBase = ctx.data else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        let coverRect = CGRect(x: 0, y: bot, width: W, height: coverH)
 
-        // Medir bordes nitidos (letras/objetos) en el 15% superior y color medio de esquinas del 4% superior.
-        let cp = cd.bindMemory(to: UInt8.self, capacity: W2 * coverH2 * 4)
-        let rows15 = max(2, Int(Double(coverH2) * 0.15))
-        let rows4 = max(1, Int(Double(coverH2) * 0.04))
-        var eng = 0.0, edges = 0, cnt = 0
-        var cR = 0.0, cG = 0.0, cB = 0.0, cN = 0
-        let cornerW2 = max(4, W2 / 6)
-        for yy in 0..<min(rows15, coverH2) {
-            for xx in 0..<(W2 - 1) {
-                let i0 = yy * W2 * 4 + xx * 4, i1 = i0 + 4
-                let l0 = 0.299 * Double(cp[i0 + 2]) + 0.587 * Double(cp[i0 + 1]) + 0.114 * Double(cp[i0])
-                let l1 = 0.299 * Double(cp[i1 + 2]) + 0.587 * Double(cp[i1 + 1]) + 0.114 * Double(cp[i1])
-                let d = abs(l1 - l0)
+        // 1) Franja inferior (bot px): reflejo del borde inferior de la portada.
+        ctx.saveGState()
+        ctx.clip(to: CGRect(x: 0, y: 0, width: W, height: bot))
+        ctx.translateBy(x: 0, y: CGFloat(2 * bot))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(cg, in: coverRect)
+        ctx.restoreGState()
+
+        // 2) La portada, entera, opaca, sin máscara.
+        ctx.draw(cg, in: coverRect)
+
+        // 3) Extensión superior generada desde la fila real de la portada.
+        let bpr = ctx.bytesPerRow
+        let px = rawBase.bindMemory(to: UInt8.self, capacity: bpr * H)
+        let seamY = bot + coverH
+        let bandTop = H - seamY                       // filas por encima de la portada
+        guard bandTop > 0 else {
+            guard let flat = ctx.makeImage() else { return nil }
+            return (flat, nil)
+        }
+        let isBGRA = (bitmapInfo & CGBitmapInfo.byteOrderMask.rawValue) == CGBitmapInfo.byteOrder32Little.rawValue
+        let chIdx: [Int] = isBGRA ? [2, 1, 0] : [0, 1, 2]   // R, G, B
+        let alphaIdx = 3
+        let coverTopRow = bandTop                     // fila de memoria (top-down) del borde superior de la portada
+
+        func luma(_ x: Int, _ row: Int) -> Float {
+            let o = row * bpr + x * 4
+            return 0.299 * Float(px[o + chIdx[0]]) + 0.587 * Float(px[o + chIdx[1]]) + 0.114 * Float(px[o + chIdx[2]])
+        }
+
+        // Detalle pegado al borde superior (medido sobre píxeles reales, 15 % superior).
+        let rows15 = max(2, min(coverH, Int(Double(coverH) * 0.15)))
+        var eng: Float = 0
+        var edges = 0, cnt = 0
+        for r in 0..<rows15 {
+            var x = 0
+            while x < W - 2 {
+                let d = abs(luma(x + 2, coverTopRow + r) - luma(x, coverTopRow + r))
                 eng += d
                 if d > 20 { edges += 1 }
                 cnt += 1
-                if yy < rows4 && (xx < cornerW2 || xx >= W2 - cornerW2) {
-                    cB += Double(cp[i0]); cG += Double(cp[i0 + 1]); cR += Double(cp[i0 + 2]); cN += 1
+                x += 2
+            }
+        }
+        let topDetail = cnt > 0 ? Double(eng) / Double(cnt) : 0
+        let topEdgeFrac = cnt > 0 ? Double(edges) / Double(cnt) : 0
+        let hasTopDetail = hasTopCritical || topEdgeFrac > 0.025 || topDetail > 12.0
+
+        // Filas semilla: la fila superior exacta y el promedio del 6 % superior.
+        var seed = [[Float]](repeating: [Float](repeating: 0, count: W), count: 3)
+        var seedAvg = [[Float]](repeating: [Float](repeating: 0, count: W), count: 3)
+        let avgRows = max(2, min(coverH, Int(Double(coverH) * 0.06)))
+        for x in 0..<W {
+            for c in 0..<3 {
+                seed[c][x] = Float(px[coverTopRow * bpr + x * 4 + chIdx[c]])
+                var acc: Float = 0
+                for r in 0..<avgRows { acc += Float(px[(coverTopRow + r) * bpr + x * 4 + chIdx[c]]) }
+                seedAvg[c][x] = acc / Float(avgRows)
+            }
+        }
+
+        // Niveles de desenfoque horizontal de la fila exacta y campo lejano.
+        let sigmas: [Float] = [0, 2, 5, 11, 22, 44, 88, 160]
+        var levels: [[[Float]]] = []
+        for s in sigmas {
+            if s == 0 { levels.append(seed); continue }
+            let r = max(1, Int(s.rounded()))
+            levels.append((0..<3).map { boxBlurRow(seed[$0], radius: r) })
+        }
+        let farRadius = max(24, Int(Double(W) * 0.14))
+        let far: [[Float]] = (0..<3).map { boxBlurRow(seedAvg[$0], radius: farRadius) }
+        let cornerSpan = max(4, W / 8)
+        var corner = [Float](repeating: 0, count: 3)
+        for c in 0..<3 {
+            var acc: Float = 0
+            for x in 0..<cornerSpan { acc += far[c][x] + far[c][W - 1 - x] }
+            corner[c] = acc / Float(cornerSpan * 2)
+        }
+
+        func sstep(_ v: Float) -> Float { let u = min(1, max(0, v)); return u * u * (3 - 2 * u) }
+        let growth: Float = hasTopDetail ? 2.4 : 1.3       // σ del blur por px de distancia
+        let farD = Float(min(bandTop, hasTopDetail ? 90 : 150))
+        let washMax: Float = hasTopDetail ? 0.55 : 0.30
+
+        // Color (sin oscurecer) de la fila a distancia d de la costura.
+        func composeRow(_ d: Int) -> [[Float]] {
+            let s = Float(d) * growth
+            var k = 1
+            while k < sigmas.count - 1, sigmas[k] < s { k += 1 }
+            let sA = sigmas[k - 1], sB = sigmas[k]
+            let t = min(1, max(0, (s - sA) / (sB - sA)))
+            let wFar = sstep(Float(d) / max(1, farD))
+            let u = Float(d) / Float(max(1, bandTop - 1))
+            let wash = washMax * sstep((u - 0.25) / 0.75)
+            var out = [[Float]](repeating: [Float](repeating: 0, count: W), count: 3)
+            for c in 0..<3 {
+                let a = levels[k - 1][c], b = levels[k][c], f = far[c]
+                for x in 0..<W {
+                    let row = a[x] + (b[x] - a[x]) * t
+                    let base = row + (f[x] - row) * wFar
+                    out[c][x] = base + (corner[c] - base) * wash
                 }
             }
-        }
-        let topDetailU = cnt > 0 ? eng / Double(cnt) : 0
-        let topEdgeFrac = cnt > 0 ? Double(edges) / Double(cnt) : 0
-        let hasTopDetail = hasTopCritical || topEdgeFrac > 0.025 || topDetailU > 12.0
-        let cornerColor = cN > 0
-            ? UIColor(red: CGFloat(cR / Double(cN) / 255.0), green: CGFloat(cG / Double(cN) / 255.0), blue: CGFloat(cB / Double(cN) / 255.0), alpha: 1)
-            : UIColor.black
-
-        let smallCanvas = CGRect(x: 0, y: 0, width: W2, height: H2)
-        let aligned = CIImage(cgImage: coverSmall).transformed(by: CGAffineTransform(translationX: 0, y: CGFloat(bottom2)))
-        var ambientCI = aligned.clampedToExtent()
-        if hasTopDetail {
-            // Disolver horizontalmente columnas de texto/objetos pegados al borde
-            // ANTES del gaussiano (radio ancho en W2=360 para matar letras grandes).
-            ambientCI = ambientCI.applyingFilter("CIMotionBlur", parameters: [kCIInputRadiusKey: 56.0, kCIInputAngleKey: 0.0])
-        }
-        let ambient = ambientCI.applyingGaussianBlur(sigma: hasTopDetail ? 28 : 18).cropped(to: smallCanvas)
-        let bgSmall = ciCtx.createCGImage(ambient, from: smallCanvas, format: .BGRA8, colorSpace: srgb)
-
-        guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
-        ctx.interpolationQuality = .high
-        ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
-        ctx.draw(bgSmall ?? coverSmall, in: CGRect(x: 0, y: 0, width: W, height: H))
-
-        // Dilucion cromatica vertical sobre la banda estirada: en la costura (0)
-        // se respeta el fondo exacto (cero linea), hacia el reloj se funde hacia el
-        // color de esquinas eliminando cualquier columna/raya residual.
-        let seamY = bot + coverH
-        let washH = H - seamY
-        if washH > 0, let mWash = vMask(W, washH, stops: [(0, 0), (0.35, hasTopDetail ? 0.55 : 0.25), (1, hasTopDetail ? 0.88 : 0.45)]) {
-            ctx.saveGState()
-            ctx.clip(to: CGRect(x: 0, y: seamY, width: W, height: washH), mask: mWash)
-            ctx.setFillColor(cornerColor.cgColor)
-            ctx.fill(CGRect(x: 0, y: seamY, width: W, height: washH))
-            ctx.restoreGState()
+            return out
         }
 
-        // Fundido smoothstep de la portada: respeta el margen libre sobre texto/caras
-        // de Vision; si no hubo Vision pero hay bordes fuertes arriba, se acorta a 16-24 px.
-        let fadePx: Int
-        if hasTopCritical {
-            fadePx = min(240, max(12, Int((CGFloat(coverH) * topSafeFadeFrac).rounded())))
-        } else if hasTopDetail {
-            fadePx = min(24, max(12, Int(Double(coverH) * 0.03)))
-        } else {
-            fadePx = min(280, max(36, Int(Double(coverH) * 0.32)))
-        }
-        let fadeFrac = CGFloat(fadePx) / CGFloat(max(1, coverH))
-        var stops: [(CGFloat, CGFloat)] = [(0, 1), (1 - fadeFrac, 1)]
-        for u in [0.25, 0.5, 0.75, 1.0] {
-            let sm = u * u * (3 - 2 * u)
-            stops.append((1 - fadeFrac + CGFloat(u) * fadeFrac, CGFloat(1 - sm)))
-        }
-        if let mCov = vMask(W, coverH, stops: stops) {
-            ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: bot, width: W, height: coverH), mask: mCov)
-            ctx.draw(cg, in: CGRect(x: 0, y: bot, width: W, height: coverH))
-            ctx.restoreGState()
-        } else {
-            ctx.draw(cg, in: CGRect(x: 0, y: bot, width: W, height: coverH))
-        }
-
-        if bandH > 0, let snap = ctx.makeImage() {
-            let stripH = max(1, H / 3)
-            var Lb = 110.0
-            if let strip = snap.cropping(to: CGRect(x: 0, y: 0, width: W, height: stripH)),
-               let sd = strip.dataProvider?.data as CFData?,
-               CFDataGetLength(sd) >= strip.bytesPerRow * strip.height, strip.bytesPerRow >= strip.width * 4 {
-                let bp = CFDataGetBytePtr(sd)!
-                var sAcc = 0.0, n = 0
-                for yy in 0..<strip.height { for xx in Swift.stride(from: 0, to: strip.width, by: 4) {
-                    let idx = yy * strip.bytesPerRow + xx * 4
-                    sAcc += 0.299 * Double(bp[idx + 2]) + 0.587 * Double(bp[idx + 1]) + 0.114 * Double(bp[idx]); n += 1
-                } }
-                if n > 0 { Lb = sAcc / Double(n) }
+        // Luminancia media de la zona del reloj (tercio superior de la extensión).
+        var alphaT: Float = 0
+        do {
+            var lAcc: Float = 0
+            var lN = 0
+            let startD = (bandTop * 2) / 3
+            var d = startD
+            while d < bandTop {
+                let row = composeRow(d)
+                var x = 0
+                while x < W {
+                    lAcc += 0.299 * row[0][x] + 0.587 * row[1][x] + 0.114 * row[2][x]
+                    lN += 1
+                    x += 4
+                }
+                d += max(1, bandTop / 8)
             }
-            var alphaT = CGFloat(max(0, min(0.75, 1 - 42 / max(Lb, 1))))
+            let Lb = lN > 0 ? lAcc / Float(lN) : 110
+            alphaT = max(0, min(0.75, 1 - 42 / max(Lb, 1)))
             if neutral { alphaT = min(alphaT, 0.4) }
-            let darkH = bandH + min(fadePx, bandH)
-            if alphaT > 0, let mTopBand = vMask(W, darkH, stops: [(0, 0), (0.35, alphaT * 0.45), (1, alphaT)]) {
-                let darkY = bot + coverH - min(fadePx, bandH)
-                ctx.saveGState(); ctx.clip(to: CGRect(x: 0, y: darkY, width: W, height: darkH), mask: mTopBand)
-                ctx.setFillColor(UIColor.black.cgColor); ctx.fill(CGRect(x: 0, y: darkY, width: W, height: darkH))
-                ctx.restoreGState()
+        }
+
+        // Dither triangular (±1 nivel) determinista, igual para los tres canales.
+        func noise(_ x: Int, _ y: Int) -> Float {
+            var h = UInt32(truncatingIfNeeded: x) &* 374761393 &+ UInt32(truncatingIfNeeded: y) &* 668265263
+            h = (h ^ (h >> 13)) &* 1274126177
+            h ^= h >> 16
+            let a = Float(h & 0xFFFF) / 65535
+            let b = Float((h >> 16) & 0xFFFF) / 65535
+            return a + b - 1
+        }
+
+        for d in 0..<bandTop {
+            let row = composeRow(d)
+            let u = Float(d) / Float(max(1, bandTop - 1))
+            // Oscurecido: 0 en la costura → alphaT arriba (stops 0 / 0.35→45 % / 1).
+            let dark: Float = u <= 0.35
+                ? alphaT * 0.45 * (u / 0.35)
+                : alphaT * (0.45 + 0.55 * ((u - 0.35) / 0.65))
+            let keep = 1 - dark
+            let memRow = bandTop - 1 - d
+            for x in 0..<W {
+                let n = noise(x, d)
+                let o = memRow * bpr + x * 4
+                for c in 0..<3 {
+                    let v = (row[c][x] * keep + n).rounded()
+                    px[o + chIdx[c]] = UInt8(max(0, min(255, v)))
+                }
+                px[o + alphaIdx] = 255
             }
         }
-        let ditherY = max(0, seamY - 12)
-        addBandDither(ctx, rect: CGRect(x: 0, y: CGFloat(ditherY), width: CGFloat(W), height: CGFloat(H - ditherY)))
+
         guard let img = ctx.makeImage() else { return nil }
         return (img, nil)
+    }
+
+    /// Box-blur de 3 pasadas (≈ gaussiano de σ ≈ radius) sobre una fila, con borde replicado.
+    private static func boxBlurRow(_ input: [Float], radius r: Int) -> [Float] {
+        guard r > 0, input.count > 1 else { return input }
+        let n = input.count
+        var src = input
+        var out = input
+        let inv = 1 / Float(2 * r + 1)
+        var prefix = [Float](repeating: 0, count: n + 2 * r + 1)
+        for _ in 0..<3 {
+            for i in 0..<(n + 2 * r) {
+                let idx = min(n - 1, max(0, i - r))
+                prefix[i + 1] = prefix[i] + src[idx]
+            }
+            for i in 0..<n { out[i] = (prefix[i + 2 * r + 1] - prefix[i]) * inv }
+            src = out
+        }
+        return out
     }
 
     private static func aspectFill(_ cg: CGImage, size: CGSize, offX: CGFloat = -1, offY: CGFloat = -1) -> CGImage? {
