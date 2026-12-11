@@ -3581,7 +3581,15 @@ async function resolveVideoIds(track){
 async function resolveVideoId(track){ var vids = await resolveVideoIds(track); return vids.length ? vids[0] : null; }
 function storeDlMeta(fname, t, coverOverride, plName, ord){
   var meta = { cover: coverOverride || (pickImg(t.album && t.album.images, 300)), dur: t.duration_ms || 0, spid: t.id || '', title: t.name || '', artist: (t.artists || []).map(function(a){ return a.name; }).join(', '), pl: plName || '', ord: (typeof ord === 'number' ? ord : undefined) };
-  try { localStorage.setItem('dlmeta:' + fname, JSON.stringify(meta)); } catch (e) {}
+  try { localStorage.setItem('dlmeta:' + fname, JSON.stringify(meta)); } catch (e) {
+    /* Cuota llena (lrc: acumuladas): purgar letras viejas y reintentar para no perder el meta (§43). */
+    try {
+      var lrcKeys2 = [];
+      for (var li2 = 0; li2 < localStorage.length; li2++) { var lk2 = localStorage.key(li2); if (lk2 && lk2.indexOf('lrc:') === 0) lrcKeys2.push(lk2); }
+      lrcKeys2.slice(0, Math.max(20, lrcKeys2.length >> 2)).forEach(function(x){ try { localStorage.removeItem(x); } catch (e2) {} });
+      localStorage.setItem('dlmeta:' + fname, JSON.stringify(meta));
+    } catch (e2) {}
+  }
   /* Sidecar en disco: sobrevive a la purga de localStorage de WKWebView. */
   try { if (window.NativeBridge && NativeBridge.saveFile) NativeBridge.saveFile(fname + '.dlmeta.json', btoa(unescape(encodeURIComponent(JSON.stringify(meta))))); } catch (e) {}
 }
@@ -3598,7 +3606,7 @@ async function saveCoverForTrack(t, base){
     var stem = String(url).split('?')[0].split('/').pop().split('.')[0];
     var fname = stem ? ('alb-' + stem + '.jpg') : base + '.jpg';
     try { refreshDownloads(); if (downloadsCache.some(function(f){ return f.name === fname; })) return fname; } catch (e) {}
-    if (!NativeBridge.saveFile(fname, b64)) return '';
+    var saveOk = false; try { saveOk = await NativeBridge.saveFile(fname, b64); } catch (e) {} if (!saveOk) return ''; /* resultado real del guardado (§43) */
     // Modo offline: deja tambien el clip animado del Lock listo desde la descarga.
     try { if (NativeBridge.prepareArtwork) NativeBridge.prepareArtwork(ORIGIN + '/local/' + encodeURIComponent(fname)); } catch (e) {}
     return fname;
@@ -4143,9 +4151,9 @@ function buildStreamAheadBehind(){
       var pool = [];
       for (var pp = 0; pp < sq.length; pp++) if (pp !== sIdx && sq[pp]) pool.push(pp);
       for (var r = pool.length - 1; r > 0; r--) { var sw = Math.floor(Math.random() * (r + 1)); var tmp = pool[r]; pool[r] = pool[sw]; pool[sw] = tmp; }
-      for (var mm = 0; mm < pool.length && ahead.length < 40; mm++) ahead.push(toMirror(sq[pool[mm]], pool[mm]));
+      for (var mm = 0; mm < pool.length && ahead.length < 80; mm++) ahead.push(toMirror(sq[pool[mm]], pool[mm]));
     } else {
-      for (var k = 1; k < sq.length && ahead.length < 40; k++) {
+      for (var k = 1; k < sq.length && ahead.length < 80; k++) {
         var j = sIdx + k;
         if (j >= sq.length) { if (sRep === 'context') j = j % sq.length; else break; }
         if (j === sIdx) break;

@@ -2459,3 +2459,40 @@ que JS publicara el espejo (aunque `setNextLocal` ya precalienta al llegar).
 Pendiente del iPhone: confirmar si en 0:00 sonaba o estaba muda y cómo
 reaccionaba Pausa; si reaparece 1:1, el log ya trae `cmd-dedupe`,
 `primaria=`, `tall=` por pista para cerrar el último cabo.
+
+## §43 Descargas que guardan, 3:4 online que promueve y Lock de sesión larga fiel (Texto 22)
+
+Verificado con 2 agentes sobre 59bdc38. Confirmado: el timeout de
+`Innertube.request` ya era por deadline (105 s; el poll de 0,15 s no lo
+acortó), WebM ya se filtraba por cliente y `track.headers` ya viajaba por
+chunk; lo roto era el poll de 2 s del chunk, la lista asíncrona con carrera
+frente al `doneName` de JS, `saveFile` con `true` fijo, el gate sin timeout
+y la codificación de la pista actual bloqueada por `isBackgrounded`.
+
+- **Descarga/guardado**: poll del chunk a 150 ms; reintento 403 con
+  `&range=` también en la URL; guarda de tamaño >0 antes del move atómico;
+  errores de descarga al debugRing como `dl-err`. La lista de descargas se
+  refresca síncrona al terminar (sin carrera con JS). `saveFile` devuelve
+  el resultado real por reply (límite jpg 5 MiB, log `save-err`), y
+  `saveCoverForTrack` lo awaita de verdad. `storeDlMeta` purga claves
+  `lrc:` y reintenta ante cuota llena.
+- **3:4 online**: las portadas ya venían todas en 640 por `streamTrackCover`
+  (verificado, sin cambio). Al terminar el clip vertical se invalida la
+  firma, se publica y se pide primacía (una vez); banderas por pista en el
+  timeObserver (`primaryPromotedFile`/`animPromotedHash`) promueven la
+  tarjeta al sonar y al aparecer el tall sin bucles. La pista actual puede
+  codificar bloqueada (`allowBackground` en makeClips, salvo térmica
+  crítica); los vecinos siguen bloqueados en prefetch.
+- **Sesión larga en 2.º plano**: `setNextLocal`/`setMediaInfo` de JS se
+  ignoran con audio nativo en background (Swift manda); al volver a
+  foreground se hace `pushLocalState` inmediato. Gate de `syncModel27`
+  con timeout de 1,5 s (el título nuevo nunca queda pegado tras la foto
+  vieja) y `loadArtwork` con timeout de 10 s + publish en fallo de red.
+  Firma web de dedupe con currentFile/artwork/tall. Espejo stream a 80
+  pistas. `resume()` con pausa >8 min o item failed relanza el stream
+  con URL fresca desde el segundo actual.
+
+Pendiente en dispositivo: descargar 2 canciones (aparecen con portada,
+sobreviven a reabrir, suenan en modo avión); playlist online Play→2 s→
+bloquear→Siguiente×3 en 3:4 con controles sanos; sesiones largas
+bloqueadas con título/portada/barra fieles a lo que suena.

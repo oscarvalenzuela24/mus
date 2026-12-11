@@ -49,7 +49,7 @@ if (!window.NativeBridge) {
     hideKeyboard: function(){ call('hideKeyboard'); },
     openExternal: function(u){ call('openExternal', [u]); },
     listDownloads: function(){ return __cache.downloads || '[]'; },
-    saveFile: function(f, b){ call('saveFile', [f, b]); return true; },
+    saveFile: function(f, b){ return call('saveFile', [f, b]); }, // Promise<"1"|"">: resultado real (§43)
     ytSearchAsync: function(q){ var id = ++__seq; call('ytSearchAsync', [q, id]); return id; },
     ytSearchResult: function(id){ return __cache['search:' + id] || ''; },
     ytDownload: function(v, b, d){ var id = ++__seq; call('ytDownload', [v, b, id, d || 0]); return id; },
@@ -489,9 +489,17 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 self.webView?.evaluateJavaScript("window.__tallReady && window.__tallReady(\(jsQuote(hash)))", completionHandler: nil)
             }
         }
-        downloader.onStatus = { [weak self] id, status in self?.push(cacheKey: "dl:\(id)", value: status) }
+        downloader.onStatus = { [weak self] id, status in
+            guard let self else { return }
+            if status.hasPrefix("error:") {
+                self.debugRing.append("[\(Date())] dl-err \(status)")
+                if self.debugRing.count > 300 { self.debugRing.removeFirst(self.debugRing.count - 300) }
+                self.flushDebugRing(force: false)
+            }
+            self.push(cacheKey: "dl:\(id)", value: status)
+        }
         downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
-        downloader.onChanged = { [weak self] in self?.refreshDownloadsCache() }
+        downloader.onChanged = { [weak self] in self?.refreshDownloadsCache(sync: true) } // determinista al terminar descarga (§43)
         push(cacheKey: "deviceModel", value: UIDevice.current.model)
         if LocalServer.shared.start() { serverOrigin = "http://127.0.0.1:\(LocalServer.port)" }
         refreshDownloadsCache()
@@ -696,21 +704,22 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
     private let fsQueue = DispatchQueue(label: "mus.fs.cache", qos: .utility)
 
-    private func refreshDownloadsCache() {
-        fsQueue.async { [weak self] in
-        let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
-        // Solo canciones descargadas: fuera clips de arte (art-*.mp4), portadas cacheadas (art-*.jpg) y keepalive.
-        let audio = names.filter {
-            !$0.hasPrefix("art-") && $0 != "keepalive.wav" && !$0.contains(".part") &&
-            ($0.hasSuffix(".m4a") || $0.hasSuffix(".webm") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg"))
+    private func refreshDownloadsCache(sync: Bool = false) {
+        let run = { [weak self] in
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: MusSchemeHandler.musDir.path)) ?? []
+            // Solo canciones descargadas: fuera clips de arte (art-*.mp4), portadas cacheadas (art-*.jpg) y keepalive.
+            let audio = names.filter {
+                !$0.hasPrefix("art-") && $0 != "keepalive.wav" && !$0.contains(".part") &&
+                ($0.hasSuffix(".m4a") || $0.hasSuffix(".webm") || $0.hasSuffix(".mp3") || $0.hasSuffix(".ogg"))
+            }
+            let objs: [[String: Any]] = audio.sorted().map { name in
+                let size = (try? FileManager.default.attributesOfItem(atPath: MusSchemeHandler.musDir.appendingPathComponent(name).path)[.size] as? Int) ?? 0
+                return ["name": name, "size": size]
+            }
+            let json = (try? JSONSerialization.data(withJSONObject: objs)) ?? Data("[]".utf8)
+            self?.push(cacheKey: "downloads", value: String(data: json, encoding: .utf8) ?? "[]")
         }
-        let objs: [[String: Any]] = audio.sorted().map { name in
-            let size = (try? FileManager.default.attributesOfItem(atPath: MusSchemeHandler.musDir.appendingPathComponent(name).path)[.size] as? Int) ?? 0
-            return ["name": name, "size": size]
-        }
-        let json = (try? JSONSerialization.data(withJSONObject: objs)) ?? Data("[]".utf8)
-        self?.push(cacheKey: "downloads", value: String(data: json, encoding: .utf8) ?? "[]")
-        }
+        if sync { run() } else { fsQueue.async(execute: run) }
     }
 
     // MARK: Login Spotify (ASWebAuthenticationSession, callback mus://)
@@ -792,7 +801,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "openExternal":
             if let u = URL(string: s(0)), let sch = u.scheme, (sch == "http" || sch == "https") { UIApplication.shared.open(u) }
         case "listDownloads": refreshDownloadsCache()
-        case "saveFile": downloader.saveFile(name: s(0), base64: s(1))
+        case "saveFile":
+            let okSave = downloader.saveFile(name: s(0), base64: s(1))
+            if !okSave {
+                debugRing.append("[\(Date())] save-err \(s(0))")
+                if debugRing.count > 300 { debugRing.removeFirst(debugRing.count - 300) }
+                flushDebugRing(force: false)
+            }
+            reply(id: id, value: okSave ? "1" : "")
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
         case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)), expectedMs: n(3))
         case "playOnlineStreamNative":

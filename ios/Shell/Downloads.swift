@@ -47,7 +47,7 @@ final class DownloadManager {
               let safe = MusSchemeHandler.safeName(name) else { return false }
         let lower = safe.lowercased()
         let maxBytes: Int
-        if lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") { maxBytes = 2 * 1024 * 1024 }
+        if lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") { maxBytes = 5 * 1024 * 1024 }
         else if lower.hasSuffix(".lrc") || lower.hasSuffix(".txt") { maxBytes = 1024 * 1024 }
         else if lower.hasSuffix(".json") { maxBytes = 512 * 1024 }
         else { return false }
@@ -111,6 +111,8 @@ final class DownloadManager {
                 let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + Innertube.ext(t.mime))
                 outURL = part
                 try Innertube.download(t, to: part, shouldCancel: { [weak self] in self?.isCancelled(id: id, gen: cancelGen) == true })
+                let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                guard partSize > 0 else { throw NSError(domain: "mus", code: -5, userInfo: [NSLocalizedDescriptionKey: "descarga vacía"]) }
                 if FileManager.default.fileExists(atPath: out.path) { try FileManager.default.removeItem(at: out) }
                 try FileManager.default.moveItem(at: part, to: out)
                 self?.onStatus?(id, "done:" + out.lastPathComponent)
@@ -586,7 +588,7 @@ enum Innertube {
                 while !waited {
                     if shouldCancel?() == true { task.cancel(); throw err("cancelled") }
                     if Date() > downloadDeadline { task.cancel(); throw err("descarga excedio el tiempo") }
-                    waited = sem.wait(timeout: .now() + 2) == .success
+                    waited = sem.wait(timeout: .now() + 0.15) == .success
                 }
                 if let failure {
                     if attempt < 3 { Thread.sleep(forTimeInterval: 0.6); continue chunkFetch }
@@ -598,6 +600,14 @@ enum Innertube {
                 }
                 if r.0 != 200 && r.0 != 206 && r.0 != 416 && attempt < 3 && (r.0 == 403 || r.0 == 429 || r.0 >= 500) {
                     if let junk = r.1 { try? FileManager.default.removeItem(at: junk) }
+                    // Reintento con el rango tambien en la URL (?range=): algunos CDN firman distinto por query (§43).
+                    if var u2 = URLComponents(url: req.url ?? url, resolvingAgainstBaseURL: false) {
+                        var items = u2.queryItems ?? []
+                        items.removeAll { $0.name == "range" }
+                        items.append(URLQueryItem(name: "range", value: "\(written)-\(written + chunk - 1)"))
+                        u2.queryItems = items
+                        if let nu = u2.url { req.url = nu }
+                    }
                     Thread.sleep(forTimeInterval: 0.6)
                     continue chunkFetch
                 }

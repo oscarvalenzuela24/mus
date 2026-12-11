@@ -467,8 +467,8 @@ enum ArtworkComposer {
 }
 
 enum ArtworkVideoMaker {
-    static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, onTallDone: (() -> Void)? = nil) {
-        if ArtworkComposer.isBackgrounded { return }
+    static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, allowBackground: Bool = false, onTallDone: (() -> Void)? = nil) {
+        if ArtworkComposer.isBackgrounded && !allowBackground { return }
         // El nombre lo decide la imagen QUE SE GENERA (resuelta), no la
         // preferencia del llamador: si no, con auto-B el clip se escribe
         // como v8a y los lectores lo buscan como v8b (nunca aparece).
@@ -479,7 +479,7 @@ enum ArtworkVideoMaker {
         render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: resolved,
                out: dir.appendingPathComponent("art-\(hash)_3x4v12\(resolved ? "b" : "a").mp4"))
         onTallDone?() // el vertical es el que se ve en el Lock: publicar ya, sin esperar al cuadrado
-        if ArtworkComposer.isBackgrounded { return }
+        if ArtworkComposer.isBackgrounded && !allowBackground { return }
         render(image: image, size: CGSize(width: 720, height: 720), mode: .square,
                out: dir.appendingPathComponent("art-\(hash)_1x1v3.mp4"))
     }

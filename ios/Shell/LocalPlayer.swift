@@ -102,6 +102,9 @@ final class LocalPlayer: NSObject {
     private var pendingPrimaryForce = false
     private var streamBgTask: UIBackgroundTaskIdentifier = .invalid
     private var streamBgTimeout: DispatchWorkItem?
+    private var pausedAt: Date?
+    private var primaryPromotedFile = ""
+    private var animPromotedHash = ""
     private var lastKeepAliveRecreateAt: Date = .distantPast
     private var deferPublish = false
     private var remoteReassertWork: DispatchWorkItem?
@@ -272,6 +275,19 @@ final class LocalPlayer: NSObject {
                         self.publish()
                         self.requestPrimary27(force: true)
                     }
+                    if self.currentFile.hasPrefix("stream:") {
+                        if self.primaryPromotedFile != self.currentFile {
+                            self.primaryPromotedFile = self.currentFile
+                            self.publish()
+                            self.requestPrimary27(force: true)
+                        }
+                        let hNowP = self.artHash()
+                        if self.animPromotedHash != hNowP, self.existingTallClip(hash: hNowP) != nil {
+                            self.animPromotedHash = hNowP
+                            self.publish()
+                            self.requestPrimary27(force: true)
+                        }
+                    }
                     self.pausedTicks = 0
                 } else if self.player.timeControlStatus == .paused {
                     if self.isPlayingNow {
@@ -368,6 +384,7 @@ final class LocalPlayer: NSObject {
             } else if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
                 self.player.play()
             }
+            self.pushLocalState()
             self.requestPrimary27(force: !(self.primaryConfirmed && self.lastPrimaryTitle == self.title))
             self.publish()
         })
@@ -847,6 +864,7 @@ final class LocalPlayer: NSObject {
         let hist: [MirrorTrack]?
     }
     func setNextLocal(file: String, repeatTrack: Bool) {
+        if UIApplication.shared.applicationState != .active, !currentFile.isEmpty { return } // JS dormido: Swift manda en 2º plano (§43)
         guard let data = file.data(using: .utf8),
               let m = try? JSONDecoder().decode(QueueMirror.self, from: data) else {
             nextLocalRepeatTrack = false; nextLocalList = []; nextLocalCtx = false; nativeHist = []; mirrorIdxFile = ""
@@ -1137,6 +1155,7 @@ final class LocalPlayer: NSObject {
             endStreamTransition(stopKeepAlive: true)
         }
         player.pause()
+        pausedAt = Date()
         markPlaying(false)
     }
 
@@ -1230,6 +1249,18 @@ final class LocalPlayer: NSObject {
     func resume() {
         userWantsPlaying = true
         pausedTicks = 0; waitingTicks = 0
+        if currentFile.hasPrefix("stream:"), currentStreamLocalFile == nil, !currentStreamQuery.isEmpty {
+            let itemFailed = player.currentItem?.status == .failed
+            let pausedLong = pausedAt.map { Date().timeIntervalSince($0) > 480 } ?? false
+            if itemFailed || pausedLong {
+                let ms = elapsedNow() * 1000
+                pausedAt = nil
+                playOnlineStream(query: currentStreamQuery, title: title, artist: artist, cover: coverRef,
+                                 durationMs: durationSec * 1000, startMs: ms, token: currentFile, coverBase: coverBase)
+                return
+            }
+        }
+        pausedAt = nil
         if player.currentItem == nil {
             if currentFile.hasPrefix("stream:") {
                 if isResolvingStream {
@@ -1397,6 +1428,7 @@ final class LocalPlayer: NSObject {
         // En streaming nativo Swift ya recibio titulo/artista/portada/playing en
         // playOnlineStream/playMirror; ignorar setMediaInfo rezagados de JS.
         if currentFile.hasPrefix("stream:"), !self.title.isEmpty { return }
+        if !currentFile.isEmpty, UIApplication.shared.applicationState != .active { return } // JS dormido no pisa el espejo (§43)
         deferPublish = true
         let newBase = Self.canonicalCoverBase(coverBase ?? cover)
         let sameCover = (newBase != nil && newBase == self.coverBase)
@@ -1602,6 +1634,7 @@ final class LocalPlayer: NSObject {
     private var lastGoodAnimID = ""
     private var lastGoodTjURL: URL?
     private var lastGoodFullBleed = false
+    private var gateSince: Date?
 
     #if canImport(NowPlaying)
     @available(iOS 27.0, *)
@@ -1614,7 +1647,13 @@ final class LocalPlayer: NSObject {
         // un hash NUEVO se publica titulo/playing/elapsed/duracion con la
         // ULTIMA foto buena (nunca error ni animID nuevo que apague la
         // extension). Bloquear es lo que congelaba el Lock para siempre.
-        let gated = (!coverRef.isEmpty && imgNow == nil && hashNow != lastGoodHash && lastGoodArtwork != nil)
+        var gated = (!coverRef.isEmpty && imgNow == nil && hashNow != lastGoodHash && lastGoodArtwork != nil)
+    if gated {
+        if gateSince == nil { gateSince = Date() }
+        if let gs = gateSince, Date().timeIntervalSince(gs) > 1.5 { gated = false } // la portada tarda/falla: publicar el titulo real ya (§43)
+    } else {
+        gateSince = nil
+    }
         let img = imgNow ?? lastGoodArtwork
         let artID = "mus-art-" + hashNow
         let sqURL = MusSchemeHandler.musDir.appendingPathComponent("art-\(hashNow)_1x1v3.mp4")
@@ -1722,7 +1761,7 @@ final class LocalPlayer: NSObject {
                 // llevando el progreso). Con classicTrial siempre se escribe.
                 let hNow = artHash()
                 let hasTallClip = FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v12a.mp4").path) || FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v12b.mp4").path)
-                let webSig = "\(title)|\(artist)|\(hNow)|\(isPlayingNow ? 1 : 0)|\(hasTallClip ? 1 : 0)"
+                let webSig = "\(title)|\(artist)|\(hNow)|\(isPlayingNow ? 1 : 0)|\(hasTallClip ? 1 : 0)|\(currentFile)|\(artworkImage != nil ? 1 : 0)|\(lastGoodTallURL != nil ? 1 : 0)"
                 if Self.classicTrial || webSig != lastWebClassicSig {
                     lastWebClassicSig = webSig
                     let info = classicNowPlayingInfo()
@@ -1849,13 +1888,19 @@ final class LocalPlayer: NSObject {
             artworkImage = img; let startedAsync = resolveFullBleedAsync(image: img, hash: artHash()); publish(); if !startedAsync { ensureAnimatedClips() }; return
         }
         Task {
-            if let (data, response) = try? await URLSession.shared.data(from: url),
+            var okImg: UIImage?
+            if let (data, response) = try? await URLSession.shared.data(for: URLRequest(url: url, timeoutInterval: 10)),
                (response as? HTTPURLResponse)?.statusCode == 200,
                let img = UIImage(data: data) {
                 try? data.write(to: dest, options: .atomic)
-                await MainActor.run { [weak self] in
-                    guard let self, self.artHash() == hash else { return }
+                okImg = img
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.artHash() == hash else { return }
+                if let img = okImg {
                     self.artworkImage = img; let startedAsync = self.resolveFullBleedAsync(image: img, hash: self.artHash()); self.publish(); if !startedAsync { self.ensureAnimatedClips() }
+                } else {
+                    self.publish() // red/HTTP fallo: soltar el gate con los metadatos reales (§43)
                 }
             }
         }
@@ -1941,8 +1986,10 @@ final class LocalPlayer: NSObject {
         // centro clásico (sin becomeActive). WebKit sigue mandando su 512 si
         // el sistema ignora el centro clásico sin sesión activa.
         ensureTallJpeg() // el JPEG tall va sin gate iOS 26: fallback estático en disco
-        // Bloqueado/background: no codificar .mp4 (se usa _tall12 estático en disco).
-        guard !ArtworkComposer.isBackgrounded, UIApplication.shared.applicationState == .active else { return }
+        // Bloqueado: solo la pista ACTUAL codifica (esta funcion solo toca la suya);
+        // la termica critica aborta. Los vecinos quedan bloqueados en prefetch (§43).
+        let bgNow = ArtworkComposer.isBackgrounded || UIApplication.shared.applicationState != .active
+        if bgNow, ProcessInfo.processInfo.thermalState == .critical { return }
         guard #available(iOS 26.0, *), let img = artworkImage, !coverRef.isEmpty else { return }
         let hash = artHash()
         let dir = MusSchemeHandler.musDir
@@ -1953,10 +2000,12 @@ final class LocalPlayer: NSObject {
         generatingHashes.insert(gkey)
         let fb = artFullBleed
         Task.detached(priority: .medium) { [weak self] in
-            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir, fullBleed: fb) { [weak self] in
+            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir, fullBleed: fb, allowBackground: bgNow) { [weak self] in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.artHash() == hash else { return }
+                    self.lastWebClassicSig = ""
                     self.publish()
+                    self.requestPrimary27(force: true)
                 }
             }
             await MainActor.run { [weak self] in
@@ -2087,7 +2136,9 @@ final class LocalPlayer: NSObject {
                 guard let self else { return }
                 if self.artHash() == hash {
                     self.resolvedCache = (hash, false, resolvedFB)
+                    self.lastWebClassicSig = ""
                     self.publish()
+                    self.requestPrimary27(force: true)
                 }
             }
         }
