@@ -176,6 +176,13 @@ final class LocalServer {
                    let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 {
                     h["ETag"] = "\"\(total)-\(Int(mt))\""
                 }
+                if let et = h["ETag"],
+                   let inm = headers["if-none-match"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   inm == et || inm == "W/\(et)" || inm == "*" {
+                    try? file.close()
+                    send(conn, status: "304 Not Modified", headers: ["ETag": et, "Cache-Control": "no-cache"], body: Data())
+                    return
+                }
             }
             h["Accept-Ranges"] = "bytes"
             h["Content-Length"] = "\(contentLength)"

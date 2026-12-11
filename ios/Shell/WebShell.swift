@@ -53,6 +53,7 @@ if (!window.NativeBridge) {
     ytSearchAsync: function(q){ var id = ++__seq; call('ytSearchAsync', [q, id]); return id; },
     ytSearchResult: function(id){ return __cache['search:' + id] || ''; },
     ytDownload: function(v, b, d){ var id = ++__seq; call('ytDownload', [v, b, id, d || 0]); return id; },
+    ytCancel: function(id){ call('ytCancel', [id]); },
     playOnlineStreamNative: function(q, t, a, c, d, s2, tk){ var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {} call('playOnlineStreamNative', [q, t, a, c, d || 0, s2 || 0, tk || '', cb]); },
     prefetchOnlineStream: function(q, c, d){ call('prefetchOnlineStream', [q, c || '', d || 0]); },
     downloadStatus: function(id){ return __cache['dl:' + id] || 'working'; },
@@ -501,6 +502,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         }
         downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
         downloader.onChanged = { [weak self] in self?.refreshDownloadsCache(sync: true) } // determinista al terminar descarga (§43)
+        Innertube.debugLog = { [weak self] msg in self?.player.onDebug?(msg) }
         push(cacheKey: "deviceModel", value: UIDevice.current.model)
         if LocalServer.shared.start() { serverOrigin = "http://127.0.0.1:\(LocalServer.port)" }
         refreshDownloadsCache()
@@ -820,6 +822,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             }
         case "ytSearchAsync": downloader.search(query: s(0), id: Int(n(1)))
         case "ytDownload": downloader.download(videoId: s(0), baseName: s(1), id: Int(n(2)), expectedMs: n(3))
+        case "ytCancel": downloader.cancelDownload(id: Int(n(0)))
         case "playOnlineStreamNative":
             webReassertWork?.cancel(); webReassertWork = nil
             pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
@@ -831,7 +834,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             player.prefetchOnlineStream(query: s(0), coverUrl: s(1), expectedMs: n(2))
         case "deleteDownload":
             if let safe = MusSchemeHandler.safeName(s(0)) {
-                try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(safe))
+                let fm = FileManager.default
+                let targets = safe.hasSuffix(".dlmeta.json") ? [safe] : [safe, safe + ".dlmeta.json"]
+                for n in targets {
+                    try? fm.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent(n))
+                }
             }
             refreshDownloadsCache()
         case "playLocalFileNative":

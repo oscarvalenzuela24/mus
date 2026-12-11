@@ -27,7 +27,7 @@ final class LocalPlayer: NSObject {
     private var failedNotified = false
     private var readyNotified = false
     private var publishTimer: Timer?
-    private var currentFile = ""
+    private var currentFile = "" { didSet { streamStateLock.lock(); _streamToken = currentFile; streamStateLock.unlock() } }
     var isNativeActive: Bool { !currentFile.isEmpty }
     var isOfflineNativeActive: Bool { !currentFile.isEmpty && !currentFile.hasPrefix("stream:") }
     private var currentStreamURL: URL?
@@ -36,16 +36,32 @@ final class LocalPlayer: NSObject {
     private var currentStreamHeaders: [String: String] = [:]
     private var currentStreamLocalFile: String? = nil
     private var streamTransitionActive = false
-    private var prefetchRequestID: Int = 0
+    private var prefetchRequestID: Int = 0 { didSet { streamStateLock.lock(); _prefetchGen = prefetchRequestID; streamStateLock.unlock() } }
     private var prefetchDebounceWork: DispatchWorkItem?
     private var lastFramework27Sig = ""
     private var lastFramework27At: Date = .distantPast
+    private let streamStateLock = NSLock()
+    private var _streamGen = 0
+    private var _streamToken = ""
+    private var _prefetchGen = 0
     private let streamQueue: OperationQueue = {
         let q = OperationQueue(); q.name = "mus.onlinestream"; q.qualityOfService = .userInitiated; q.maxConcurrentOperationCount = 4; return q
     }()
     private let prefetchQueue: OperationQueue = {
         let q = OperationQueue(); q.name = "mus.onlineprefetch"; q.qualityOfService = .utility; q.maxConcurrentOperationCount = 1; return q
     }()
+
+    private func streamStillCurrent(_ gen: Int, _ tok: String) -> Bool {
+        streamStateLock.lock()
+        defer { streamStateLock.unlock() }
+        return _streamGen == gen && _streamToken == tok
+    }
+
+    private func prefetchStillCurrent(_ gen: Int) -> Bool {
+        streamStateLock.lock()
+        defer { streamStateLock.unlock() }
+        return _prefetchGen == gen
+    }
 
     private let player = AVPlayer()
     private var timeObserver: Any?
@@ -814,7 +830,7 @@ final class LocalPlayer: NSObject {
             guard let self else { return }
             let cancelCheck: () -> Bool = { [weak self] in
                 guard let self else { return true }
-                return self.streamRequestID != reqID || self.currentFile != token
+                return !self.streamStillCurrent(reqID, token)
             }
             if cancelCheck() { return }
             do {
@@ -886,7 +902,7 @@ final class LocalPlayer: NSObject {
             self.prefetchQueue.addOperation { [weak self] in
                 _ = try? Innertube.resolveBestOnlineAudio(query: q, expectedMs: expectedMs, shouldCancel: { [weak self] in
                     guard let self else { return true }
-                    return self.prefetchRequestID != pID
+                    return !self.prefetchStillCurrent(pID)
                 })
             }
         }
@@ -2073,7 +2089,14 @@ final class LocalPlayer: NSObject {
         guard !generatingHashes.contains(gkey) else { return }
         generatingHashes.insert(gkey)
         let fb = artFullBleed
-        Task.detached(priority: .medium) { [weak self] in
+        artQueue.async { [weak self] in
+            defer {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.generatingHashes.remove(gkey)
+                    if self.artHash() == hash { self.publish() }
+                }
+            }
             ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir, fullBleed: fb, allowBackground: bgNow) { [weak self] in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.artHash() == hash else { return }
@@ -2081,11 +2104,6 @@ final class LocalPlayer: NSObject {
                     self.publish()
                     self.requestPrimary27(force: true)
                 }
-            }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.generatingHashes.remove(gkey)
-                if self.artHash() == hash { self.publish() }
             }
         }
     }
@@ -2277,7 +2295,7 @@ final class LocalPlayer: NSObject {
     private var lastRemoteCmd = ""
     private var lastRemoteCmdAt: Date = .distantPast
     private var lastPlayPauseAt: Date = .distantPast
-    private var streamRequestID: Int = 0
+    private var streamRequestID: Int = 0 { didSet { streamStateLock.lock(); _streamGen = streamRequestID; streamStateLock.unlock() } }
     private var isResolvingStream = false
 
     private func configureRemoteCommands() {

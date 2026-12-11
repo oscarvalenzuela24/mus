@@ -2539,3 +2539,39 @@ try/catch; el resto ya cubierto por §36–§43).
 Pendiente en dispositivo: playlist online bloqueada (next/prev/pausa/fin
 sin perder 3:4 ni soltar la sesión), desbloqueo tras horas en 2.º plano
 con título/portada fieles, y descargas offline intactas.
+
+## §45 Auditoría #2: carreras de estado, metadatos que sobreviven y búsqueda que acierta (Texto 24)
+
+Segundo auditor sobre 59bdc38 (6 de sus hallazgos ya estaban en §44) + 8
+nuevos, verificados por lectura directa del repo:
+
+- **Carrera de datos en streams**: `streamRequestID`/`currentFile`/
+  `prefetchRequestID` se espejan bajo `streamStateLock` (didSet + lecturas
+  con lock en `cancelCheck`/`shouldCancel` de prefetch). Sin locks anidados.
+- **Pool cooperativo libre**: `ensureAnimatedClips` deja `Task.detached`
+  por `artQueue` serie (utility) con `defer` que siempre libera el
+  `generatingHashes` en main. `makeClips` sigue recibiendo
+  `allowBackground` explícito en ambas llamadas a `render` (§44).
+- **Metadatos que sobreviven**: `hydrateDlMeta()` en lotes de 6 restaura
+  `dlmeta:` desde el sidecar `.dlmeta.json` tras purga de localStorage
+  (hook único en el primer `refreshDownloads()`); `deleteDownload` borra
+  también el sidecar. Letras ya cacheadas se persisten a `.lrc` en disco
+  (`ensureLyricsCached` con helper UTF-8 moderno).
+- **Descarga con cancelación real**: puente `ytCancel` (shim + caso Swift
+  sobre `cancelDownload` existente); ambos bucles JS cancelan al vencer
+  el deadline sin respuesta antes del siguiente candidato.
+- **Búsqueda que acierta**: ranking por score (cobertura de tokens
+  título+autor, duración, penalizaciones) con orden estricto y desempate
+  por índice, 5 candidatos; `params` de YTM sin codificar; la ruta usada
+  (ytm ok / ytm fallback) queda en el debugRing; query JS con nombre
+  limpio (sin feat/remaster en la búsqueda, sin penalizar «live» legítimo).
+- **Servidor local**: 304 con ETag + `no-cache` (deja de reenviar el mp4
+  entero en cada petición sin congelar regenerados); nombres con punto
+  inicial recortados en `sanitize`/`sanitizeFileBase` con fallback común
+  `track`; reemplazo atómico de descargados con `replaceItemAt`;
+  decodificación `%` ya única en `safeName` (verificado, sin cambio).
+
+Pendiente en dispositivo: salto rápido ×5 online sin calor ni atascos;
+borrar localStorage y relanzar (metadatos restaurados); descargar una
+canción ya escuchada online (letra en disco) y borrarla (sidecar limpio);
+buscar un vivo y un remasterizado mirando `ytm ok/fallback` en el log.

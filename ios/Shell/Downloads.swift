@@ -34,8 +34,8 @@ final class DownloadManager {
     private func sanitize(_ base: String) -> String {
         let bad = CharacterSet(charactersIn: "/\\:?*\"<>|")
         let s = base.unicodeScalars.map { bad.contains($0) ? "-" : Character($0) }
-        let cleaned = String(s).trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.isEmpty { return "mus" }
+        let cleaned = String(s).trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        if cleaned.isEmpty { return "track" }
         var out = String(cleaned.prefix(120))
         if out.hasPrefix("art-") { out = "art_" + String(out.dropFirst(4)) } // "art-*" lo ocultan las listas de descargas
         while out.utf8.count > 180 { out.removeLast() } // limite en bytes UTF-8, con margen para extension y .part
@@ -113,8 +113,11 @@ final class DownloadManager {
                 try Innertube.download(t, to: part, shouldCancel: { [weak self] in self?.isCancelled(id: id, gen: cancelGen) == true })
                 let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
                 guard partSize > 0 else { throw NSError(domain: "mus", code: -5, userInfo: [NSLocalizedDescriptionKey: "descarga vacía"]) }
-                if FileManager.default.fileExists(atPath: out.path) { try FileManager.default.removeItem(at: out) }
-                try FileManager.default.moveItem(at: part, to: out)
+                if FileManager.default.fileExists(atPath: out.path) {
+                    _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
+                } else {
+                    try FileManager.default.moveItem(at: part, to: out)
+                }
                 self?.onStatus?(id, "done:" + out.lastPathComponent)
                 self?.onChanged?()
             } catch {
@@ -130,6 +133,7 @@ final class DownloadManager {
 
 enum Innertube {
     private static let apiKey = "AIzaSyAO_FJ2SlqU8QSTEHLGCilw_Y9_11qcW8s"
+    static var debugLog: ((String) -> Void)?
     private static let webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
     private static var visitorDataCache: String?
     private static let visitorLock = NSLock()
@@ -262,7 +266,14 @@ enum Innertube {
         // YouTube Music primero (filtro Songs: pistas oficiales/Topic, sin clips
         // en vivo): verificado contra music.youtube.com con WEB_REMIX.
         if shouldCancel?() == true { throw err("cancelled") }
-        if let yt = try? searchMusic(query, shouldCancel: shouldCancel), !yt.isEmpty { return yt }
+        do {
+            let yt = try searchMusic(query, shouldCancel: shouldCancel)
+            if !yt.isEmpty { debugLog?("ytm ok"); return yt }
+            debugLog?("ytm fallback: sin resultados")
+        } catch {
+            if shouldCancel?() == true { throw error }
+            debugLog?("ytm fallback: \(error.localizedDescription)")
+        }
         if shouldCancel?() == true { throw err("cancelled") }
         let vd = try ensureVisitorData()
         let c = clients[0]
@@ -282,7 +293,7 @@ enum Innertube {
         let body: [String: Any] = [
             "context": ["client": ["clientName": "WEB_REMIX", "clientVersion": "1.20241127.01.00", "platform": "DESKTOP", "clientFormFactor": "UNKNOWN_FORM_FACTOR", "hl": "en", "gl": "US"]],
             "query": query,
-            "params": "EgWKAQIIAw%3D%3D",
+            "params": "EgWKAQIIAw==",
         ]
         let hdrs = [
             "Content-Type": "application/json",
@@ -472,6 +483,11 @@ enum Innertube {
     /// Resuelve el mejor audio para streaming online nativo: busca (YTM primero),
     /// prueba hasta 3 candidatos verificando duración contra Spotify (±25 s) y
     /// cachea la URL 45 min por query (las URLs firmadas caducan).
+    private static func tokens(_ s: String) -> Set<String> {
+        let f = s.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        return Set(f.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { $0.count > 1 })
+    }
+
     static func resolveBestOnlineAudio(query: String, expectedMs: Double, shouldCancel: (() -> Bool)? = nil) throws -> AudioTrack {
         let key = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         streamCacheLock.lock()
@@ -489,19 +505,27 @@ enum Innertube {
               !items.isEmpty else { throw err("sin resultados online para \(query)") }
 
         let expectedSec = expectedMs / 1000.0
-        let ranked = items.sorted { a, b in
-            if expectedSec > 10 {
-                let da = Double(a["durationSec"] as? Int ?? 0)
-                let db = Double(b["durationSec"] as? Int ?? 0)
-                let ea = da > 0 ? abs(da - expectedSec) : 999
-                let eb = db > 0 ? abs(db - expectedSec) : 999
-                if abs(ea - eb) > 4 { return ea < eb }
-            }
-            return false
+        let qTok = tokens(query)
+        let qLow = query.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+        let penaltyWords = ["live", "en vivo", "karaoke", "remix", "cover", "sped up", "slowed", "nightcore", "instrumental"]
+        func score(_ it: [String: Any]) -> Double {
+            let title = it["title"] as? String ?? ""
+            let author = it["author"] as? String ?? ""
+            let cov = qTok.isEmpty ? 0.0 : Double(qTok.intersection(tokens(title + " " + author)).count) / Double(qTok.count)
+            let d = Double(it["durationSec"] as? Int ?? 0)
+            var sc = ((expectedSec > 10 && d > 0) ? min(abs(d - expectedSec), 60.0) : 30.0) - 40.0 * cov
+            let t = title.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
+            for w in penaltyWords where t.contains(w) && !qLow.contains(w) { sc += 25.0 }
+            return sc
         }
+        // Orden estricto con desempate por indice (la tolerancia ±4 s anterior no era transitiva).
+        let ranked = items.enumerated()
+            .map { (idx: $0.offset, item: $0.element, score: score($0.element)) }
+            .sorted { $0.score == $1.score ? $0.idx < $1.idx : $0.score < $1.score }
+            .map { $0.item }
 
         var lastErr: Error?
-        for item in ranked.prefix(3) {
+        for item in ranked.prefix(5) {
             if shouldCancel?() == true { throw err("cancelled") }
             guard let vid = item["id"] as? String, !vid.isEmpty else { continue }
             do {
