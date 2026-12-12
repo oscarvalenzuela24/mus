@@ -118,6 +118,7 @@ final class DownloadManager {
             do {
                 var downloadedOut: URL?
                 var lastErr: Error?
+                do {
                 for dlAttempt in 0..<2 {
                     if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
                     let t = try Innertube.resolveAudio(videoId: videoId, allowHLS: false, verifyDirectURL: true, timeoutSec: 20, deadlineSec: 45, shouldCancel: cancelCheck)
@@ -151,20 +152,32 @@ final class DownloadManager {
                         throw error
                     }
                 }
+                } catch {
+                    // resolveAudio/duración lanzan fuera del do/catch interno: sin esto
+                    // el error saltaba al catch externo y el fallback de fuentes
+                    // (§63) nunca se alcanzaba (LOGIN_REQUIRED llegaba crudo al toast).
+                    if cancelCheck() { throw error }
+                    if lastErr == nil { lastErr = error }
+                }
                 if downloadedOut == nil, !cancelCheck(), MusicSources.shared.config.priority != .innertubeOnly,
                    let fb = MusicSources.shared.resolveFallbackByVideoIdSync(videoId) {
-                    let out = MusSchemeHandler.musDir.appendingPathComponent(base + ".m4a")
-                    let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + ".m4a")
-                    outURL = part
-                    try MusicSources.shared.downloadResolved(fb, to: part, shouldCancel: cancelCheck)
-                    let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
-                    if partSize > 0 {
-                        if FileManager.default.fileExists(atPath: out.path) {
-                            _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
-                        } else {
-                            try FileManager.default.moveItem(at: part, to: out)
+                    do {
+                        let out = MusSchemeHandler.musDir.appendingPathComponent(base + ".m4a")
+                        let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + ".m4a")
+                        outURL = part
+                        try MusicSources.shared.downloadResolved(fb, to: part, shouldCancel: cancelCheck)
+                        let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                        if partSize > 0 {
+                            if FileManager.default.fileExists(atPath: out.path) {
+                                _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
+                            } else {
+                                try FileManager.default.moveItem(at: part, to: out)
+                            }
+                            downloadedOut = out
                         }
-                        downloadedOut = out
+                    } catch {
+                        if cancelCheck() { throw error }
+                        if lastErr == nil { lastErr = error }
                     }
                 }
                 guard let out = downloadedOut else { throw lastErr ?? NSError(domain: "mus", code: -6, userInfo: [NSLocalizedDescriptionKey: "descarga fallida"]) }
@@ -815,7 +828,8 @@ enum Innertube {
         streamCacheLock.lock()
         if let hit = streamCache[key], hit.expiresAt > nowCheck {
             let expOK = urlExpireDate(hit.track.url).map { $0.timeIntervalSince(nowCheck) > 120 } ?? true
-            if expOK {
+            let durOK = !(expectedMs > 0 && hit.track.lengthMs > 0 && abs(hit.track.lengthMs - expectedMs) > 25_000)
+            if expOK && durOK {
                 streamCacheLock.unlock()
                 return hit.track
             }
@@ -867,17 +881,25 @@ enum Innertube {
             return track
         }
 
+        if MusicSources.shared.config.priority == .subsonicFirst, shouldCancel?() != true,
+           let st = MusicSources.shared.resolveSubsonicSync(query: query, expectedMs: expectedMs) {
+            let codecUp = st.codec.uppercased()
+            let mime = codecUp.contains("FLAC") ? "audio/flac" : codecUp.contains("ALAC") ? "audio/alac" : codecUp.contains("MP3") ? "audio/mpeg" : "audio/mp4"
+            return cacheAndReturn(AudioTrack(url: st.url.absoluteString, mime: mime, bitrate: st.bitrateKbps * 1000, headers: st.headers, lengthMs: 0))
+        }
+        let overallDeadline = Date().addingTimeInterval(35)
         var lastErr: Error?
         var looseFallback: (track: AudioTrack, diffMs: Double)?
         for item in ranked.prefix(5) {
             if shouldCancel?() == true { throw err("cancelled") }
+            if Date() > overallDeadline { break }
             guard let vid = item["id"] as? String, !vid.isEmpty else { continue }
             do {
                 let track = try resolveAudio(videoId: vid, allowHLS: true, verifyDirectURL: true, timeoutSec: 10, deadlineSec: 22, shouldCancel: shouldCancel)
                 if expectedMs > 0, track.lengthMs > 0 {
                     let diff = abs(track.lengthMs - expectedMs)
                     if diff > 25_000 {
-                        if diff <= 60_000, looseFallback == nil || diff < looseFallback!.diffMs {
+                        if looseFallback == nil || diff < looseFallback!.diffMs {
                             looseFallback = (track, diff)
                         }
                         lastErr = err("duración divergente (\(Int(track.lengthMs / 1000))s vs \(Int(expectedMs / 1000))s)")

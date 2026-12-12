@@ -18,6 +18,7 @@ final class LocalPlayer: NSObject {
     var onMediaCommand: ((String) -> Void)?
     var onLocalState: ((String) -> Void)?
     var onDebug: ((String) -> Void)?
+    var onStreamAudioTech: ((AudioTrack) -> Void)?
     var onEnded: ((String) -> Void)?
     var onError: ((String, String) -> Void)?
     var onTallReady: ((String) -> Void)?
@@ -899,7 +900,7 @@ final class LocalPlayer: NSObject {
     func playOnlineStream(query: String, title: String, artist: String, cover: String,
                           durationMs: Double, startMs: Double = 0, token: String, coverBase: String? = nil, trackId: String = "") {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, token.hasPrefix("stream:") else { return }
+        guard !trimmed.isEmpty, token.hasPrefix("stream:") else { onError?("stream sin query o token invalido", token); return }
         let parsed = Self.parseLocalBacking(trimmed)
         let localSafe: String? = {
             guard let lf = parsed.localFile,
@@ -908,19 +909,31 @@ final class LocalPlayer: NSObject {
             return safe
         }()
         let realQuery = parsed.query
-        guard localSafe != nil || !realQuery.isEmpty else { return }
+        guard localSafe != nil || !realQuery.isEmpty else { onError?("stream sin copia local ni query", token); return }
         if connectActive { exitConnectMode(clearCard: false, stopKeepAlive: false) }
+        if djActive { stopOfflineDJMode(keepPlayback: true) }
         if token != streamRetryToken { streamRetryToken = "" }
         streamAttachAt = nil
         currentTrackId = trackId
 
         streamRequestID += 1
         let reqID = streamRequestID
+        streamResolveWatchdog?.cancel()
+        let wdStream = DispatchWorkItem { [weak self] in
+            guard let self, self.streamRequestID == reqID, self.isResolvingStream else { return }
+            self.isResolvingStream = false
+            self.streamRequestID += 1 // invalida el cancelCheck de la operación en curso
+            self.onDebug?("stream-resolve-timeout tok=\(token)")
+            self.onError?("timeout de resolucion online", token)
+        }
+        streamResolveWatchdog = wdStream
+        DispatchQueue.main.asyncAfter(deadline: .now() + 35, execute: wdStream)
         prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil
         prefetchRequestID += 1
 
         // Si tiene copia local en disco: sonar directo el .m4a conservando token stream: y espejo de playlist.
         if let safe = localSafe {
+            streamResolveWatchdog?.cancel(); streamResolveWatchdog = nil
             isResolvingStream = false
             pausedAt = nil; primaryPromotedFile = ""; animPromotedHash = ""
             endStreamTransition(stopKeepAlive: true)
@@ -1045,6 +1058,7 @@ final class LocalPlayer: NSObject {
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.streamRequestID == reqID, self.currentFile == token else { return }
+                    self.streamResolveWatchdog?.cancel(); self.streamResolveWatchdog = nil
                     self.isResolvingStream = false
                     self.errStreak = 0
                     self.currentStreamURL = url
@@ -1071,11 +1085,13 @@ final class LocalPlayer: NSObject {
                         self.endStreamTransition(stopKeepAlive: true)
                     }
                     self.onDebug?("stream-ready tok=\(token) mime=\(track.mime) want=\(self.userWantsPlaying)")
+                    self.onStreamAudioTech?(track)
                     self.publish()
                 }
             } catch {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.streamRequestID == reqID, self.currentFile == token else { return }
+                    self.streamResolveWatchdog?.cancel(); self.streamResolveWatchdog = nil
                     self.isResolvingStream = false
                     if (error as NSError).localizedDescription == "cancelled" { return }
                     self.onDebug?("stream-err tok=\(token) msg=\(error.localizedDescription)")
@@ -1217,6 +1233,8 @@ final class LocalPlayer: NSObject {
                 }
                 return
             }
+            onError?("stream sin query en espejo", tr.f)
+            return
         }
         // Offline puro (sin prefijo stream:)
         currentStreamQuery = ""
@@ -2595,6 +2613,7 @@ final class LocalPlayer: NSObject {
     private var lastRemoteCmd = ""
     private var lastRemoteCmdAt: Date = .distantPast
     private var lastPlayPauseAt: Date = .distantPast
+    private var streamResolveWatchdog: DispatchWorkItem?
     private var streamRequestID: Int = 0 { didSet { streamStateLock.lock(); _streamGen = streamRequestID; streamStateLock.unlock() } }
     private var isResolvingStream = false
     private var streamRetryToken = ""

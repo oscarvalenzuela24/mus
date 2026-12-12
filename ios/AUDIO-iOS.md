@@ -3305,3 +3305,44 @@ Innertube ni al trabajo IPC en segundo plano:
   `localSyncTick` sincroniza el estado, y `playDJ()` sin conexión o sin
   login arranca el DJ Offline si hay ≥ 2 descargadas. Fila «DJ Offline» en
   Biblioteca bajo la del DJ de Spotify.
+
+## §64 — Auditoría streaming online + login/descargas (2 agentes, fixes compilados)
+
+Síntomas reportados en dispositivo tras §63: sin streaming online nativo y
+playlists que no descargan por «login». Hallazgos verificados y corregidos:
+
+- **Dock Biblioteca (regresión §61)**: la pestaña Library del Dock llamaba a
+  `renderLib()` inexistente y caía en el click no-op de `tabLib` con
+  `panelTab==='lib'` → panel vacío, sin playlists ni botón de descarga.
+  Ahora abre directo (`renderLibHome`) con la guarda `isLogged()` de
+  `openPanel`.
+- **Token**: cooldown también para `force` (re-presentar un refresh consumido
+  por un intento abortado disparaba `invalid_grant` y borraba la sesión);
+  un solo `invalid_grant` ya no borra (exige 2 consecutivos limpios);
+  timeout del refresh 8 s → 15 s; `storeTokens` no pisa un refresh más
+  nuevo que el presentado. Vistas de playlists/lista reintentan una vez
+  ante status 0; relogin diferido también desde la rama local en pausa;
+  `__sdkScopeFails` se resetea al `ready` del SDK; `__loginInFlight` con
+  timeout de seguridad.
+- **Descargas Swift**: el fallback Piped/Invidious de §63 era inalcanzable
+  (`resolveAudio` lanzaba fuera del do/catch interno y el `LOGIN_REQUIRED`
+  de YouTube llegaba crudo al toast). El bucle Innertube ahora captura el
+  error y el respaldo corre antes de reportar; espera síncrona 30 s bajo
+  lock y deadline 45 s en `downloadResolved`. JS: nota de progreso antes
+  de la fase de letras y ventana de búsqueda nativa ~26 s.
+- **Streaming**: el DJ Offline ya no se filtra al modo stream
+  (`enterStreamMode` + `playOnlineStream` lo detienen; los botones DJ
+  excluyen tokens `stream:`); `__connectNativeOn` atascado sale a los 3
+  polling 204 seguidos; un dispositivo ajeno sin SDK local registrado ya
+  no secuestra el tap explícito; la fila de ajustes se renombra a
+  «Streaming online nativo (audio + Lock 3:4)» (el flag gobierna el audio,
+  no solo la portada); fallback de duración siempre por mínima diferencia
+  (sin cota 60 s) y deadline global de resolución ~35 s + watchdog Swift
+  de 35 s que invalida la operación y avisa `onError`; retornos silenciosos
+  de `playOnlineStream`/`playMirror` ahora notifican error; el hit de
+  caché de stream se revalida por duración; con prioridad
+  `subsonicFirst`, Navidrome/Subsonic resuelve primero también el
+  streaming; la ficha `audioTech` online ya no es inventada (llega real
+  al adjuntar el item) y el Dock se trae al frente sobre el webview.
+- Omitido a propósito: limpiar `__musDJ` «pegajoso» por tap (rompería el
+  aislamiento del DJ de Spotify, que nunca debe caer a streaming).

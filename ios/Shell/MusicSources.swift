@@ -192,6 +192,21 @@ final class MusicSources {
         )
     }
 
+    /// Versión síncrona para resolveBestOnlineAudio (cola de operaciones en background).
+    func resolveSubsonicSync(query: String, expectedMs: Double) -> ResolvedExternalStream? {
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var out: ResolvedExternalStream?
+        Task.detached(priority: .utility) {
+            let r = await self.resolveSubsonic(title: query, artist: "", durationMs: expectedMs)
+            lock.lock(); out = r; lock.unlock()
+            sem.signal()
+        }
+        guard sem.wait(timeout: .now() + 12.0) != .timedOut else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        return out
+    }
+
     // MARK: - Respaldo Piped / Invidious para un videoId ya resuelto
 
     func resolveFallbackByVideoId(_ videoId: String) async -> ResolvedExternalStream? {
@@ -263,13 +278,18 @@ final class MusicSources {
 
     /// Versión síncrona para DownloadManager (OperationQueue en background).
     func resolveFallbackByVideoIdSync(_ videoId: String) -> ResolvedExternalStream? {
+        // La cascada Piped x3 + Invidious x2 a 5 s/instancia puede tardar ~25 s:
+        // esperar 30 s y leer bajo lock (sin leer tras timeout: escritura en carrera).
         let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
         var out: ResolvedExternalStream?
         Task.detached(priority: .utility) {
-            out = await self.resolveFallbackByVideoId(videoId)
+            let r = await self.resolveFallbackByVideoId(videoId)
+            lock.lock(); out = r; lock.unlock()
             sem.signal()
         }
-        _ = sem.wait(timeout: .now() + 14.0)
+        guard sem.wait(timeout: .now() + 30.0) != .timedOut else { return nil }
+        lock.lock(); defer { lock.unlock() }
         return out
     }
 
@@ -295,10 +315,15 @@ final class MusicSources {
             sem.signal()
         }
         task.resume()
+        let dlDeadline = Date().addingTimeInterval(45)
         while sem.wait(timeout: .now() + 0.25) == .timedOut {
             if shouldCancel?() == true {
                 task.cancel()
                 throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"])
+            }
+            if Date() > dlDeadline {
+                task.cancel()
+                throw NSError(domain: "mus", code: -2, userInfo: [NSLocalizedDescriptionKey: "timeout de descarga (\(stream.sourceName))"])
             }
         }
         if let netErr { throw netErr }

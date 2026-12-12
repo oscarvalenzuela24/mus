@@ -469,6 +469,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
         view.addSubview(webView)
+        if let dock = dockHost { view.bringSubviewToFront(dock.hostingController.view) }
 
         player.onMediaCommand = { [weak self] cmd in self?.execMediaCommand(cmd) }
         shellTokens.append(NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoPowerStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() })
@@ -571,6 +572,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
         downloader.onChanged = { [weak self] in self?.refreshDownloadsCache(sync: true) } // determinista al terminar descarga (§43)
         Innertube.debugLog = { [weak self] msg in self?.player.onDebug?(msg) }
+        player.onStreamAudioTech = { [weak self] track in
+            let codec = track.mime.contains("webm") ? "Opus" : (track.mime.contains("mp4") ? "AAC" : track.mime)
+            let tech = AudioTechInspector.encode(source: "YouTube Music (Innertube)", codec: codec, container: track.mime.contains("webm") ? "WebM" : "M4A", bitrateKbps: track.bitrate > 0 ? Int((Double(track.bitrate) / 1000.0).rounded()) : 0, sampleRateHz: 44100, channels: 2, isLossless: false)
+            self?.push(cacheKey: "audioTech", value: tech)
+        }
         LyricsService.debugLog = { [weak self] msg in self?.player.onDebug?(msg) }
         MusicSources.debugLog = { [weak self] msg in self?.player.onDebug?(msg) }
         OfflineDJ.debugLog = { [weak self] msg in self?.player.onDebug?(msg) }
@@ -1052,8 +1058,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             player.playOnlineStream(query: s(0), title: s(1), artist: s(2), cover: s(3),
                                      durationMs: n(4), startMs: n(5), token: s(6),
                                      coverBase: s(7).isEmpty ? nil : s(7))
-            let tech = AudioTechInspector.encode(source: "YouTube Music (Innertube)", codec: "AAC", container: "M4A", bitrateKbps: 128, sampleRateHz: 44100, channels: 2, isLossless: false)
-            push(cacheKey: "audioTech", value: tech)
+            // Sin ficha inventada: la real llega por onStreamAudioTech al adjuntar el item.
         case "prefetchOnlineStream":
             player.prefetchOnlineStream(query: s(0), coverUrl: s(1), expectedMs: n(2))
         case "deleteDownload":
