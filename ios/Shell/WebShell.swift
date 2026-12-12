@@ -397,27 +397,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             self?.replayPending()
             self?.webView?.evaluateJavaScript("window.__musForeground && window.__musForeground()", completionHandler: nil)
             // El fin/error pendiente va ANTES que los comandos Y solo se limpia
-            // si la entrega tiene exito; si lo hubo, los next/prev/toggle
-            // encolados se descartan (ya fueron consumidos por el avance).
-            if let self, self.pendingLocalEnded || self.pendingLocalError != nil {
-                let wasEnded = self.pendingLocalEnded
-                let f = self.pendingEndedFile
-                let err = self.pendingLocalError
-                self.pendingMediaCmds.removeAll { $0.0 == "next" || $0.0 == "prev" || $0.0 == "togglePlayPause" }
-                if wasEnded {
-                    self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(f)))") { [weak self] _, e in
-                        guard let self, e == nil, self.pendingEndedFile == f else { return }
-                        self.pendingLocalEnded = false; self.pendingEndedFile = ""
-                    }
-                }
-                if let err {
-                    self.webView?.evaluateJavaScript("window.__localNativeError && window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1)))") { [weak self] _, e2 in
-                        if e2 == nil, self?.pendingLocalError?.1 == err.1 { self?.pendingLocalError = nil }
-                    }
-                }
-            }
+            // si la entrega tiene exito confirmado; si lo hubo, los next/prev/toggle
+            // encolados se descartan en el callback (ya fueron consumidos por el avance).
+            let hadPendFg = self?.deliverPendingEndedError() ?? false
             self?.flushDebugRing(force: true)
-            self?.flushPendingMediaCmds()
+            if !hadPendFg { self?.flushPendingMediaCmds() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 self?.flushPendingMediaCmds()
             }
@@ -488,8 +472,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         player.onLocalState = { [weak self] s in self?.push(cacheKey: "localState", value: s) }
         player.onDebug = { [weak self] s in
             guard let self else { return }
-            self.debugRing.append("[\(Date())] \(s)")
-            if self.debugRing.count > 300 { self.debugRing.removeFirst(self.debugRing.count - 300) }
+            self.ringAppend("[\(Date())] \(s)")
             self.push(cacheKey: "nowPlayingDebug", value: s) // deduplicado por push()
             self.flushDebugRing(force: false)
         }
@@ -527,8 +510,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             guard let self else { return }
             if status.hasPrefix("error:") || status.hasPrefix("done:") {
                 let tag = status.hasPrefix("done:") ? "dl-ok" : "dl-err"
-                self.debugRing.append("[\(Date())] \(tag) \(status)")
-                if self.debugRing.count > 300 { self.debugRing.removeFirst(self.debugRing.count - 300) }
+                self.ringAppend("[\(Date())] \(tag) \(status)")
                 self.flushDebugRing(force: false)
             }
             self.push(cacheKey: "dl:\(id)", value: status)
@@ -607,6 +589,13 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var pendingLocalError: (String, String)?
     private var shellTokens: [NSObjectProtocol] = []
     private var debugRing: [String] = []
+    private let ringLock = NSLock()
+    private func ringAppend(_ line: String) {
+        ringLock.lock()
+        debugRing.append(line)
+        if debugRing.count > 300 { debugRing.removeFirst(debugRing.count - 300) }
+        ringLock.unlock()
+    }
     private var lastRecoverAt: Date = .distantPast
     private var recoverAttempts = 0
     private var recoverScheduled = false
@@ -651,7 +640,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private func replayPending() {
-        for (k, v) in pendingCache { push(cacheKey: k, value: v, force: true) }
+        for (k, v) in Array(pendingCache) { push(cacheKey: k, value: v, force: true) }
     }
 
     private func reply(id: Int, value: String?) {
@@ -684,9 +673,42 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     /// despertaba al WebContent cada 2 s aunque estuviera bloqueado.
     private func flushDebugRing(force: Bool) {
         guard UIApplication.shared.applicationState == .active else { return }
-        if !force && debugRing.count == lastDebugRingCount { return }
-        lastDebugRingCount = debugRing.count
-        push(cacheKey: "debugRing", value: debugRing.joined(separator: "\n"), force: true)
+        ringLock.lock()
+        let snapCount = debugRing.count
+        let needs = force || snapCount != lastDebugRingCount
+        let joined = needs ? debugRing.joined(separator: "\n") : ""
+        if needs { lastDebugRingCount = snapCount }
+        ringLock.unlock()
+        guard needs else { return }
+        push(cacheKey: "debugRing", value: joined, force: true)
+    }
+
+    /// Entrega fin/error pendientes con handler obligatorio (throw si falta):
+    /// solo se limpian las flags (y solo se descartan comandos de avance) con exito confirmado.
+    @discardableResult
+    private func deliverPendingEndedError() -> Bool {
+        guard pendingLocalEnded || pendingLocalError != nil else { return false }
+        let wasEnded = pendingLocalEnded
+        let f = pendingEndedFile
+        let err = pendingLocalError
+        let dropAdvance = { [weak self] in
+            self?.pendingMediaCmds.removeAll { $0.0 == "next" || $0.0 == "prev" || $0.0 == "togglePlayPause" }
+        }
+        if wasEnded {
+            webView?.evaluateJavaScript("window.__localNativeEnded ? window.__localNativeEnded(\(jsQuote(f))) : (() => { throw new Error('no-handler') })()") { [weak self] _, e in
+                guard let self, e == nil, self.pendingEndedFile == f else { return }
+                self.pendingLocalEnded = false; self.pendingEndedFile = ""
+                dropAdvance()
+            }
+        }
+        if let err {
+            webView?.evaluateJavaScript("window.__localNativeError ? window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1))) : (() => { throw new Error('no-handler') })()") { [weak self] _, e2 in
+                guard let self, e2 == nil, self.pendingLocalError?.1 == err.1 else { return }
+                self.pendingLocalError = nil
+                if !wasEnded { dropAdvance() }
+            }
+        }
+        return true
     }
 
     private func flushPendingMediaCmds() {
@@ -710,6 +732,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // servian nunca, solo se aplicaban al desbloquear la app.)
         // Press-id extremo a extremo: watchdog + evaluate tardio no duplican.
         let pid = pressId.isEmpty ? String(UUID().uuidString.prefix(8)) : pressId
+        let pressedAt = originalAt ?? Date()
         let js = "window.__mediaCommand ? window.__mediaCommand(\(jsQuote(cmd)), '\(pid)') : (() => { throw new Error('no-handler') })()"
         DispatchQueue.main.async { [weak self] in
             if originalAt == nil { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
@@ -718,7 +741,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 answered = true
                 guard let self else { return }
                 if error != nil {
-                    self.enqueueMediaCmd(cmd, at: originalAt ?? Date(), pressId: pid)
+                    self.enqueueMediaCmd(cmd, at: pressedAt, pressId: pid)
                     if UIApplication.shared.applicationState == .active {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
                     }
@@ -732,7 +755,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             // evaluate original despierta despues.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
                 guard let self, !answered else { return }
-                self.enqueueMediaCmd(cmd, at: originalAt ?? Date(), pressId: pid)
+                self.enqueueMediaCmd(cmd, at: pressedAt, pressId: pid)
                 if UIApplication.shared.applicationState == .active {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.flushPendingMediaCmds() }
                 }
@@ -853,8 +876,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     if !okSave {
-                        self.debugRing.append("[\(Date())] save-err \(fname)")
-                        if self.debugRing.count > 300 { self.debugRing.removeFirst(self.debugRing.count - 300) }
+                        self.ringAppend("[\(Date())] save-err \(fname)")
                         self.flushDebugRing(force: false)
                     }
                     self.reply(id: id, value: okSave ? "1" : "")
@@ -951,7 +973,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             pendingCache.removeValue(forKey: "oauthState")
             webView.evaluateJavaScript("window.__spotifyCode && window.__spotifyCode(\(jsQuote(code)),\(jsQuote(state)))", completionHandler: nil)
         }
-        flushPendingMediaCmds()
+        if !deliverPendingEndedError() { flushPendingMediaCmds() }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { recoverWebContent() }

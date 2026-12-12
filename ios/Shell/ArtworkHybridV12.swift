@@ -421,7 +421,7 @@ enum ArtworkHybridV12 {
             return Decision(
                 useCrop: false, offX: centered.offX, offY: centered.offY,
                 anchorX: 0.5, anchorY: 0.5, zoom: 1,
-                confidence: 0, reason: "raster-unavailable"
+                confidence: 0, reason: "raster-unavailable", provisional: true
             )
         }
 
@@ -439,7 +439,7 @@ enum ArtworkHybridV12 {
         let slackY = mapHeight - winHeight
         guard slackX >= 0, slackY >= 0 else { return centered }
 
-        let cacheKey = contentKey(raster, targetAspect: safeAspect)
+        let cacheKey = contentKey(raster, targetAspect: safeAspect, sourceWidth: sourceWidth, sourceHeight: sourceHeight)
         if let cached = decisionCache.object(forKey: cacheKey as NSString) {
             return cached.value
         }
@@ -505,7 +505,7 @@ enum ArtworkHybridV12 {
             return Decision(
                 useCrop: false, offX: centered.offX, offY: centered.offY,
                 anchorX: 0.5, anchorY: 0.5, zoom: 1,
-                confidence: 0, reason: "vision-unavailable"
+                confidence: 0, reason: "vision-unavailable", provisional: true
             )
         }
 
@@ -1059,7 +1059,7 @@ enum ArtworkHybridV12 {
             var outY = [Bool](repeating: false, count: mapHeight + 1)
             for g in 0...mapHeight {
                 let sy = min(height, max(0, Int((Float(g) / Float(mapHeight) * Float(height)).rounded())))
-                outY[g] = vy[sy]
+                outY[g] = vy[height - sy]
             }
             return (outX, outY)
         }
@@ -1123,7 +1123,7 @@ enum ArtworkHybridV12 {
         return Raster(width: width, height: height, rgba: rgba, luminance: luminance, saturation: saturation)
     }
 
-    private static func contentKey(_ raster: Raster, targetAspect: CGFloat) -> String {
+    private static func contentKey(_ raster: Raster, targetAspect: CGFloat, sourceWidth: CGFloat, sourceHeight: CGFloat) -> String {
         // Stable FNV-1a over every thumbnail pixel, all RGB channels, dimensions,
         // destination ratio, and algorithm revision. No sparse grayscale collisions.
         var hash: UInt64 = 14_695_981_039_346_656_037
@@ -1132,7 +1132,7 @@ enum ArtworkHybridV12 {
             hash = hash &* 1_099_511_628_211
         }
         for byte in raster.rgba { feed(byte) }
-        for byte in "|\(raster.width)x\(raster.height)|\(Int((targetAspect * 10_000).rounded()))|v\(revision)".utf8 {
+        for byte in "|\(raster.width)x\(raster.height)|\(Int(sourceWidth.rounded()))x\(Int(sourceHeight.rounded()))|\(Int((targetAspect * 10_000).rounded()))|v\(revision)".utf8 {
             feed(byte)
         }
         return String(hash, radix: 16)

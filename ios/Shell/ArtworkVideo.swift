@@ -63,7 +63,8 @@ enum ArtworkComposer {
         // entrada envenenaria la regeneracion en primer plano (recorte .nv
         // rehecho devolveria el recorte pobre cacheado). Solo layersCache
         // (NSCache con countLimit): nada de retener capas 720x960 a mano.
-        if !wasBg && !isBackgrounded {
+        let degraded = ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical || ProcessInfo.processInfo.isLowPowerModeEnabled
+        if !wasBg && !isBackgrounded && !degraded {
             layersLock.lock()
             let cost = max(1, L.ext.bytesPerRow * L.ext.height + L.cover.bytesPerRow * L.cover.height)
             layersCache.setObject(_LayersBox(L), forKey: key as NSString, cost: cost)

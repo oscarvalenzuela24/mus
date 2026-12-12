@@ -43,8 +43,15 @@ final class NowPlayingModel: MediaSessionRepresentable {
         return c
     }()
 
+    nonisolated private static func fileSig(_ u: URL?) -> String {
+        guard let u, let a = try? FileManager.default.attributesOfItem(atPath: u.path) else { return "0" }
+        let sz = (a[.size] as? NSNumber)?.int64Value ?? 0
+        let mt = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(sz)-\(Int(mt))"
+    }
+
     nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String, fullBleed: Bool = false, tallJpegURL: URL? = nil) -> Data {
-        let key = artID + (tall ? "|tall" : "|square")
+        let key = artID + (tall ? "|tall" : "|square") + (tall && tallJpegURL != nil ? "|\(fileSig(tallJpegURL))" : "")
         if let hit = previewCache.object(forKey: key as NSString) { return hit as Data }
         if tall, let u = tallJpegURL, let data = try? Data(contentsOf: u), !data.isEmpty {
             previewCache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
@@ -98,7 +105,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
             duration: .finite(max(0, durationSec)),
             artwork: Artwork(id: hasTallStatic ? "\(artID)-ts" : artID) { _ in
                 if hasTallStatic, let tj {
-                    let tallKey = "\(artID)|tallstatic" as NSString
+                    let tallKey = "\(artID)|tallstatic|\(fileSig(tj))" as NSString
                     if let hit = Self.previewCache.object(forKey: tallKey) {
                         return try ArtworkRepresentation(data: hit as Data)
                     }

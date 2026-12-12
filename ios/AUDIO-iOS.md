@@ -2970,3 +2970,57 @@ Revisión completa de los diffs §49–§54 antes de compilar, sin tocar calidad
   los callers de `Innertube.search/resolveAudio` siguen compatibles por los
   parámetros con valor por defecto; `storeDlMeta` async no rechaza nunca
   (los llamantes sin await son inofensivos).
+
+## §56 — Auditoría completa (4 frentes) y cierre: un solo consumidor de fallos, Connect con época e idle real, generaciones JS, puente sin pérdidas
+
+Sobre `ba61448`. Cuatro auditorías en paralelo; cada hallazgo verificado
+contra el código antes de tocarlo (descartados los falsos positivos: el
+`push()` sí cachea `dl:`/`search:` siempre).
+
+- **LocalPlayer**: el handler `AVPlayerItemFailedToPlayToEndTime` ya no
+  compite con `checkPlayerTick` (guardas de identidad del item +
+  `failedNotified` compartido, y el avance nativo solo en background: un solo
+  conductor por fallo). Connect pausado en background **sí llega a idle**
+  (deadline absoluto de 120 s desde la pausa; los polls ya no lo re-arman).
+  Época Connect: polls de una sesión anterior se descartan al completar sin
+  tocar estado ni el flag. El watchdog de arranque se re-arma en `resume()`
+  si el item sigue sin `ready`. Foreground ya no hace `play()` sobre items
+  `.failed` (fantasma playing). El token de reintento solo se libera tras
+  5 s sonando de verdad (ciclo ready→stall acotado). `claimAudioSession`
+  reintenta como mucho cada 10 s también tras fallo (force sigue inmediato).
+- **Artwork**: la marca `.nv` ya no se borra antes de regenerar (el `_a`
+  provisional se borra y se rehace con la decisión final, también si la final
+  también es `a`); fallos transitorios de Vision/raster son `provisional`
+  (nunca se congelan); la caché de sesión no guarda provisionales y el disco
+  (`_b`) manda sobre ella; `ensureTallJpeg` pre-chequea disco antes de repetir
+  Vision y usa la marca `.nv` del clip para el JPEG `a`; no se memoizan capas
+  con térmica/ahorro; la clave de preview de Now Playing incluye firma
+  (tamaño+fecha) del JPEG; **el veto Y del detector de trazos estaba
+  invertido** para fuentes portrait (se cortaba el borde contrario) —
+  corregido; la clave de decisión persistente incluye dimensiones fuente.
+- **Downloads**: una respuesta 200 en modo query-range ya no anexa ni
+  trunca en silencio (reinicia/trunca y termina con su total; un 206 vacío
+  es error); `visitorData` con generación (una invalidación durante un fetch
+  ya no resucita el dato viejo); `resolveAudio` con tope total de tiempo y
+  sonda de hasta 3 formatos por cliente (cooldown solo si todos dan 403).
+- **WebShell**: fin/error pendientes solo se limpian (y solo se descartan
+  comandos de avance) con entrega **confirmada** (handler obligatorio con
+  throw; replay también desde `didFinish`); `debugRing` tras lock (se mutaba
+  desde colas concurrentes); replay con snapshot; el timestamp de pulsación
+  del Lock se captura una vez (el TTL ya no se reinicia al despertar).
+- **index**: el eco pausado del SDK ya no reclama el dispositivo local en
+  Connect (ni alimenta la intercepción local, que además exige `m.playing`);
+  `playBody` solo para lo local que sonaba **al entrar** (snapshot de
+  generación); la hidratación de cola revalida token/gen antes de asignar y
+  limpia su caché en `finally`; `recoverLocal` invalidable por generación
+  (transferencias y plays locales/DJ la suben); `playLocalFile`/DJ suben
+  `__transportGen`; `enterStreamMode` espera la pausa acotada (400 ms) solo
+  con SDK local activo y baja la flag de reanudación tras pausar; la
+  auto-conversión en `onState` no resucita si pausaste/saltaste durante el
+  fetch; el rescate YT revalida token/modo antes de sonar y las
+  transferencias cancelan rescates en vuelo.
+
+Pendiente medido (no aplicado, riesgo > beneficio sin dispositivo): canal de
+croma en el camino rápido `quiet-strips` (texto isoluminante puede escapar;
+el ambiental nunca toca la portada) y deadline absoluto único propagado por
+Innertube (acotado en la práctica por el tope de `resolveAudio`).

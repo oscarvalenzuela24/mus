@@ -42,6 +42,8 @@ final class LocalPlayer: NSObject {
     private var connectPollWork: DispatchWorkItem?
     private var connectPausedTimer: DispatchWorkItem?
     private var connectCommandSeq: Int = 0
+    private var connectEpoch: Int = 0
+    private var connectPausedSince: Date?
     private var connectPollInFlight = false
     private var connectBurstRemaining: [TimeInterval] = []
     private var connectBurstPreTrackId = ""
@@ -204,9 +206,7 @@ final class LocalPlayer: NSObject {
     /// Mientras la decisión async no ha llegado, devuelve false (ambiental).
     func resolvedFullBleedNow() -> Bool {
         let h = artHash()
-        if let c = resolvedCache, c.hash == h, c.pref == artFullBleed { return c.value }
-        // Antes de que llegue la decision async, el disco ya dice la verdad:
-        // si el _b de esta portada existe, los nombres _a serian los erroneos.
+        // El disco manda: si el _b existe, la cache (posible provisional) no lo pisa.
         if !h.isEmpty {
             let dir = MusSchemeHandler.musDir
             if FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_3x4v13b.mp4").path)
@@ -214,6 +214,7 @@ final class LocalPlayer: NSObject {
                 return true
             }
         }
+        if let c = resolvedCache, c.hash == h, c.pref == artFullBleed { return c.value }
         return false
     }
 
@@ -237,20 +238,28 @@ final class LocalPlayer: NSObject {
         enqueueArt(priority: .veryHigh, qos: .userInitiated) { [weak self] in
             guard let self else { return }
             let val: Bool
+            var provDec = false
             if let cg = ArtworkComposer.normalizedForDecision(img) {
-                val = ArtworkComposer.resolvedFullBleed(cg: cg, preferFull: pref) { [weak self] msg in self?.onDebug?("seamdec \(msg)") }
+                let decA = ArtworkComposer.resolvedDecision(cg: cg, preferFull: pref)
+                val = decA.useCrop
+                provDec = decA.provisional
+                self?.onDebug?("seamdec smart12 crop=\(decA.useCrop) conf=\(String(format: "%.2f", decA.confidence)) reason=\(decA.reason)\(decA.provisional ? " provisional" : "")")
             } else { val = pref }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if self.resolvingFullBleedHash == hash { self.resolvingFullBleedHash = "" }
                 let prev = self.resolvedCache
-                self.resolvedCache = (hash, pref, val)
+                if !provDec { self.resolvedCache = (hash, pref, val) }
                 guard self.artHash() == hash else { return }
                 let hadNV = self.tallClipNeedsVision(hash)
                 if hadNV && !val {
-                    try? FileManager.default.removeItem(at: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v13a.nv"))
+                    // Ambiental final: borrar el _a provisional (mp4+jpeg) para regenerar con la
+                    // composicion final. La marca .nv la retira makeClips al escribir el definitivo.
+                    let dirN = MusSchemeHandler.musDir
+                    try? FileManager.default.removeItem(at: dirN.appendingPathComponent("art-\(hash)_3x4v13a.mp4"))
+                    try? FileManager.default.removeItem(at: dirN.appendingPathComponent("art-\(hash)_tall13a.jpg"))
                 }
-                if prev?.hash != hash || prev?.value != val || (hadNV && val) {
+                if prev?.hash != hash || prev?.value != val || hadNV {
                     if #available(iOS 26.0, *) {
                         self.ensureAnimatedClips()
                     } else {
@@ -394,9 +403,9 @@ final class LocalPlayer: NSObject {
                     if let img = self.artworkImage { self.ensureTallJpeg(image: img, hash: h) }
                 }
             }
-            if self.userWantsPlaying, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
+            if self.userWantsPlaying, self.player.currentItem != nil, self.player.currentItem?.status != .failed, self.player.timeControlStatus != .playing {
                 self.player.play(); self.markPlaying(true)
-            } else if self.isPlayingNow, self.player.currentItem != nil, self.player.timeControlStatus != .playing {
+            } else if self.isPlayingNow, self.player.currentItem != nil, self.player.currentItem?.status != .failed, self.player.timeControlStatus != .playing {
                 self.player.play()
             }
             if self.connectActive {
@@ -627,7 +636,7 @@ final class LocalPlayer: NSObject {
             } else if item.status == .readyToPlay, !self.readyNotified {
                 self.readyNotified = true
                 self.streamAttachAt = nil
-                self.streamRetryToken = ""
+                self.streamReadyAt = Date()
                 self.errStreak = 0
                 if self.pendingStartMs > 0 {
                     let seekMs = self.pendingStartMs
@@ -662,6 +671,10 @@ final class LocalPlayer: NSObject {
                 }
                 self.pausedTicks = 0
                 self.waitingTicks = 0
+                if let ra = self.streamReadyAt, Date().timeIntervalSince(ra) > 5 {
+                    self.streamReadyAt = nil
+                    self.streamRetryToken = ""
+                }
             } else if self.player.timeControlStatus == .paused {
                 self.waitingTicks = 0
                 if self.isPlayingNow {
@@ -724,6 +737,7 @@ final class LocalPlayer: NSObject {
         let needsReconfig = s.category != .playback || (force && ownsNowPlaying27 && (s.mode != .default || !s.categoryOptions.isEmpty))
         if !needsReconfig {
             do { try s.setActive(true); lastClaimAt = now } catch {
+                lastClaimAt = now
                 onDebug?("audio-session-err active: \(error.localizedDescription)")
             }
             if ownsNowPlaying27 {
@@ -737,6 +751,7 @@ final class LocalPlayer: NSObject {
             try s.setActive(true)
             lastClaimAt = now
         } catch {
+            lastClaimAt = now
             onDebug?("audio-session-err cat: \(error.localizedDescription)")
             return
         }
@@ -1344,7 +1359,9 @@ final class LocalPlayer: NSObject {
         }
         localItemTokens.append(endedToken)
         let failedToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] note in
-            guard let self else { return }
+            // Identidad + un solo consumidor: si checkPlayerTick ya proceso este fallo (o el retry
+            // ya reemplazo el item), este bloque encolado no debe deshacer el reintento ni avanzar dos veces.
+            guard let self, self.player.currentItem === item, !self.failedNotified else { return }
             var msg = "no se pudo reproducir el archivo"
             if let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error {
                 msg = (err as NSError).localizedDescription
@@ -1360,7 +1377,7 @@ final class LocalPlayer: NSObject {
             // sin JS despierto no debe quedarse mudo hasta desbloquear.
             self.errStreak += 1
             var advanced = false
-            if self.errStreak <= 3, !failedFile.isEmpty {
+            if self.errStreak <= 3, !failedFile.isEmpty, UIApplication.shared.applicationState != .active {
                 self.publish()
                 self.currentFile = ""
                 self.readyNotified = false
@@ -1379,6 +1396,7 @@ final class LocalPlayer: NSObject {
         interruptionActive = false
         userWantsPlaying = false
         streamAttachAt = nil
+        streamReadyAt = nil
         pausedTicks = 0; waitingTicks = 0
         remoteReassertWork?.cancel(); remoteReassertWork = nil
         if !currentFile.isEmpty && !webPlaying {
@@ -1487,6 +1505,9 @@ final class LocalPlayer: NSObject {
         onMediaCommand?(cmd)
     }
     func resume() {
+        if currentFile.hasPrefix("stream:"), !readyNotified, streamAttachAt == nil, currentStreamLocalFile == nil, player.currentItem != nil {
+            streamAttachAt = Date()
+        }
         interruptionActive = false
         wasPlayingBeforeInterruption = false
         userWantsPlaying = true
@@ -2235,14 +2256,28 @@ final class LocalPlayer: NSObject {
         let fk = hash
         guard !tallJpegHashes.contains(fk) else { return }
         tallJpegHashes.insert(fk)
+        // Pre-chequeo barato: si la decision ya esta en disco (final), no repetir Vision cada 2 s.
+        let dirP = MusSchemeHandler.musDir
+        let bJpegP = dirP.appendingPathComponent("art-\(hash)_tall13b.jpg")
+        let bNvP = dirP.appendingPathComponent("art-\(hash)_tall13b.nv")
+        if FileManager.default.fileExists(atPath: dirP.appendingPathComponent("art-\(hash)_3x4v13b.mp4").path)
+            || (FileManager.default.fileExists(atPath: bJpegP.path) && !FileManager.default.fileExists(atPath: bNvP.path))
+            || (FileManager.default.fileExists(atPath: dirP.appendingPathComponent("art-\(hash)_tall13a.jpg").path) && !tallClipNeedsVision(hash)) {
+            tallJpegHashes.remove(fk)
+            return
+        }
         Task.detached(priority: .medium) { [weak self] in
             let resolvedFB: Bool
+            var provFB = false
             if let cg = ArtworkComposer.normalizedForDecision(img) {
-                resolvedFB = ArtworkComposer.resolvedFullBleed(cg: cg, preferFull: false)
+                let decJ = ArtworkComposer.resolvedDecision(cg: cg, preferFull: false)
+                resolvedFB = decJ.useCrop
+                provFB = decJ.provisional
             } else { resolvedFB = false }
             guard let self else { return }
             let dest = MusSchemeHandler.musDir.appendingPathComponent(self.tallJpegName(hash, fullBleed: resolvedFB))
-            let nvMarker = dest.deletingPathExtension().appendingPathExtension("nv")
+            let nvMarker = resolvedFB ? dest.deletingPathExtension().appendingPathExtension("nv")
+                : MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v13a.nv")
             if FileManager.default.fileExists(atPath: dest.path), !FileManager.default.fileExists(atPath: nvMarker.path) {
                 await MainActor.run { self.tallJpegHashes.remove(fk) }
                 return
@@ -2256,7 +2291,7 @@ final class LocalPlayer: NSObject {
             }
             let bgEnd = ArtworkComposer.isBackgrounded
             let didWrite = wrote
-            let noVision = resolvedFB && (bgStart || bgEnd) // B sin Vision: no fijar el recorte pobre
+            let noVision = resolvedFB ? (bgStart || bgEnd) : provFB // B sin Vision / A provisional: no fijar
             if didWrite && noVision { try? Data().write(to: nvMarker) }
             else if didWrite { try? FileManager.default.removeItem(at: nvMarker) }
             await MainActor.run { [weak self] in
@@ -2507,6 +2542,7 @@ final class LocalPlayer: NSObject {
     private var isResolvingStream = false
     private var streamRetryToken = ""
     private var streamAttachAt: Date?
+    private var streamReadyAt: Date?
 
     private func configureRemoteCommands() {
         if #available(iOS 27.0, *), npModel != nil {
@@ -2597,6 +2633,7 @@ final class LocalPlayer: NSObject {
         connectNullItemRetries = 0
 
         if !wasActive {
+            connectEpoch += 1
             streamRequestID += 1
             isResolvingStream = false
             endStreamTransition(stopKeepAlive: false)
@@ -2645,6 +2682,7 @@ final class LocalPlayer: NSObject {
 
     func exitConnectMode(clearCard: Bool = false, stopKeepAlive: Bool = true) {
         guard connectActive else { return }
+        connectEpoch += 1
         connectActive = false
         connectDeviceId = ""
         connectDeviceName = ""
@@ -2665,8 +2703,9 @@ final class LocalPlayer: NSObject {
     }
 
     private func ensureConnectKeepAlive(playing: Bool) {
-        connectPausedTimer?.cancel(); connectPausedTimer = nil
         if playing {
+            connectPausedSince = nil
+            connectPausedTimer?.cancel(); connectPausedTimer = nil
             keepAliveOff?.cancel(); keepAliveOff = nil
             ensureKeepAlivePlayer()
             keepAliveActive = true
@@ -2675,8 +2714,27 @@ final class LocalPlayer: NSObject {
                 keepAlivePlayer?.play()
             }
         } else {
+            // Deadline absoluto desde la primera pausa: los polls pausados cada 10 s NO lo re-arman.
+            if connectPausedSince == nil { connectPausedSince = Date() }
+            guard let since = connectPausedSince else { return }
+            let remaining = 120 - Date().timeIntervalSince(since)
+            connectPausedTimer?.cancel(); connectPausedTimer = nil
+            if remaining <= 0 {
+                connectPausedSince = nil
+                keepAliveActive = false
+                keepAlivePlayer?.pause()
+                if UIApplication.shared.applicationState != .active {
+                    connectPollWork?.cancel(); connectPollWork = nil
+                }
+                return
+            }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, self.connectActive, !self.isPlayingNow else { return }
+                if let ps = self.connectPausedSince, Date().timeIntervalSince(ps) < 120 {
+                    self.ensureConnectKeepAlive(playing: false)
+                    return
+                }
+                self.connectPausedSince = nil
                 self.keepAliveActive = false
                 self.keepAlivePlayer?.pause()
                 if UIApplication.shared.applicationState != .active {
@@ -2684,7 +2742,7 @@ final class LocalPlayer: NSObject {
                 }
             }
             connectPausedTimer = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: work)
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
         }
     }
 
@@ -2901,6 +2959,7 @@ final class LocalPlayer: NSObject {
         }
         connectPollInFlight = true
         let reqSeq = connectCommandSeq
+        let epoch = connectEpoch
         let t0 = Date()
         guard let url = URL(string: "https://api.spotify.com/v1/me/player?additional_types=track,episode") else {
             connectPollInFlight = false
@@ -2913,8 +2972,9 @@ final class LocalPlayer: NSObject {
         connectSession.dataTask(with: req) { [weak self] data, resp, _ in
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.connectPollInFlight = false
-                guard self.connectActive else { return }
+                // Solo la epoca duena del poll limpia el flag y toca estado (exit/re-entry descartan stale).
+                if epoch == self.connectEpoch { self.connectPollInFlight = false }
+                guard self.connectActive, epoch == self.connectEpoch else { return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 let lagMs = Int(Date().timeIntervalSince(t0) * 1000)
 

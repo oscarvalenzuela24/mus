@@ -171,10 +171,12 @@ enum Innertube {
     private static let webUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
     private static var visitorDataCache: String?
     private static var visitorDataAt: Date = .distantPast
+    private static var visitorGen = 0
     private static let visitorLock = NSLock()
 
     static func invalidateVisitorData() {
         visitorLock.lock()
+        visitorGen += 1
         visitorDataCache = nil
         visitorDataAt = .distantPast
         visitorLock.unlock()
@@ -299,6 +301,7 @@ enum Innertube {
             visitorLock.unlock()
             return v
         }
+        let genAtStart = visitorGen
         visitorLock.unlock()
         let body = try httpGet("https://www.youtube.com/sw.js_data", ["User-Agent": webUA], timeoutSec: timeoutSec, deadlineSec: deadlineSec, shouldCancel: shouldCancel)
         guard let s = body.firstIndex(where: { $0 == "{" || $0 == "[" }) else { throw err("sw.js_data sin JSON") }
@@ -307,8 +310,10 @@ enum Innertube {
               let root = try? JSONSerialization.jsonObject(with: data) else { throw err("sw.js_data ilegible") }
         guard let vd = findVisitorData(root) else { throw err("visitorData no encontrado en sw.js_data") }
         visitorLock.lock()
-        visitorDataCache = vd
-        visitorDataAt = Date()
+        if visitorGen == genAtStart {
+            visitorDataCache = vd
+            visitorDataAt = Date()
+        }
         visitorLock.unlock()
         return vd
     }
@@ -630,13 +635,17 @@ enum Innertube {
 
     static func resolveAudio(videoId: String, allowHLS: Bool = false, verifyDirectURL: Bool = false, timeoutSec: TimeInterval = 30, deadlineSec: TimeInterval = 105, shouldCancel: (() -> Bool)? = nil) throws -> AudioTrack {
         var lastError: Error?
+        let resolveStart = Date()
+        let resolveCap = Swift.max(90, deadlineSec * 3)
         for attempt in 0..<2 {
+            if attempt > 0, Date().timeIntervalSince(resolveStart) > resolveCap { break }
             let vd = try ensureVisitorData(timeoutSec: min(timeoutSec, 12), deadlineSec: min(deadlineSec, 20), shouldCancel: shouldCancel)
             var hlsFallbacks: [(key: String, track: AudioTrack)] = []
 
             // Pasada 1: buscar audio directo mp4/m4a verificable en todos los clientes.
             for c in orderedClients() {
                 if shouldCancel?() == true { throw err("cancelled") }
+                if Date().timeIntervalSince(resolveStart) > resolveCap { break }
                 do {
                     let body: [String: Any] = [
                         "context": ["client": buildClient(c, vd)],
@@ -668,7 +677,7 @@ enum Innertube {
                         hlsFallbacks.append((c.key, AudioTrack(url: hlsURL, mime: "application/vnd.apple.mpegurl", bitrate: 128_000, headers: h, lengthMs: lenMs)))
                     }
 
-                    var best: (track: AudioTrack, isDefault: Bool, isDRC: Bool)?
+                    var all: [(track: AudioTrack, isDef: Bool, isDRC: Bool)] = []
                     for f in fmts {
                         let mime = f["mimeType"] as? String ?? ""
                         let url = f["url"] as? String ?? ""
@@ -678,31 +687,33 @@ enum Innertube {
                         let isDef = (at?["audioIsDefault"] as? Bool) ?? true
                         let xtags = (f["xtags"] as? String ?? "").lowercased()
                         let isDRC = ((f["isDrc"] as? Bool) == true) || xtags.contains("drc=1")
-                        let t = AudioTrack(url: url, mime: mime, bitrate: f["bitrate"] as? Int ?? 0, headers: h, lengthMs: lenMs)
-                        if let cur = best {
-                            if isDef != cur.isDefault { if isDef { best = (t, isDef, isDRC) }; continue }
-                            if isDRC != cur.isDRC { if !isDRC { best = (t, isDef, isDRC) }; continue }
-                            if better(t, cur.track) { best = (t, isDef, isDRC) }
-                        } else {
-                            best = (t, isDef, isDRC)
-                        }
+                        all.append((AudioTrack(url: url, mime: mime, bitrate: f["bitrate"] as? Int ?? 0, headers: h, lengthMs: lenMs), isDef, isDRC))
                     }
+                    let rankedTracks: [AudioTrack] = all.sorted { a, b in
+                        if a.isDef != b.isDef { return a.isDef && !b.isDef }
+                        if a.isDRC != b.isDRC { return !a.isDRC && b.isDRC }
+                        return better(a.track, b.track)
+                    }.map { $0.track }
 
-                    if let chosen = best?.track {
+                    if let first = rankedTracks.first {
                         if !verifyDirectURL {
                             clearClientCooldown(c.key)
-                            return chosen
+                            return first
                         }
-                        let probe = probePlayable(chosen, isHLS: false, shouldCancel: shouldCancel)
-                        if probe.ok {
-                            clearClientCooldown(c.key)
-                            debugLog?("stream-ok \(c.key) direct")
-                            return chosen
+                        var saw403 = false
+                        for cand in rankedTracks.prefix(3) {
+                            if shouldCancel?() == true { throw err("cancelled") }
+                            let probe = probePlayable(cand, isHLS: false, shouldCancel: shouldCancel)
+                            if probe.ok {
+                                clearClientCooldown(c.key)
+                                debugLog?("stream-ok \(c.key) direct")
+                                return cand
+                            }
+                            debugLog?("stream-probe-fail \(c.key) code=\(probe.code)")
+                            lastError = err("\(c.key): audio directo rechazado (HTTP \(probe.code))")
+                            if probe.code == 403 { saw403 = true }
                         }
-                        debugLog?("stream-probe-fail \(c.key) code=\(probe.code)")
-                        lastError = err("\(c.key): audio directo rechazado (HTTP \(probe.code))")
-                        // Solo enfriar cliente por rechazo explícito 403 (nunca por timeout de red -1).
-                        if probe.code == 403 { markClientCooldown(c.key, seconds: 300) }
+                        if saw403 { markClientCooldown(c.key, seconds: 300) }
                     } else {
                         lastError = err("\(c.key): sin URLs de audio directas")
                     }
@@ -972,7 +983,7 @@ enum Innertube {
             if code == 206 && resp?.value(forHTTPHeaderField: "Content-Range") == nil { throw err("206 sin Content-Range") }
             if code == 416 { break }
             guard code == 200 || code == 206 else { throw err("HTTP \(code) al descargar") }
-            if code == 200 && !useQueryRange {
+            if code == 200 {
                 if written > 0 {
                     try handle.truncate(atOffset: 0)
                     try handle.seek(toOffset: 0)
@@ -983,7 +994,7 @@ enum Innertube {
             if let cr = resp?.value(forHTTPHeaderField: "Content-Range"), let slash = cr.lastIndex(of: "/") {
                 expected = Int(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) ?? expected
             }
-            if expected < 0, code == 200, !useQueryRange, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
+            if expected < 0, code == 200, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
                 expected = Int(cl.trimmingCharacters(in: .whitespaces)) ?? -1
             }
             var chunkCount = 0
@@ -1004,8 +1015,11 @@ enum Innertube {
             }
             written += chunkCount
             if Date() > downloadDeadline { throw err("descarga excedio el tiempo") }
-            if code == 200 && !useQueryRange { break }
-            if chunkCount == 0 { break }
+            if code == 200 { break }
+            if chunkCount == 0 {
+                if code == 206 { throw err("respuesta vacía del servidor") }
+                break
+            }
             if chunkCount < chunk && (expected < 0 || written >= expected) { break }
             if expected > 0 && written >= expected { break }
         }
