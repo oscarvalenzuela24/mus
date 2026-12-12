@@ -78,6 +78,9 @@ final class LocalPlayer: NSObject {
     private var lastFramework27Sig = ""
     private var lastFramework27At: Date = .distantPast
     private let streamStateLock = NSLock()
+    private let artSnapLock = NSLock()
+    private var _artSnap = ""
+    func artSnap() -> String { artSnapLock.lock(); defer { artSnapLock.unlock() }; return _artSnap }
     private var _streamGen = 0
     private var _streamToken = ""
     private var _prefetchGen = 0
@@ -178,7 +181,11 @@ final class LocalPlayer: NSObject {
     /// y rompería la caché de clips/portadas entre sesiones.
     /// Hash de portada: usa coverBase canonica si existe (misma portada online
     /// y offline = mismo hash; antes duplicaba caches y regeneraba).
-    func artHash() -> String { Self.stableHash(coverBase ?? coverRef) }
+    func artHash() -> String {
+        let h = Self.stableHash(coverBase ?? coverRef)
+        artSnapLock.lock(); _artSnap = h; artSnapLock.unlock()
+        return h
+    }
 
     /// Boton de regeneracion (diagnostico): borra todo art-* y fuerza el
     /// rehecho de tall/clips de la pista actual en primer plano.
@@ -198,7 +205,7 @@ final class LocalPlayer: NSObject {
     /// RESUELTA (Smart Crop v12 automático por portada). v12 rehecha
     /// todo (ventana conjunta + canvas de geometría única). Si un sitio queda con el nombre
     /// viejo, falla en silencio (caché servida para siempre).
-    func tallJpegName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_tall13\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").jpg" }
+    func tallJpegName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_tall15\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").jpg" }
     /// Decision resuelta para la portada actual (una por portada: se cachea
     /// por hash+preferencia; sin esto, cada publish repetía la miniatura
     /// de decisión hasta 10 veces por tick).
@@ -209,8 +216,8 @@ final class LocalPlayer: NSObject {
         // El disco manda: si el _b existe, la cache (posible provisional) no lo pisa.
         if !h.isEmpty {
             let dir = MusSchemeHandler.musDir
-            if FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_3x4v13b.mp4").path)
-                || FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_tall13b.jpg").path) {
+            if FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_3x4v15b.mp4").path)
+                || FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(h)_tall15b.jpg").path) {
                 return true
             }
         }
@@ -240,10 +247,10 @@ final class LocalPlayer: NSObject {
             let val: Bool
             var provDec = false
             if let cg = ArtworkComposer.normalizedForDecision(img) {
-                let decA = ArtworkComposer.resolvedDecision(cg: cg, preferFull: pref)
+                let decA = ArtworkComposer.resolvedDecision(cg: cg, preferFull: pref, shouldCancel: { [weak self] in self?.artSnap() != hash })
                 val = decA.useCrop
                 provDec = decA.provisional
-                self.onDebug?("seamdec smart12 crop=\(decA.useCrop) conf=\(String(format: "%.2f", decA.confidence)) reason=\(decA.reason)\(decA.provisional ? " provisional" : "")")
+                self.onDebug?("seamdec smart15 crop=\(decA.useCrop) conf=\(String(format: "%.2f", decA.confidence)) reason=\(decA.reason)\(decA.provisional ? " provisional" : "") \(decA.stats)")
             } else { val = pref }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -256,8 +263,8 @@ final class LocalPlayer: NSObject {
                     // Ambiental final: borrar el _a provisional (mp4+jpeg) para regenerar con la
                     // composicion final. La marca .nv la retira makeClips al escribir el definitivo.
                     let dirN = MusSchemeHandler.musDir
-                    try? FileManager.default.removeItem(at: dirN.appendingPathComponent("art-\(hash)_3x4v13a.mp4"))
-                    try? FileManager.default.removeItem(at: dirN.appendingPathComponent("art-\(hash)_tall13a.jpg"))
+                    try? FileManager.default.removeItem(at: dirN.appendingPathComponent("art-\(hash)_3x4v15a.mp4"))
+                    try? FileManager.default.removeItem(at: dirN.appendingPathComponent("art-\(hash)_tall15a.jpg"))
                 }
                 if prev?.hash != hash || prev?.value != val || hadNV {
                     if #available(iOS 26.0, *) {
@@ -553,6 +560,7 @@ final class LocalPlayer: NSObject {
                 if let newItem {
                     self.player.replaceCurrentItem(with: newItem)
                     self.registerLocalItemObservers(newItem)
+                    self.observeItemStatus(newItem)
                     self.claimAudioSession(force: true)
                     if wasPlaying { self.player.play() }
                 } else if self.currentFile.hasPrefix("stream:"), !self.currentStreamQuery.isEmpty {
@@ -737,7 +745,6 @@ final class LocalPlayer: NSObject {
         let needsReconfig = s.category != .playback || (force && ownsNowPlaying27 && (s.mode != .default || !s.categoryOptions.isEmpty))
         if !needsReconfig {
             do { try s.setActive(true); lastClaimAt = now } catch {
-                lastClaimAt = now
                 onDebug?("audio-session-err active: \(error.localizedDescription)")
             }
             if ownsNowPlaying27 {
@@ -751,7 +758,6 @@ final class LocalPlayer: NSObject {
             try s.setActive(true)
             lastClaimAt = now
         } catch {
-            lastClaimAt = now
             onDebug?("audio-session-err cat: \(error.localizedDescription)")
             return
         }
@@ -1396,7 +1402,6 @@ final class LocalPlayer: NSObject {
         interruptionActive = false
         userWantsPlaying = false
         streamAttachAt = nil
-        streamReadyAt = nil
         pausedTicks = 0; waitingTicks = 0
         remoteReassertWork?.cancel(); remoteReassertWork = nil
         if !currentFile.isEmpty && !webPlaying {
@@ -1928,7 +1933,7 @@ final class LocalPlayer: NSObject {
 
     private func tallClipNeedsVision(_ hash: String) -> Bool {
         guard !hash.isEmpty else { return false }
-        return FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v13a.nv").path)
+        return FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v15a.nv").path)
     }
 
     #if canImport(NowPlaying)
@@ -2029,7 +2034,7 @@ final class LocalPlayer: NSObject {
                 }
             }
             var staticImg = classicImg
-            // Si bloqueado falta el .mp4, usar el _tall13 estático ya presente en disco.
+            // Si bloqueado falta el .mp4, usar el _tall15 estático ya presente en disco.
             if !hasAnim, (ArtworkComposer.isBackgrounded || UIApplication.shared.applicationState != .active) {
                 let usingLastGood = (artworkImage == nil && !lastGoodHash.isEmpty)
                 let tjPath = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hash, fullBleed: usingLastGood ? lastGoodFullBleed : nil)).path
@@ -2067,7 +2072,7 @@ final class LocalPlayer: NSObject {
                 // timer de 2 s ya no repinta lo mismo; refreshElapsed sigue
                 // llevando el progreso). Con classicTrial siempre se escribe.
                 let hNow = artHash()
-                let hasTallClip = FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v13a.mp4").path) || FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v13b.mp4").path)
+                let hasTallClip = FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v15a.mp4").path) || FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hNow)_3x4v15b.mp4").path)
                 let webSig = "\(title)|\(artist)|\(hNow)|\(isPlayingNow ? 1 : 0)|\(hasTallClip ? 1 : 0)|\(currentFile)|\(artworkImage != nil ? 1 : 0)|\(lastGoodTallURL != nil ? 1 : 0)"
                 if Self.classicTrial || webSig != lastWebClassicSig {
                     lastWebClassicSig = webSig
@@ -2220,14 +2225,14 @@ final class LocalPlayer: NSObject {
     private func existingTallClip(hash: String) -> (url: URL, fullBleed: Bool)? {
         guard !hash.isEmpty else { return nil }
         let dir = MusSchemeHandler.musDir
-        let ub = dir.appendingPathComponent("art-\(hash)_3x4v13b.mp4")
+        let ub = dir.appendingPathComponent("art-\(hash)_3x4v15b.mp4")
         if FileManager.default.fileExists(atPath: ub.path) { return (ub, true) }
-        let ua = dir.appendingPathComponent("art-\(hash)_3x4v13a.mp4")
+        let ua = dir.appendingPathComponent("art-\(hash)_3x4v15a.mp4")
         if FileManager.default.fileExists(atPath: ua.path) { return (ua, false) }
         return nil
     }
 
-    private func tallClipName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_3x4v13\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").mp4" }
+    private func tallClipName(_ hash: String, fullBleed: Bool? = nil) -> String { "art-\(hash)_3x4v15\((fullBleed ?? resolvedFullBleedNow()) ? "b" : "a").mp4" }
 
     /// Modo de portada elegido en la app (A entera / B pantalla completa):
     /// regenera tall/clips del tema actual en el nuevo modo.
@@ -2258,11 +2263,11 @@ final class LocalPlayer: NSObject {
         tallJpegHashes.insert(fk)
         // Pre-chequeo barato: si la decision ya esta en disco (final), no repetir Vision cada 2 s.
         let dirP = MusSchemeHandler.musDir
-        let bJpegP = dirP.appendingPathComponent("art-\(hash)_tall13b.jpg")
-        let bNvP = dirP.appendingPathComponent("art-\(hash)_tall13b.nv")
-        if FileManager.default.fileExists(atPath: dirP.appendingPathComponent("art-\(hash)_3x4v13b.mp4").path)
+        let bJpegP = dirP.appendingPathComponent("art-\(hash)_tall15b.jpg")
+        let bNvP = dirP.appendingPathComponent("art-\(hash)_tall15b.nv")
+        if FileManager.default.fileExists(atPath: dirP.appendingPathComponent("art-\(hash)_3x4v15b.mp4").path)
             || (FileManager.default.fileExists(atPath: bJpegP.path) && !FileManager.default.fileExists(atPath: bNvP.path))
-            || (FileManager.default.fileExists(atPath: dirP.appendingPathComponent("art-\(hash)_tall13a.jpg").path) && !tallClipNeedsVision(hash)) {
+            || (FileManager.default.fileExists(atPath: dirP.appendingPathComponent("art-\(hash)_tall15a.jpg").path) && !tallClipNeedsVision(hash)) {
             tallJpegHashes.remove(fk)
             return
         }
@@ -2277,7 +2282,7 @@ final class LocalPlayer: NSObject {
             guard let self else { return }
             let dest = MusSchemeHandler.musDir.appendingPathComponent(self.tallJpegName(hash, fullBleed: resolvedFB))
             let nvMarker = resolvedFB ? dest.deletingPathExtension().appendingPathExtension("nv")
-                : MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v13a.nv")
+                : MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v15a.nv")
             if FileManager.default.fileExists(atPath: dest.path), !FileManager.default.fileExists(atPath: nvMarker.path) {
                 await MainActor.run { self.tallJpegHashes.remove(fk) }
                 return
@@ -2395,7 +2400,7 @@ final class LocalPlayer: NSObject {
         generateClipsDetached(image: img, hash: Self.stableHash(Self.canonicalCoverBase(name) ?? name))
     }
 
-    /// Precalienta en foreground (_3x4v13 + _1x1v3 + _tall13) de N+1 y N-1
+    /// Precalienta en foreground (_3x4v15 + _1x1v3 + _tall15) de N+1 y N-1
     /// para evitar codificar en background al saltar de pista desde el Lock.
     private func preheatNeighborsInForeground() {
         guard !ArtworkComposer.isBackgrounded, UIApplication.shared.applicationState == .active else { return }
@@ -2634,6 +2639,7 @@ final class LocalPlayer: NSObject {
 
         if !wasActive {
             connectEpoch += 1
+            connectPausedSince = nil
             streamRequestID += 1
             isResolvingStream = false
             endStreamTransition(stopKeepAlive: false)
@@ -2651,6 +2657,7 @@ final class LocalPlayer: NSObject {
 
         // Si ya estábamos en Connect con el mismo dispositivo, manda Swift (no pisar con fotos viejas de JS)
         if !wasActive || devChanged {
+            if devChanged { connectEpoch += 1; connectCommandSeq += 1 }
             let recentNativeCmd = Date().timeIntervalSince(connectLastCmdAt) < 2.5
             if !title.isEmpty && (!wasActive || !recentNativeCmd) {
                 applyConnectMeta(title: title, artist: artist, cover: cover,
@@ -2683,6 +2690,7 @@ final class LocalPlayer: NSObject {
     func exitConnectMode(clearCard: Bool = false, stopKeepAlive: Bool = true) {
         guard connectActive else { return }
         connectEpoch += 1
+        connectPausedSince = nil
         connectActive = false
         connectDeviceId = ""
         connectDeviceName = ""
@@ -2904,6 +2912,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func sendConnectAPI(path: String, method: String, preferDeviceId: Bool, didRetry: Bool = false, completion: @escaping () -> Void) {
+        let epoch = connectEpoch
         requestFreshSpotifyTokenIfNeeded()
         guard !connectAccessToken.isEmpty else {
             onNeedSpotifyToken?()
@@ -2925,7 +2934,7 @@ final class LocalPlayer: NSObject {
         req.setValue("Bearer \(connectAccessToken)", forHTTPHeaderField: "Authorization")
         connectSession.dataTask(with: req) { [weak self] _, resp, _ in
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, epoch == self.connectEpoch else { return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 401 {
                     self.requestFreshSpotifyTokenIfNeeded(force: true)
@@ -3117,6 +3126,7 @@ final class LocalPlayer: NSObject {
 
     private func fetchConnectQueue() {
         guard connectActive, !connectAccessToken.isEmpty else { return }
+        let epoch = connectEpoch
         let now = Date()
         guard now >= connectBackoffUntil else { return }
         if !connectTrackId.isEmpty, connectTrackId == connectLastQueueTrackId, now.timeIntervalSince(connectLastQueueAt) < 15 { return }
@@ -3128,7 +3138,7 @@ final class LocalPlayer: NSObject {
         req.httpMethod = "GET"
         req.setValue("Bearer \(connectAccessToken)", forHTTPHeaderField: "Authorization")
         connectSession.dataTask(with: req) { [weak self] data, resp, _ in
-            guard let self, (resp as? HTTPURLResponse)?.statusCode == 200, let data,
+            guard let self, epoch == self.connectEpoch, (resp as? HTTPURLResponse)?.statusCode == 200, let data,
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   let q = obj["queue"] as? [[String: Any]] else { return }
             var urls: [String] = []

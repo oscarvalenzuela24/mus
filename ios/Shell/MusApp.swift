@@ -17,7 +17,7 @@ struct MusApp: App {
             if !UserDefaults.standard.bool(forKey: "artClipsV22") {
                 let dir = MusSchemeHandler.musDir
                 if let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
-                    let keepSuffixes = ["_1x1v3.mp4", "_3x4v13a.mp4", "_3x4v13b.mp4", "_tall13a.jpg", "_tall13b.jpg"]
+                    let keepSuffixes = ["_1x1v3.mp4", "_3x4v15a.mp4", "_3x4v15b.mp4", "_tall15a.jpg", "_tall15b.jpg"]
                     for n in names where n.hasPrefix("art-") {
                         let isBaseCover = n.hasSuffix(".jpg") && !n.contains("_")
                         let isCurrent = isBaseCover || keepSuffixes.contains(where: { n.hasSuffix($0) })

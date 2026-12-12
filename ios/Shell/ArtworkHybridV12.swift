@@ -1,6 +1,6 @@
 // ArtworkHybridV12.swift
 // Deterministic, content-aware 3:4 artwork analysis for mus iOS.
-// REVISIÓN 13c (drop-in): mismo API que v12 (`analyze`, `Decision`), el enum conserva el
+// REVISIÓN 15 (drop-in): mismo API que v12 (`analyze`, `Decision`), el enum conserva el
 // nombre para no tocar ningún call site. Cambios: ver SMART-CROP-V13.md.
 // Requires iOS 17+ (Vision, CoreGraphics, CoreVideo).
 
@@ -12,7 +12,7 @@ import Vision
 /// One analysis for every output of an album cover (JPEG, video, Lock Screen preview).
 /// This type deliberately does not use a UI preference to decide whether cropping is safe.
 enum ArtworkHybridV12 {
-    static let revision = 13
+    static let revision = 15
 
     struct Decision {
         let useCrop: Bool
@@ -28,6 +28,8 @@ enum ArtworkHybridV12 {
         /// true = decisión tomada sin análisis completo (térmica/ahorro): NO persistir como final
         /// (p. ej. no escribir un clip «a» con nombre permanente).
         let provisional: Bool
+        /// Tiempos por etapa de esta llamada (solo diagnóstico; no se persiste).
+        let stats: String
 
         init(
             useCrop: Bool,
@@ -40,7 +42,8 @@ enum ArtworkHybridV12 {
             reason: String,
             topSafeFadeFrac: CGFloat = 0.32,
             hasTopTextOrFace: Bool = false,
-            provisional: Bool = false
+            provisional: Bool = false,
+            stats: String = ""
         ) {
             self.useCrop = useCrop
             self.offX = offX
@@ -53,6 +56,7 @@ enum ArtworkHybridV12 {
             self.topSafeFadeFrac = topSafeFadeFrac
             self.hasTopTextOrFace = hasTopTextOrFace
             self.provisional = provisional
+            self.stats = stats
         }
     }
 
@@ -62,6 +66,9 @@ enum ArtworkHybridV12 {
         /// Texto pequeño y corto (créditos, «Parental Advisory», firma). Se acepta
         /// conservado entero o quitado limpio; lo único prohibido es partirlo.
         case minorText
+        /// Cara claramente secundaria (< 40 % del área de la cara dominante): puede quedar
+        /// entera o quitada limpia, nunca partida. Permite centrar el sujeto principal.
+        case secondaryFace
         case person
         case salientObject
 
@@ -70,6 +77,7 @@ enum ArtworkHybridV12 {
             case .face: return 0.96
             case .text: return 0.94
             case .minorText: return 0.94
+            case .secondaryFace: return 0.94
             case .person: return 0.86
             case .salientObject: return 0.80
             }
@@ -78,9 +86,11 @@ enum ArtworkHybridV12 {
         var isCritical: Bool {
             switch self {
             case .face, .text: return true
-            case .minorText, .person, .salientObject: return false
+            case .minorText, .secondaryFace, .person, .salientObject: return false
             }
         }
+
+        var allowsCleanRemoval: Bool { self == .minorText || self == .secondaryFace }
     }
 
     private struct Region {
@@ -104,6 +114,9 @@ enum ArtworkHybridV12 {
         let saliency: [Float]
         let regions: [Region]
         let confidence: Float
+        /// Cara dominante (rect expandido, coordenadas Vision) y área de su caja; 0 = no hay.
+        let dominantFaceRect: CGRect?
+        let dominantFaceBoxArea: CGFloat
     }
 
     private struct NormalizedSaliency {
@@ -228,6 +241,9 @@ enum ArtworkHybridV12 {
         cache.totalCostLimit = 2 * 1024 * 1024
         return cache
     }()
+
+    /// Una sola portada con Vision/morfología a la vez: menos picos de CPU y de calor.
+    private static let heavyLock = NSLock()
 
     private static let rgbaInfo = CGBitmapInfo.byteOrder32Big.rawValue |
         CGImageAlphaInfo.premultipliedLast.rawValue
@@ -368,8 +384,16 @@ enum ArtworkHybridV12 {
     static func analyze(
         _ image: CGImage,
         targetAspect: CGFloat,
-        allowVision: Bool = true
+        allowVision: Bool = true,
+        shouldCancel: (() -> Bool)? = nil
     ) -> Decision {
+        var lapMark = CFAbsoluteTimeGetCurrent()
+        var timing = ""
+        func lap(_ name: String) {
+            let now = CFAbsoluteTimeGetCurrent()
+            timing += "\(name)=\(Int((now - lapMark) * 1000))ms "
+            lapMark = now
+        }
         let safeAspect = targetAspect.isFinite && targetAspect > 0.1 ? targetAspect : 0.75
         let sourceWidth = CGFloat(max(1, image.width))
         let sourceHeight = CGFloat(max(1, image.height))
@@ -464,6 +488,16 @@ enum ArtworkHybridV12 {
             ))
         }
 
+        // Fuente de baja resolución: un full-bleed la amplía ~1.33× más que la extensión;
+        // se prefiere la portada entera (más nítida) sobre el recorte.
+        if min(sourceWidth, sourceHeight) < 420 {
+            return store(Decision(
+                useCrop: false, offX: centered.offX, offY: centered.offY,
+                anchorX: 0.5, anchorY: 0.5, zoom: 1,
+                confidence: 1, reason: "low-resolution"
+            ))
+        }
+
         // Análisis barato a 384 px (sin Vision): estructura fina de alto contraste y contraste
         // local. Sirve para (a) camino rápido, (b) veto de líneas de corte, (c) detectar texto
         // estilizado que Vision no etiqueta.
@@ -488,6 +522,8 @@ enum ArtworkHybridV12 {
             }
         }
 
+        lap("struct")
+
         // Sin decisión previa y con térmica seria/ahorro de energía: ambiental provisional,
         // sin Vision y sin guardarla (la próxima reproducción en frío la decide bien).
         let process = ProcessInfo.processInfo
@@ -499,8 +535,25 @@ enum ArtworkHybridV12 {
             )
         }
 
-        // Vision corre sin lock (una descarga en background ya no bloquea la pista actual).
-        guard let vision = runVision(image, mapWidth: mapWidth, mapHeight: mapHeight) else {
+        func cancelled() -> Decision {
+            Decision(
+                useCrop: false, offX: centered.offX, offY: centered.offY,
+                anchorX: 0.5, anchorY: 0.5, zoom: 1,
+                confidence: 0, reason: "cancelled", provisional: true
+            )
+        }
+        if shouldCancel?() == true { return cancelled() }
+
+        // Vision serializado: una portada pesada a la vez (el lock se libera al salir).
+        heavyLock.lock()
+        defer { heavyLock.unlock() }
+        if shouldCancel?() == true { return cancelled() }
+        if let cached2 = decisionCache.object(forKey: cacheKey as NSString) { return cached2.value }
+        if let persisted2 = DecisionStore.shared.get(cacheKey) {
+            decisionCache.setObject(DecisionBox(persisted2), forKey: cacheKey as NSString, cost: 128)
+            return persisted2
+        }
+        guard let vision = runVision(image, mapWidth: mapWidth, mapHeight: mapHeight, shouldCancel: shouldCancel) else {
             // Fallo real de Vision (transitorio): no se cachea.
             return Decision(
                 useCrop: false, offX: centered.offX, offY: centered.offY,
@@ -509,6 +562,7 @@ enum ArtworkHybridV12 {
             )
         }
 
+        lap("vision")
         var importance = buildImportanceMap(raster, saliency: vision.saliency)
         addRegionPriors(vision.regions, to: &importance, width: mapWidth, height: mapHeight)
         importance = smooth(importance, width: mapWidth, height: mapHeight)
@@ -565,7 +619,8 @@ enum ArtworkHybridV12 {
                 confidence: vision.confidence,
                 reason: reason,
                 topSafeFadeFrac: topSafeFadeFrac,
-                hasTopTextOrFace: hasTopTextOrFace
+                hasTopTextOrFace: hasTopTextOrFace,
+                stats: timing
             ))
         }
 
@@ -575,13 +630,30 @@ enum ArtworkHybridV12 {
             var map = baseImportance
             addRegionPriors(regions, to: &map, width: mapWidth, height: mapHeight)
             map = smooth(map, width: mapWidth, height: mapHeight)
-            guard let outcome = searchWindow(map, regions: regions, visionConfidence: vision.confidence, guardVeto: guardVeto, grid: grid) else {
+            guard let outcome = searchWindow(map, regions: regions, visionConfidence: vision.confidence, guardVeto: guardVeto, dominantFace: vision.dominantFaceRect, grid: grid) else {
                 return rejected("no-window", regions)
             }
+            lap("search")
             guard outcome.accepted else { return rejected(outcome.reason, regions) }
             let chosen = outcome.chosen
+            if shouldCancel?() == true { return cancelled() }
 
-            let extra = verifyCutStrips(image, chosen: chosen, grid: grid)
+            // Verificación: con térmica «fair» o franjas casi en calma se omite el OCR .accurate
+            // (las caras se siguen verificando: son baratas).
+            let cx0 = Float(chosen.x) / Float(mapWidth), cy0 = Float(chosen.y) / Float(mapHeight)
+            let winFracH = Float(winHeight) / Float(mapHeight)
+            let skipText = process.thermalState == .fair || (structure?.isQuiet(
+                x0: cx0, x1: cx0 + Float(winWidth) / Float(mapWidth),
+                y0: 1 - (cy0 + winFracH), y1: 1 - cy0,
+                guardX: slackX > 0 ? 0.03 : 0, guardY: slackY > 0 ? 0.03 : 0,
+                relaxed: true
+            ) ?? false)
+            let extra = verifyCutStrips(
+                image, chosen: chosen, grid: grid,
+                includeText: !skipText, dominantFaceArea: vision.dominantFaceBoxArea, shouldCancel: shouldCancel
+            )
+            lap("verify")
+            if shouldCancel?() == true { return cancelled() }
             if !extra.isEmpty {
                 regions.append(contentsOf: extra)
                 continue
@@ -603,7 +675,8 @@ enum ArtworkHybridV12 {
                 anchorY: min(0.82, max(0.18, 1 - localY)),
                 zoom: 1, // Never add a second, unscored zoom after selecting the crop.
                 confidence: min(1, max(0, vision.confidence * chosen.coverage * (1 - chosen.loss))),
-                reason: "safe-joint-window"
+                reason: "safe-joint-window",
+                stats: timing
             ))
         }
         return rejected("verify-cut", regions)
@@ -642,6 +715,7 @@ enum ArtworkHybridV12 {
         regions allRegions: [Region],
         visionConfidence: Float,
         guardVeto: (x: [Bool], y: [Bool])?,
+        dominantFace: CGRect?,
         grid: Grid
     ) -> SearchOutcome? {
         let mapWidth = grid.mapWidth, mapHeight = grid.mapHeight
@@ -665,6 +739,7 @@ enum ArtworkHybridV12 {
         let hasCriticalRegion = allRegions.contains { $0.kind.isCritical }
         let stride = mapWidth + 1
         var best: Candidate?
+        var bestSafe: Candidate?   // sin hardMiss, sin partir texto y sin veto de estructura
 
         for y in 0...slackY {
             for x in 0...slackX {
@@ -690,7 +765,7 @@ enum ArtworkHybridV12 {
                     let coverage = regionCoverage(region.rect, in: cropRect)
                     let effW = (region.kind == .salientObject && hasCriticalRegion) ? region.weight * 0.4 : region.weight
                     var effCoverage = Float(coverage)
-                    if region.kind == .minorText {
+                    if region.kind.allowsCleanRemoval {
                         if coverage <= 0.04 {
                             effCoverage = 1
                         } else if coverage < region.kind.minimumCoverage {
@@ -748,6 +823,14 @@ enum ArtworkHybridV12 {
                         max(0.001, Float(slackY) / Float(mapHeight) * 0.5)
                     : 0
                 let centerPenalty = min(1, dx * dx + dy * dy)
+                // Sujeto principal (cara dominante) centrado en la ventana.
+                var faceCenter: Float = 0
+                if let df = dominantFace {
+                    var fx: CGFloat = 0, fy: CGFloat = 0
+                    if slackX > 0 { fx = abs((df.midX - cropRect.midX) / (cropRect.width * 0.5)) }
+                    if slackY > 0 { fy = abs((df.midY - cropRect.midY) / (cropRect.height * 0.5)) }
+                    faceCenter = Float(min(1, fx + fy))
+                }
                 let regionLoss = 1 - weightedCoverage
                 let hardMissPenalty: Float = hardMiss ? 10 : 0
                 // Veto por estructura fina (texto/trazos sin etiquetar) en la línea de corte.
@@ -763,16 +846,20 @@ enum ArtworkHybridV12 {
                     }
                 }
                 let score = 0.56 * loss + 0.24 * regionLoss + 0.05 * edge +
-                    0.02 * centerPenalty + 0.08 * subjectCenter + 0.05 * marginPenalty +
+                    0.02 * centerPenalty + 0.08 * subjectCenter + 0.10 * faceCenter + 0.05 * marginPenalty +
                     hardMissPenalty + 3.0 * Float(sliced) + (vetoed ? 4 : 0)
 
-                if best == nil || score < best!.score {
-                    best = Candidate(x: x, y: y, score: score, loss: loss,
-                                     coverage: weightedCoverage, critical: worstCritical, sliced: sliced, vetoed: vetoed)
+                let candidate = Candidate(x: x, y: y, score: score, loss: loss,
+                                          coverage: weightedCoverage, critical: worstCritical, sliced: sliced, vetoed: vetoed)
+                if best == nil || score < best!.score { best = candidate }
+                if !hardMiss && sliced == 0 && !vetoed, bestSafe == nil || score < bestSafe!.score {
+                    bestSafe = candidate
                 }
             }
         }
-        guard let chosen = best else { return nil }
+        // Los candidatos vetados/inseguros nunca compiten con uno seguro: si existe, gana el
+        // mejor seguro (la penalización del score ya lo favorecía; ahora es explícito).
+        guard let chosen = bestSafe ?? best else { return nil }
 
         let weakVision = allRegions.isEmpty && visionConfidence < 0.08
         let baseline = 1 - Float(winWidth * winHeight) / Float(mapWidth * mapHeight)
@@ -809,7 +896,10 @@ enum ArtworkHybridV12 {
     /// pegados al borde que el pase global (`.fast`, imagen entera) no vio. Devuelve las
     /// regiones nuevas que el recorte cortaría o quitaría; vacío = recorte verificado.
     /// Con térmica seria/crítica se omite (el pase global ya aceptó).
-    private static func verifyCutStrips(_ image: CGImage, chosen: Candidate, grid: Grid) -> [Region] {
+    private static func verifyCutStrips(
+        _ image: CGImage, chosen: Candidate, grid: Grid,
+        includeText: Bool, dominantFaceArea: CGFloat, shouldCancel: (() -> Bool)? = nil
+    ) -> [Region] {
         let thermal = ProcessInfo.processInfo.thermalState
         if thermal == .serious || thermal == .critical { return [] }
 
@@ -865,6 +955,7 @@ enum ArtworkHybridV12 {
         }
 
         for (strip, probe) in probes {
+            if shouldCancel?() == true { break }
             let pixelRect = CGRect(
                 x: (probe.minX * imgW).rounded(.down),
                 y: ((1 - probe.maxY) * imgH).rounded(.down),
@@ -885,7 +976,7 @@ enum ArtworkHybridV12 {
             texts.minimumTextHeight = Float(min(0.5, 0.012 / max(0.05, probe.height)))
             let handler = VNImageRequestHandler(cgImage: crop, orientation: .up, options: [:])
             try? handler.perform([faces])
-            try? handler.perform([texts])
+            if includeText { try? handler.perform([texts]) }
 
             func toFull(_ b: CGRect) -> CGRect {
                 CGRect(
@@ -898,12 +989,22 @@ enum ArtworkHybridV12 {
 
             for obs in faces.results ?? [] where obs.confidence >= 0.50 {
                 let r = toFull(obs.boundingBox)
-                if r.width * r.height < 0.0030 { continue }
-                guard touches(r, strip), regionCoverage(r, in: window) < RegionKind.face.minimumCoverage else { continue }
+                let area = r.width * r.height
+                if area < 0.0030 { continue }
+                guard touches(r, strip) else { continue }
+                let cov = regionCoverage(r, in: window)
+                let secondary = dominantFaceArea >= 0.012 && area < 0.4 * dominantFaceArea
+                if secondary {
+                    // Cara secundaria: entera o quitada limpia vale; solo molesta si queda partida.
+                    guard cov > 0.04, cov < RegionKind.secondaryFace.minimumCoverage else { continue }
+                } else {
+                    guard cov < RegionKind.face.minimumCoverage else { continue }
+                }
                 let e = expandRect(r, x: 0.20, y: 0.24)
                 if isDuplicate(e) { continue }
-                found.append(Region(rect: e, kind: .face,
-                                    weight: 5.0 * max(0.65, obs.confidence), confidence: obs.confidence))
+                found.append(Region(rect: e, kind: secondary ? .secondaryFace : .face,
+                                    weight: (secondary ? 2.0 : 5.0) * max(0.65, obs.confidence),
+                                    confidence: obs.confidence))
             }
             for obs in texts.results ?? [] {
                 guard let cand = obs.topCandidates(1).first, cand.confidence >= 0.45,
@@ -978,7 +1079,7 @@ enum ArtworkHybridV12 {
         }
 
         /// Todo lo que queda fuera del núcleo de la ventana (descartado + guarda) está en calma.
-        func isQuiet(x0: Float, x1: Float, y0: Float, y1: Float, guardX: Float, guardY: Float) -> Bool {
+        func isQuiet(x0: Float, x1: Float, y0: Float, y1: Float, guardX: Float, guardY: Float, relaxed: Bool = false) -> Bool {
             let ix0 = (x0 + guardX) * Float(width), ix1 = (x1 - guardX) * Float(width)
             let iy0 = (y0 + guardY) * Float(height), iy1 = (y1 - guardY) * Float(height)
             var total = 0, thinHits = 0, rangeHits = 0
@@ -990,12 +1091,13 @@ enum ArtworkHybridV12 {
                     if yIn && fx >= ix0 && fx < ix1 { continue }
                     let i = y * width + x
                     total += 1
-                    if thin[i] >= 0.22 { thinHits += 1 }
+                    if thin[i] >= (relaxed ? 0.30 : 0.22) { thinHits += 1 }
                     if range[i] >= 0.10 { rangeHits += 1 }
                 }
             }
             guard total > 0 else { return false }
-            return Float(thinHits) / Float(total) < 0.002 && Float(rangeHits) / Float(total) < 0.01
+            return Float(thinHits) / Float(total) < (relaxed ? 0.0015 : 0.002) &&
+                Float(rangeHits) / Float(total) < (relaxed ? 0.04 : 0.01)
         }
 
         /// Para cada posible línea de corte (en unidades de la rejilla de búsqueda): ¿hay
@@ -1229,31 +1331,32 @@ enum ArtworkHybridV12 {
 
     // MARK: - Vision
 
-    private static func runVision(_ image: CGImage, mapWidth: Int, mapHeight: Int) -> VisionData? {
+    private static func downsampled(_ image: CGImage, longest limit: CGFloat) -> CGImage? {
         let longest = CGFloat(max(image.width, image.height))
-        let source: CGImage
-        if longest > 1024 {
-            let scale = 1024 / longest
-            let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
-            let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
-            let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-            guard let ctx = CGContext(
-                data: nil, width: width, height: height,
-                bitsPerComponent: 8, bytesPerRow: width * 4,
-                space: cs, bitmapInfo: rgbaInfo
-            ) else { return nil }
-            ctx.interpolationQuality = .high
-            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            guard let downsampled = ctx.makeImage() else { return nil }
-            source = downsampled
-        } else {
-            source = image
-        }
+        guard longest > limit else { return image }
+        let scale = limit / longest
+        let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
+        let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: width, height: height,
+            bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: cs, bitmapInfo: rgbaInfo
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
+    }
 
-        let attention = VNGenerateAttentionBasedSaliencyImageRequest()
-        attention.revision = VNGenerateAttentionBasedSaliencyImageRequestRevision1
-        let objectness = VNGenerateObjectnessBasedSaliencyImageRequest()
-        objectness.revision = VNGenerateObjectnessBasedSaliencyImageRequestRevision1
+    /// Vision en dos etapas para gastar menos:
+    ///  A (barata, 1024 px): caras, personas, texto .fast, animales.
+    ///  B (más cara, 512 px): saliency neuronal, SOLO si no hay una cara dominante (con un
+    ///    sujeto claro, el score y la protección salen de la cara y los priors de región).
+    private static func runVision(
+        _ image: CGImage, mapWidth: Int, mapHeight: Int, shouldCancel: (() -> Bool)?
+    ) -> VisionData? {
+        guard let source = downsampled(image, longest: 1024) else { return nil }
+
         let face = VNDetectFaceRectanglesRequest()
         if let supported = VNDetectFaceRectanglesRequest.supportedRevisions.max() {
             face.revision = supported
@@ -1262,39 +1365,22 @@ enum ArtworkHybridV12 {
         person.revision = VNDetectHumanRectanglesRequestRevision2
         let text = VNRecognizeTextRequest()
         text.revision = VNRecognizeTextRequestRevision3
-        text.recognitionLevel = .fast // §31: solo importan las cajas
+        text.recognitionLevel = .fast // solo importan las cajas
         text.usesLanguageCorrection = false
         text.automaticallyDetectsLanguage = true
         text.minimumTextHeight = 0.018
         let animals = VNRecognizeAnimalsRequest()
 
         let handler = VNImageRequestHandler(cgImage: source, orientation: .up, options: [:])
-        // Grupo principal en un perform; OCR y animales (los pasos más frágiles) aparte:
-        // si lanzan, no se pierden saliency/caras/personas ya detectadas.
         do {
-            try handler.perform([attention, objectness, face, person])
+            try handler.perform([face, person])
         } catch {
             return nil
         }
+        if shouldCancel?() == true { return nil }
         try? handler.perform([text])
+        if shouldCancel?() == true { return nil }
         try? handler.perform([animals])
-
-        let attentionMap = (attention.results?.first as? VNSaliencyImageObservation)
-            .flatMap { heatGrid($0.pixelBuffer, width: mapWidth, height: mapHeight) }
-        let objectMap = (objectness.results?.first as? VNSaliencyImageObservation)
-            .flatMap { heatGrid($0.pixelBuffer, width: mapWidth, height: mapHeight) }
-        let normalizedAttention = attentionMap.flatMap(normalizeSaliency)
-        let normalizedObjects = objectMap.flatMap(normalizeSaliency)
-
-        let count = mapWidth * mapHeight
-        var saliency = [Float](repeating: 0, count: count)
-        switch (normalizedAttention, normalizedObjects) {
-        case let (a?, o?):
-            for i in 0..<count { saliency[i] = 0.68 * a.values[i] + 0.32 * o.values[i] }
-        case let (a?, nil): saliency = a.values
-        case let (nil, o?): saliency = o.values
-        case (nil, nil): break // face / OCR / person boxes can still guide a safe crop
-        }
 
         var regions: [Region] = []
         func addRegion(_ rect: CGRect, kind: RegionKind, weight: Float, confidence: Float) {
@@ -1308,16 +1394,34 @@ enum ArtworkHybridV12 {
             return rect.insetBy(dx: -dx, dy: -dy).intersection(unitRect)
         }
 
-        for observation in face.results ?? [] where observation.confidence >= 0.40 {
+        // Caras: diminutas = señal blanda; claramente secundarias (< 40 % de la dominante) =
+        // pueden quedar enteras o quitadas limpias; la dominante se protege y se centra.
+        let faceObs = (face.results ?? []).filter { $0.confidence >= 0.40 }
+        let maxFaceArea = faceObs.map { $0.boundingBox.width * $0.boundingBox.height }.max() ?? 0
+        let hasDominant = maxFaceArea >= 0.012
+        var dominantRect: CGRect?
+        var dominantArea: CGFloat = 0
+        for observation in faceObs {
             let box = observation.boundingBox
-            // Caras diminutas (público, fondo) no vetan un recorte: pasan a señal blanda.
-            let tiny = box.width * box.height < 0.0030
-            addRegion(
-                expanded(box, x: 0.20, y: 0.24),
-                kind: tiny ? .person : .face,
-                weight: (tiny ? 1.6 : 5.0) * max(0.65, observation.confidence),
-                confidence: observation.confidence
-            )
+            let area = box.width * box.height
+            let kind: RegionKind
+            let weight: Float
+            if area < 0.0030 {
+                kind = .person
+                weight = 1.6 * max(0.65, observation.confidence)
+            } else if hasDominant && area < 0.4 * maxFaceArea {
+                kind = .secondaryFace
+                weight = 2.0 * max(0.65, observation.confidence)
+            } else {
+                kind = .face
+                weight = 5.0 * max(0.65, observation.confidence)
+            }
+            let rect = expanded(box, x: 0.20, y: 0.24)
+            addRegion(rect, kind: kind, weight: weight, confidence: observation.confidence)
+            if hasDominant, area == maxFaceArea, dominantRect == nil {
+                dominantRect = rect
+                dominantArea = area
+            }
         }
         for observation in text.results ?? [] {
             guard let candidate = try? observation.topCandidates(1).first,
@@ -1347,36 +1451,66 @@ enum ArtworkHybridV12 {
                 confidence: Float(observation.confidence)
             )
         }
-        if let observations = objectness.results?.first as? VNSaliencyImageObservation {
-            for object in observations.salientObjects ?? [] where object.confidence >= 0.38 {
-                addRegion(
-                    expanded(object.boundingBox, x: 0.06, y: 0.06),
-                    kind: .salientObject,
-                    weight: 1.55 * Float(object.confidence),
-                    confidence: Float(object.confidence)
-                )
+
+        // Etapa B: saliency solo sin sujeto claro.
+        let count = mapWidth * mapHeight
+        var saliency = [Float](repeating: 0, count: count)
+        var attentionStrength: Float = 0
+        var objectStrength: Float = 0
+        if !hasDominant, shouldCancel?() != true, let small = downsampled(image, longest: 512) {
+            let attention = VNGenerateAttentionBasedSaliencyImageRequest()
+            attention.revision = VNGenerateAttentionBasedSaliencyImageRequestRevision1
+            let objectness = VNGenerateObjectnessBasedSaliencyImageRequest()
+            objectness.revision = VNGenerateObjectnessBasedSaliencyImageRequestRevision1
+            let h2 = VNImageRequestHandler(cgImage: small, orientation: .up, options: [:])
+            try? h2.perform([attention, objectness])
+
+            let attentionMap = (attention.results?.first as? VNSaliencyImageObservation)
+                .flatMap { heatGrid($0.pixelBuffer, width: mapWidth, height: mapHeight) }
+            let objectMap = (objectness.results?.first as? VNSaliencyImageObservation)
+                .flatMap { heatGrid($0.pixelBuffer, width: mapWidth, height: mapHeight) }
+            let normalizedAttention = attentionMap.flatMap(normalizeSaliency)
+            let normalizedObjects = objectMap.flatMap(normalizeSaliency)
+            attentionStrength = normalizedAttention?.strength ?? 0
+            objectStrength = normalizedObjects?.strength ?? 0
+            switch (normalizedAttention, normalizedObjects) {
+            case let (a?, o?):
+                for i in 0..<count { saliency[i] = 0.68 * a.values[i] + 0.32 * o.values[i] }
+            case let (a?, nil): saliency = a.values
+            case let (nil, o?): saliency = o.values
+            case (nil, nil): break
             }
-        }
-        if let observations = attention.results?.first as? VNSaliencyImageObservation {
-            for object in observations.salientObjects ?? [] where object.confidence >= 0.52 {
-                addRegion(
-                    expanded(object.boundingBox, x: 0.04, y: 0.04),
-                    kind: .salientObject,
-                    weight: 1.10 * Float(object.confidence),
-                    confidence: Float(object.confidence)
-                )
+            if let observations = objectness.results?.first as? VNSaliencyImageObservation {
+                for object in observations.salientObjects ?? [] where object.confidence >= 0.38 {
+                    addRegion(
+                        expanded(object.boundingBox, x: 0.06, y: 0.06),
+                        kind: .salientObject,
+                        weight: 1.55 * Float(object.confidence),
+                        confidence: Float(object.confidence)
+                    )
+                }
+            }
+            if let observations = attention.results?.first as? VNSaliencyImageObservation {
+                for object in observations.salientObjects ?? [] where object.confidence >= 0.52 {
+                    addRegion(
+                        expanded(object.boundingBox, x: 0.04, y: 0.04),
+                        kind: .salientObject,
+                        weight: 1.10 * Float(object.confidence),
+                        confidence: Float(object.confidence)
+                    )
+                }
             }
         }
 
-        // Confidence reflects signal strength before normalization.
-        let attentionStrength = normalizedAttention?.strength ?? 0
-        let objectStrength = normalizedObjects?.strength ?? 0
         let regionConfidence = regions.map { $0.confidence }.max() ?? 0
         let confidence = min(1, max(max(attentionStrength, objectStrength), regionConfidence * 0.90))
         // Vision corrió bien aunque no encontrara nada (portada difusa/abstracta): se
-        // devuelve vacío y `analyze` decide con el mapa de importancia. Solo un fallo
-        // real de Vision devuelve nil (arriba).
-        return VisionData(saliency: saliency, regions: regions, confidence: confidence)
+        // devuelve vacío y `analyze` decide con el mapa de importancia. Solo un fallo real
+        // de la etapa A devuelve nil.
+        return VisionData(
+            saliency: saliency, regions: regions, confidence: confidence,
+            dominantFaceRect: dominantRect, dominantFaceBoxArea: dominantArea
+        )
     }
 
     /// Preserve the coordinate transform already validated by mus on-device:

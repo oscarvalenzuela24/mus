@@ -3024,3 +3024,169 @@ Pendiente medido (no aplicado, riesgo > beneficio sin dispositivo): canal de
 croma en el camino rápido `quiet-strips` (texto isoluminante puede escapar;
 el ambiental nunca toca la portada) y deadline absoluto único propagado por
 Innertube (acotado en la práctica por el tope de `resolveAudio`).
+
+## §57 — Auditoría de interfaz (6 frentes, sin compilar): foco, estados honestos y notas con dueño
+
+Sobre `ad05a0c` (§56 compilado). Seis auditorías UI en paralelo (Inicio,
+Biblioteca/cola, reproductor/letras, Dispositivos, Descargas, overlays/
+sistema), cada hallazgo verificado contra el código antes de tocarlo.
+**Sin compilar** (orden del usuario).
+
+- **Inicio**: la carga parcial ya no se disfraza de éxito (ok por sección,
+  nota «datos anteriores» y botón Reconectar visibles; `at` avanza con
+  cualquier sección fresca); una carga en vuelo ya no resucita la caché de la
+  cuenta anterior tras logout (generación `__homeGen` + reset de reintentos);
+  esqueleto sin sección de descargas ni Reconectar fantasma; el foco de
+  tarjeta sobrevive a la reconstrucción; forzar carga durante un vuelo ya no
+  se pierde (`__homePendingForce`); carátula sin hueco vacío cuando no hay
+  portada (+error de imagen cae al placeholder); saludo/fecha se refrescan en
+  el tick y el chip no dice «Sonando en: Aquí» sin dispositivo.
+- **Biblioteca/cola**: al terminar una descarga se re-renderiza la vista
+  actual (badges ✓ y conteos al momento) y la estantería de Inicio; las notas
+  de progreso solo escriben si la vista de origen sigue viva (dueño capturado);
+  filas de cola local con `data-file` (los badges ▶/SONANDO pueden moverse) y
+  foco restaurado; Recientes numera sin huecos y fija su propia
+  `__lastViewTracks`; los episodios ya no entran en las listas de descarga de
+  Me gusta (que además ahora muestra ✓); la fila SONANDO de la cola SDK
+  reanuda en vez de ser botón muerto; los conteos de playlist usan
+  `tracks.total` (no el tope de 250 cargadas).
+- **Reproductor/letras**: el handler de play captura el estado **antes** de
+  `run('toggle')` (sin doble-flip en local/Connect); al cambiar de tema las
+  letras anteriores se limpian al instante y la lectura local lleva timeout
+  de 4 s; `pending`/`__seekPending` se limpian cuando la API rechaza; el
+  volumen se re-sincroniza tras cada poll y un PUT fallido re-lee el real;
+  el check de favoritos en vuelo ya no pisa un toggle del usuario (y el éxito
+  lo re-afirma); la clave de tema incluye el `id` (un remaster ya no hereda
+  portada/letras/fav del original; los locales sin id conservan su clave); el
+  modo solo elegido por el usuario sobrevive al cambio de tema.
+- **Dispositivos**: fuera el falso «ESTE EQUIPO» a cualquier TV/STB de la
+  cuenta (solo match por modelo); «SONANDO» solo con reproducción real
+  (`is_playing` de la última foto), si no «ACTIVO»/«Pausado en…» en badges,
+  `devLine` y botón local (visible para reanudar en pausa); el panel se
+  re-renderiza cuando cambia la firma de dispositivos (sin pisar foco a cada
+  poll); logout limpia `devLine`; la calidad mostrada es la efectiva
+  («forzado» si aplica); la telemetría ya no pisa el estado de Spotify ni
+  reescribe el meta fuera de su cambio; DJ solo se marca en éxito (rollback
+  + toast si falla); diagnóstico sin «sin Widevine» en iOS y con
+  `sdkReady=false` al desregistrar; el último error de login se ve en la
+  pantalla de conexión.
+- **Descargas (UI)**: la hidratación marca solo tras fetch OK (un intento
+  fallido se reintenta) y re-renderiza la vista actual + Inicio al restaurar;
+  `refreshLocalBadges` conserva el badge ♪ tras el ▶ (restaurar en vez de
+  borrar) y se refresca también desde el tick local; los ▶ iniciales solo
+  aparecen sonando de verdad; `storeDlMeta` conserva el grupo `pl` previo si
+  se re-descarga sin grupo; shuffle/repeat de stream ya no heredan los de
+  descargas (fuga `localShuffle`/`localRep`); el toast distingue nuevos de
+  «ya estaban».
+- **Overlays/sistema**: el teclado ya no atrapa el D-pad (las flechas pasan
+  aunque el IME siga marcado; blur limpia la marca); el toast queda sobre el
+  overlay de login (z-index) y el aviso rojo sobrevive en lite/TV; el dbg se
+  ve sobre panel/home (z 65); Back/Escape cierran en el mismo orden
+  (dbg → IME → login → panel → home); sin resultados de búsqueda el foco cae
+  a un control visible; los handlers MediaSession se registran también fuera
+  de iOS (la tarjeta de sistema deja de ser decorativa en web/Chrome).
+
+Pendiente (sin compilar, a la orden): sync-web + verify + commit §57 + CI.
+
+## §58 — Smart Crop v15 (motor): escalera por tipo de portada y presupuesto térmico, sin compilar aún
+
+Sobre §57 (sin compilar). Paquete externo verificado contra los llamantes
+reales; `analyze`/`Decision` compatibles (parámetros nuevos con default:
+`shouldCancel`, `stats`).
+
+- **Motor v15** (`ArtworkHybridV12.swift`, `revision = 15`): escalera
+  quiet-strips sin Vision → recorte seguro → **recorte centrado en la cara
+  dominante** (secundarias <40 % de su área pueden quedar enteras o quitadas
+  limpias, nunca partidas; dúo/banda parejos siguen críticos → ambiental) →
+  ambiental. Fuente <420 px → `low-resolution` (portada entera, más nítida).
+  Vision por etapas: A (caras/texto .fast/personas/animales a 1024) siempre;
+  B (saliency neuronal a 512) solo sin cara dominante; la verificación de
+  franjas se omite con térmica `.fair` o franjas casi en calma; con
+  serious/critical o Low Power, ambiental provisional. Un solo análisis
+  pesado a la vez (lock interno). `decision.stats` trae ms por etapa y ya se
+  imprime en los logs `smart15 …`/`seamdec …`.
+- **Cancelación cableada**: `resolvedDecision(..., shouldCancel:)` reenvía a
+  `analyze`; la ruta async de `LocalPlayer` pasa chequeo por hash de pista
+  (aborta entre etapas si la pista ya no es la actual; resultado provisional
+  y descartado aguas abajo). Los demás llamantes no pasan cancel → nil.
+- **Sufijos a 15**: `tall13→tall15`, `3x4v13→3x4v15` en todo `ios/Shell`
+  (nombres de clip/JPEG, marcas `.nv` y `keepSuffixes` en MusApp) + sondeo JS
+  `tallSuffix` a `15a/15b`. «Disco manda» ya no sirve nada de v13/v14.
+- **No aplicado, por falta del fichero**: el composer de la **v14** (disolución
+  STARBOY hacia la moda de la portada completa y `d == 0` sin dither) no venía
+  en este paquete; el árbol conserva el composer v13c (bordes clasificados).
+  Tampoco la idea de bajar fps/duración del clip (guía: sin probar; verificar
+  en dispositivo antes de tocar el pipeline de vídeo que ya funciona).
+
+Pendiente (sin compilar, a la orden): sync-web + verify + commit §54–§58 +
+CI. Al medir: `seamdec smart15 … reason=… stats=struct=… vision=…`.
+
+## §59 — Composer v14 pegado (motor v15 + composer v14), sin compilar aún
+
+Sobre §58. Fichero adjunto verificado (referencias idénticas a las del árbol:
+`isBackgrounded`, `ci/ciSoft`, `srgb`, `bitmapInfo`, `aspectFill`).
+
+- `unifiedTall` entera sustituida por la del fichero + su `boxBlurRow`
+  (reemplazando también el viejo: exactamente una declaración de cada una).
+- **Disolución STARBOY**: con detalle arriba y portada «gráfica»
+  (`graphicTop`), la extensión se disuelve en ~12 px al **color de fondo**
+  (moda de la portada completa vía histograma, exigida también en la fila
+  superior ≥3 % y con cobertura ≥35 %): sin `far`, sin esquinas, sin
+  pendiente. Fotos/texturas siguen el camino v13c (borde clasificado).
+- **Costura exacta**: la fila `d = 0` ya no lleva dither → coincide byte a
+  byte con la fila dibujada de la portada.
+
+Pendiente (sin compilar, a la orden): sync-web + verify + commit §57–§59 +
+CI. Al probar en iPhone: STARBOY (título nítido, sin letra subida por la
+banda) y una portada con texto pegado al borde, con `smart15 … stats=` en el log.
+
+## §60 — Re-auditoría completa pre-compilación (6 frentes) y cierre de regresiones
+
+Sobre §59 (sin compilar). Seis auditorías en paralelo sobre el árbol
+completo; cada hallazgo verificado contra el código antes de tocarlo.
+Lo aplicado (todo acotado, sin tocar lo verificado que aguantó):
+
+- **LocalPlayer**: `connectPausedSince` se limpia al salir/entrar en Connect
+  (una sesión pausada reentrar ya no nace "caducada"); la pausa ya no borra
+  el ancla de reproducción sostenida (el token de reintento sí se libera
+  tras 5 s sonando aunque haya pausa intermedia); el throttle de claim ya no
+  se envenena tras un fallo transitorio; época también al cambiar de
+  dispositivo y guardas de época en `sendConnectAPI`/`fetchConnectQueue`;
+  `shouldCancel` lee un snapshot con lock en vez de estado mutable desde
+  `artQueue`; el item restaurado tras media-reset vuelve a observar KVO.
+- **Motor v15 (regresiones al sustituir)**: reaplicados sobre el motor nuevo
+  los arreglos de §56 que este paquete revertía — `provisional: true` en
+  fallos transitorios, dimensiones fuente en `contentKey`, flip Y del veto —
+  más dos nuevos del motor: el test de calma de la verificación usa la
+  ventana espejada correcta, y tras `heavyLock` se re-chequea caché antes de
+  repetir Vision; `shouldCancel` se sondea entre performs de `runVision` y
+  por sonda en `verifyCutStrips` (con recheck tras la verificación).
+- **Descargas/puente**: un 200 parcial en modo query-range ya no trunca ni
+  se da por bueno (solo reinicia si su total iguala el esperado; si no,
+  anexa y sigue); el tope de `resolveAudio` se chequea también dentro de la
+  sonda y de la pasada HLS; un `visitorData` invalidado a mitad de fetch ya
+  no se devuelve tal cual (cache fresco o un reintento). La entrega de
+  fin/error usa patrón obligatorio en los 4 sitios (inmediatas y reintentos),
+  el flush a +1.2 s no salta comandos con entrega aún pendiente, y el
+  descarte de comandos de avance ocurre en el primer éxito confirmado.
+  `flushDebugRing` compara secuencia monótona (con el anillo lleno ya no se
+  congela).
+- **JS**: la hidratación de cola ya no se veta a sí misma en modo stream
+  (el bug era mío de §57: `localMode` siempre true ahí); los fallbacks
+  nativos de `playContext` bajan `__musDJ`; `pending` solo se limpia en la
+  rama de error de pausa (con llaves, no:before incondicional); la fila
+  SONANDO de la cola solo reanuda el SDK local si es el activo (si no,
+  `spotifyControl('play')`); `goLocalDJ` revalida su generación tras el
+  await; las claves de letras leen/escriben dual (con id y legacy) en
+  `loadLyrics`/`ensureLyricsCached`/badges ♪; Inicio deriva `ok` solo de
+  intentos reales con status por sección, y su guarda de generación ya no
+  pisa la carga de una sesión posterior; el refresco de dispositivos
+  actualiza badges **en sitio** (sin reconstruir ni robar foco) con firma
+  sembrada al abrir; el foco de Inicio se captura de `focusEl` (el sistema
+  de nav es por clase, no `activeElement`); los re-renders post-descarga/
+  hidratación solo ocurren si la vista actual es de descargas; la portada de
+  Inicio rota no se re-muestra cada tick; MediaSession se registra también
+  en web/Tizen pero no donde hay notifier nativo (Android).
+
+Pendiente consciente: canal de croma en `quiet-strips` (límite documentado) y
+log `stats` del motor para calibrar con portadas reales.

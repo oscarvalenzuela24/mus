@@ -313,9 +313,16 @@ enum Innertube {
         if visitorGen == genAtStart {
             visitorDataCache = vd
             visitorDataAt = Date()
+            visitorLock.unlock()
+            return vd
+        }
+        if let fresh = visitorDataCache {
+            visitorLock.unlock()
+            return fresh
         }
         visitorLock.unlock()
-        return vd
+        // Invalidado durante el fetch y sin cache nuevo: reintentar una vez con el token fresco.
+        return try ensureVisitorData(timeoutSec: timeoutSec, deadlineSec: deadlineSec, shouldCancel: shouldCancel)
     }
 
     private static func findVisitorData(_ el: Any, depth: Int = 0) -> String? {
@@ -703,6 +710,7 @@ enum Innertube {
                         var saw403 = false
                         for cand in rankedTracks.prefix(3) {
                             if shouldCancel?() == true { throw err("cancelled") }
+                            if Date().timeIntervalSince(resolveStart) > resolveCap { break }
                             let probe = probePlayable(cand, isHLS: false, shouldCancel: shouldCancel)
                             if probe.ok {
                                 clearClientCooldown(c.key)
@@ -727,6 +735,7 @@ enum Innertube {
             if allowHLS {
                 for cand in hlsFallbacks {
                     if shouldCancel?() == true { throw err("cancelled") }
+                    if Date().timeIntervalSince(resolveStart) > resolveCap { break }
                     let probe = probePlayable(cand.track, isHLS: true, shouldCancel: shouldCancel)
                     if probe.ok {
                         debugLog?("stream-hls-ok \(cand.key)")
@@ -983,15 +992,25 @@ enum Innertube {
             if code == 206 && resp?.value(forHTTPHeaderField: "Content-Range") == nil { throw err("206 sin Content-Range") }
             if code == 416 { break }
             guard code == 200 || code == 206 else { throw err("HTTP \(code) al descargar") }
-            if code == 200 {
-                if written > 0 {
-                    try handle.truncate(atOffset: 0)
-                    try handle.seek(toOffset: 0)
-                    written = 0
-                    expected = -1
-                }
-            }
+            let prevExpected = expected
+            var thisTotal = -1
             if let cr = resp?.value(forHTTPHeaderField: "Content-Range"), let slash = cr.lastIndex(of: "/") {
+                thisTotal = Int(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) ?? -1
+            }
+            if thisTotal < 0, code == 200, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
+                thisTotal = Int(cl.trimmingCharacters(in: .whitespaces)) ?? -1
+            }
+            if code == 200, written > 0, prevExpected < 0 || thisTotal == prevExpected {
+                // Cuerpo completo (servidor ignoro el rango): reiniciar limpio con su total.
+                try handle.truncate(atOffset: 0)
+                try handle.seek(toOffset: 0)
+                written = 0
+                expected = thisTotal
+            } else if code == 200 {
+                // 200 parcial con total ya conocido: anexar sin tocar expected.
+                expected = prevExpected
+            }
+            if let cr = resp?.value(forHTTPHeaderField: "Content-Range"), let slash = cr.lastIndex(of: "/"), code == 206 || prevExpected < 0 {
                 expected = Int(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) ?? expected
             }
             if expected < 0, code == 200, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
@@ -1015,7 +1034,7 @@ enum Innertube {
             }
             written += chunkCount
             if Date() > downloadDeadline { throw err("descarga excedio el tiempo") }
-            if code == 200 { break }
+            if code == 200, prevExpected < 0 || written >= expected { break }
             if chunkCount == 0 {
                 if code == 206 { throw err("respuesta vacía del servidor") }
                 break

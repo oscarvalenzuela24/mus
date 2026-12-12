@@ -13,7 +13,7 @@ import Vision
 // ni cambios de brillo, decisión de producto): el primer fotograma es el
 // lienzo y el bucle no salta. Se genera una vez por portada y se cachea:
 //   art-<hash>_1x1v3.mp4   (720x720, zoom suave histórico)
-//   art-<hash>_3x4v13a/b.mp4 (720x960, canvas ambiental / recorte seguro)
+//   art-<hash>_3x4v15a/b.mp4 (720x960, canvas ambiental / recorte seguro)
 
 enum ArtworkMode { case square, tall }
 
@@ -129,17 +129,17 @@ enum ArtworkComposer {
     /// ventana conjunta conserva caras/texto/objetos (ArtworkHybridV12).
     /// `preferFull` se conserva por compatibilidad de llamadas pero ya no
     /// autoriza ni fuerza ningún recorte (sin selector A/B).
-    static func resolvedDecision(cg: CGImage, preferFull: Bool) -> ArtworkHybridV12.Decision {
+    static func resolvedDecision(cg: CGImage, preferFull: Bool, shouldCancel: (() -> Bool)? = nil) -> ArtworkHybridV12.Decision {
         _ = preferFull
         if isBackgrounded {
             return ArtworkHybridV12.Decision(useCrop: false, offX: 0, offY: 0, anchorX: 0.5, anchorY: 0.5, zoom: 1, confidence: 0, reason: "background", provisional: true)
         }
-        return ArtworkHybridV12.analyze(cg, targetAspect: 0.75, allowVision: true)
+        return ArtworkHybridV12.analyze(cg, targetAspect: 0.75, allowVision: true, shouldCancel: shouldCancel)
     }
 
     static func resolvedFullBleed(cg: CGImage, preferFull: Bool, debugLog: ((String) -> Void)? = nil) -> Bool {
         let d = resolvedDecision(cg: cg, preferFull: preferFull)
-        debugLog?("smart12 crop=\(d.useCrop) conf=\(String(format: "%.2f", d.confidence)) reason=\(d.reason)\(d.provisional ? " provisional" : "")")
+        debugLog?("smart15 crop=\(d.useCrop) conf=\(String(format: "%.2f", d.confidence)) reason=\(d.reason)\(d.provisional ? " provisional" : "") \(d.stats)")
         return d.useCrop
     }
 
@@ -462,6 +462,54 @@ enum ArtworkComposer {
                 slope[c] = boxBlurRow(raw, radius: max(4, W / 24)).map { max(-1.2, min(1.2, $0)) }
             }
         }
+        // Portada gráfica (fondo de color + letras/figuras que tocan el borde, p. ej. STARBOY):
+        // el destino de la extensión es el COLOR DE FONDO, la moda (histograma 16³) de la portada
+        // completa, no la media de la fila (rojo+blanco = rosa) ni el color de cada columna
+        // (arrastraría las letras hacia arriba). Debe aparecer también en la fila superior.
+        var histogram = [Int](repeating: 0, count: 4096)
+        var sampled = 0
+        var yy = 0
+        while yy < coverH {
+            let rowBase = (coverTopRow + yy) * bpr
+            var xx = 0
+            while xx < W {
+                let o = rowBase + xx * 4
+                let key = (Int(px[o + chIdx[0]]) >> 4) * 256 + (Int(px[o + chIdx[1]]) >> 4) * 16 + (Int(px[o + chIdx[2]]) >> 4)
+                histogram[key] += 1
+                sampled += 1
+                xx += 6
+            }
+            yy += 6
+        }
+        var modeKey = 0, modeCount = 0
+        for k in 0..<4096 where histogram[k] > modeCount { modeCount = histogram[k]; modeKey = k }
+        let bgShare = sampled > 0 ? Float(modeCount) / Float(sampled) : 0
+        var bgColor = [Float](repeating: 0, count: 3)
+        var bgN: Float = 0
+        var topHits = 0
+        yy = 0
+        while yy < coverH {
+            let rowBase = (coverTopRow + yy) * bpr
+            var xx = 0
+            while xx < W {
+                let o = rowBase + xx * 4
+                let key = (Int(px[o + chIdx[0]]) >> 4) * 256 + (Int(px[o + chIdx[1]]) >> 4) * 16 + (Int(px[o + chIdx[2]]) >> 4)
+                if key == modeKey {
+                    for c in 0..<3 { bgColor[c] += Float(px[o + chIdx[c]]) }
+                    bgN += 1
+                }
+                xx += 6
+            }
+            yy += 6
+        }
+        if bgN > 0 { for c in 0..<3 { bgColor[c] /= bgN } }
+        for x in 0..<W {
+            let o = coverTopRow * bpr + x * 4
+            let key = (Int(px[o + chIdx[0]]) >> 4) * 256 + (Int(px[o + chIdx[1]]) >> 4) * 16 + (Int(px[o + chIdx[2]]) >> 4)
+            if key == modeKey { topHits += 1 }
+        }
+        let graphicTop = hasTopDetail && !smoothTop && bgShare >= 0.35 && Float(topHits) / Float(W) >= 0.03
+
         var useSlope = false
         for c in 0..<3 { for x in 0..<W where abs(slope[c][x]) > 0.02 { useSlope = true; break } }
 
@@ -478,6 +526,19 @@ enum ArtworkComposer {
             let t = min(1, max(0, (s - sA) / (sB - sA)))
             let wFar = sstep(Float(d) / max(1, farD))
             let u = Float(d) / Float(max(1, bandTop - 1))
+            if graphicTop {
+                // Disolver en ~12 px al color de fondo; sin far, sin esquinas, sin pendiente.
+                let wBg = sstep(Float(d) / 12)
+                var g = [[Float]](repeating: [Float](repeating: 0, count: W), count: 3)
+                for c in 0..<3 {
+                    let a = levels[k - 1][c], b = levels[k][c]
+                    for x in 0..<W {
+                        let r = a[x] + (b[x] - a[x]) * t
+                        g[c][x] = r + (bgColor[c] - r) * wBg
+                    }
+                }
+                return g
+            }
             let wash = washMax * sstep((u - 0.25) / 0.75)
             let wMean: Float = hasTopDetail ? sstep(Float(d) / 14) : 0
             let slopeOffset: Float = 40 * (1 - exp(-Float(d) / 40)) * (1 - 0.6 * wash)
@@ -538,7 +599,8 @@ enum ArtworkComposer {
             let keep = 1 - dark
             let memRow = bandTop - 1 - d
             for x in 0..<W {
-                let n = noise(x, d)
+                // d == 0 es la fila real de la portada: sin dither (costura idéntica, ±0).
+                let n: Float = d == 0 ? 0 : noise(x, d)
                 let o = memRow * bpr + x * 4
                 for c in 0..<3 {
                     let v = (row[c][x] * keep + n).rounded()
@@ -647,18 +709,18 @@ enum ArtworkVideoMaker {
         } else { dec = nil }
         let resolved = dec?.useCrop ?? fullBleed
         let provisionalDec = dec?.provisional ?? false
-        let tallURL = dir.appendingPathComponent("art-\(hash)_3x4v13\(resolved ? "b" : "a").mp4")
-        let tallJpegURL = dir.appendingPathComponent("art-\(hash)_tall13\(resolved ? "b" : "a").jpg")
+        let tallURL = dir.appendingPathComponent("art-\(hash)_3x4v15\(resolved ? "b" : "a").mp4")
+        let tallJpegURL = dir.appendingPathComponent("art-\(hash)_tall15\(resolved ? "b" : "a").jpg")
         let tallOk = render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: resolved,
                             allowBackground: allowBackground, out: tallURL, jpegOut: tallJpegURL)
         if tallOk {
-            let nvMarker = dir.appendingPathComponent("art-\(hash)_3x4v13a.nv")
+            let nvMarker = dir.appendingPathComponent("art-\(hash)_3x4v15a.nv")
             if !resolved && (bgEntry || ArtworkComposer.isBackgrounded || provisionalDec) {
                 try? Data().write(to: nvMarker) // _a provisional sin Vision: reevaluar al despertar (§44)
             } else {
                 try? FileManager.default.removeItem(at: nvMarker)
                 if resolved {
-                    try? FileManager.default.removeItem(at: dir.appendingPathComponent("art-\(hash)_3x4v13a.mp4"))
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent("art-\(hash)_3x4v15a.mp4"))
                 }
             }
             onTallDone?()

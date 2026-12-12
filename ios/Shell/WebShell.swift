@@ -403,7 +403,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             self?.flushDebugRing(force: true)
             if !hadPendFg { self?.flushPendingMediaCmds() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                self?.flushPendingMediaCmds()
+                guard let self else { return }
+                if !self.pendingLocalEnded && self.pendingLocalError == nil { self.flushPendingMediaCmds() }
             }
         })
         webView = WKWebView(frame: view.bounds, configuration: config)
@@ -431,14 +432,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                     self.pendingLocalEnded = true
                     return
                 }
-                self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(endedFile)))") { [weak self] _, error in
+                self.webView?.evaluateJavaScript("window.__localNativeEnded ? window.__localNativeEnded(\(jsQuote(endedFile))) : (() => { throw new Error('no-handler') })()") { [weak self] _, error in
                     guard let self, error != nil else { return }
                     self.pendingEndedFile = endedFile
                     self.pendingLocalEnded = true
                     for d in [2.0, 6.0, 15.0] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
                             guard let self, self.pendingLocalEnded, self.pendingEndedFile == endedFile else { return }
-                            self.webView?.evaluateJavaScript("window.__localNativeEnded && window.__localNativeEnded(\(jsQuote(endedFile)))") { [weak self] _, e2 in
+                            self.webView?.evaluateJavaScript("window.__localNativeEnded ? window.__localNativeEnded(\(jsQuote(endedFile))) : (() => { throw new Error('no-handler') })()") { [weak self] _, e2 in
                                 if e2 == nil, self?.pendingEndedFile == endedFile { self?.pendingLocalEnded = false; self?.pendingEndedFile = "" }
                             }
                         }
@@ -448,7 +449,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         }
         player.onError = { [weak self] msg, failedFile in
             guard let self else { return }
-            let js = "window.__localNativeError && window.__localNativeError(\(jsQuote(msg)), \(jsQuote(failedFile)))"
+            let js = "window.__localNativeError ? window.__localNativeError(\(jsQuote(msg)), \(jsQuote(failedFile))) : (() => { throw new Error('no-handler') })()"
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 if UIApplication.shared.applicationState != .active, !failedFile.hasPrefix("stream:") {
@@ -461,7 +462,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                     for d in [2.0, 6.0, 15.0] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
                             guard let self, let err = self.pendingLocalError, err.1 == failedFile else { return }
-                            self.webView?.evaluateJavaScript("window.__localNativeError && window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1)))") { [weak self] _, e2 in
+                            self.webView?.evaluateJavaScript("window.__localNativeError ? window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1))) : (() => { throw new Error('no-handler') })()") { [weak self] _, e2 in
                                 if e2 == nil, self?.pendingLocalError?.1 == failedFile { self?.pendingLocalError = nil }
                             }
                         }
@@ -590,8 +591,10 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var shellTokens: [NSObjectProtocol] = []
     private var debugRing: [String] = []
     private let ringLock = NSLock()
+    private var ringSeq = 0
     private func ringAppend(_ line: String) {
         ringLock.lock()
+        ringSeq += 1
         debugRing.append(line)
         if debugRing.count > 300 { debugRing.removeFirst(debugRing.count - 300) }
         ringLock.unlock()
@@ -674,10 +677,10 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private func flushDebugRing(force: Bool) {
         guard UIApplication.shared.applicationState == .active else { return }
         ringLock.lock()
-        let snapCount = debugRing.count
-        let needs = force || snapCount != lastDebugRingCount
+        let snapSeq = ringSeq
+        let needs = force || snapSeq != lastDebugRingCount
         let joined = needs ? debugRing.joined(separator: "\n") : ""
-        if needs { lastDebugRingCount = snapCount }
+        if needs { lastDebugRingCount = snapSeq }
         ringLock.unlock()
         guard needs else { return }
         push(cacheKey: "debugRing", value: joined, force: true)
@@ -705,7 +708,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             webView?.evaluateJavaScript("window.__localNativeError ? window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1))) : (() => { throw new Error('no-handler') })()") { [weak self] _, e2 in
                 guard let self, e2 == nil, self.pendingLocalError?.1 == err.1 else { return }
                 self.pendingLocalError = nil
-                if !wasEnded { dropAdvance() }
+                dropAdvance()
             }
         }
         return true
