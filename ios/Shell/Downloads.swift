@@ -151,6 +151,22 @@ final class DownloadManager {
                         throw error
                     }
                 }
+                if downloadedOut == nil, !cancelCheck(), MusicSources.shared.config.priority != .innertubeOnly,
+                   let fb = MusicSources.shared.resolveFallbackByVideoIdSync(videoId) {
+                    let out = MusSchemeHandler.musDir.appendingPathComponent(base + ".m4a")
+                    let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + ".m4a")
+                    outURL = part
+                    try MusicSources.shared.downloadResolved(fb, to: part, shouldCancel: cancelCheck)
+                    let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                    if partSize > 0 {
+                        if FileManager.default.fileExists(atPath: out.path) {
+                            _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
+                        } else {
+                            try FileManager.default.moveItem(at: part, to: out)
+                        }
+                        downloadedOut = out
+                    }
+                }
                 guard let out = downloadedOut else { throw lastErr ?? NSError(domain: "mus", code: -6, userInfo: [NSLocalizedDescriptionKey: "descarga fallida"]) }
                 // Actualizar el caché de archivos ANTES de avisar done: (FIFO en main garantiza downloadsCache al día).
                 self?.onChanged?()

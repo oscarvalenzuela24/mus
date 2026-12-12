@@ -3190,3 +3190,118 @@ Lo aplicado (todo acotado, sin tocar lo verificado que aguantó):
 
 Pendiente consciente: canal de croma en `quiet-strips` (límite documentado) y
 log `stats` del motor para calibrar con portadas reales.
+
+## §61 — Módulos nuevos sin cablear: LiquidGlassDock + LyricsService (sin compilar aún)
+
+Sobre `7d7c4d5` (§60 compilado). Paquete externo con dos módulos
+independientes, añadidos tal cual a `ios/Shell/` (XcodeGen los recoge por
+glob; deployment iOS 17 y las APIs nuevas van tras `if #available(iOS 26)`):
+
+- **`LiquidGlassDock.swift`**: dock flotante con `.glassEffect()` real en
+  iOS 26 y `.ultraThinMaterial` en 17–25: cápsula de pestañas
+  Inicio/Biblioteca/Descargas + botón circular de Buscar + mini-reproductor
+  flotante con progreso. `LiquidGlassDockHost` se ancla solo al borde
+  inferior (tamaño intrínseco) para no robar gestos al WKWebView y expone
+  `reservedBottomInsetPx` para CSS. **Sin cablear todavía**: espera el
+  cableado en `WebShell` tras recibir los bloques actuales.
+- **`LyricsService.swift`**: cascada LyricsPlus (multi-mirror, palabra/
+  sílaba) → KuGou KRC (XOR+Compression-zlib, palabra) → LRCLIB (línea/plano),
+  JSON unificado (`SyncedLyrics`) con caché en disco `lyr-<clave>.json` en
+  `musDir` (compatible con el filtro de descargas). **Sin cablear todavía**:
+  JS sigue con su pipeline actual (`fetchOneLrc`/`loadLyrics`).
+
+Paquete para el auditor en `~/Descargas/mus-bloques-para-dock-lyrics.md`:
+`viewDidLoad`, `bridgeShim` completo, `didReceive` completo y cableado de
+callbacks de `WebShell.swift`; HTML/CSS de panel y reproductor, `syncTabs`,
+`doSearch` (sin vistas de artista/álbum en el código actual), letras
+(`fetchOneLrc`/`loadLyrics`/`parseLRC`/`showLyrics`/`setActive`/`tickLoop`)
+y los ajustes tal cual viven hoy (filas de `renderDevices` + botones hub;
+no hay pantalla de Ajustes dedicada).
+
+## §62 — Cableado completo: LiquidGlassDock + LyricsService + MusicSources, karaoke y Búsqueda renovada (sin compilar aún)
+
+Sobre §61. Paquete externo verificado contra los bloques reales; solo iOS
+(`window.__musIOS` / `html.ios-dock`), cero cambios al motor de audio,
+Innertube ni al trabajo IPC en segundo plano:
+
+- **`MusicSources.swift`** (nuevo, glob de XcodeGen): config persistente
+  en UserDefaults (prioridad Innertube±fallback/Subsonic primero, instancias
+  Piped/Invidious, credenciales Subsonic con token MD5 por sal y CryptoKit),
+  resolución Navidrome/Subsonic (FLAC/ALAC/AAC nativos) y respaldo
+  Piped/Invidious por videoId. `AudioTechInspector` lee códec/bitrate/
+  muestreo/bits/canales/lossless reales vía AVURLAsset+CoreMedia.
+- **`LyricsService`**: timeout por mirror LyricsPlus 5.5→3.5 s.
+- **`WebShell`**: props del dock (host, servicio, caché de arte, tarea e
+  inset); montaje del dock en `viewDidLoad` **oculto** hasta que JS
+  sincronice; `LyricsService.debugLog`/`MusicSources.debugLog` al anillo y
+  push inicial de `musicSources`; `call(m,a,t)` con timeout opcional (10 s
+  por defecto intactos); métodos `syncDock/fetchLyrics(18s)/getMusicSources/
+  setMusicSources/audioTechInfo`; casos `syncDock/fetchLyrics/
+  setMusicSources`; `audioTech` actualizado en local (inspección async en
+  detached), stream online (ficha Innertube) y Connect (etiqueta del
+  dispositivo), y limpio en `clearMedia`. Helpers `updateDockFromJS`/
+  `loadDockArtwork` (caché NSCache + disco directo para rutas locales).
+- **`index.html` — Dock**: CSS aislado `html.ios-dock` (espaciado inferior
+  `--mus-dock-h`, panel a pantalla completa, sin columna lateral de Inicio);
+  puente JS `syncNativeDock` (firma deduplicada, progreso por bucket,
+  guardas `document.hidden`), `__musDockTab`/`__musDockAction`; enganches en
+  `setPanelOpen`, `setHomeOpen` y `tickLoop` (~1/s con panel/home abierto).
+  Tabs de panel: Inicio cierra panel y abre home; Biblioteca/Descargas
+  re-renderizan su vista; Buscar abre la vista nueva.
+- **Karaoke**: `loadLyrics` consulta primero el agregador nativo (caché
+  `lyr-*.json`), luego `.lrc` local y la cascada LRCLIB actual intacta;
+  respuestas v2 (`{v:2, synced}`) en memoria con la misma clave estricta
+  (incl. id) y fallback dual; `showLyrics` crea spans por palabra (fondo
+  `isBg`, traducción `.l-tr`, badge de nivel/fuente); `setActive` marca
+  done/cur y limpia spans laterales; `tickLoop` suma `updateKaraokeWords` +
+  RAF dedicado (se para en pausa/oculto/home/panel/lite). Las guardas
+  `k !== key` existentes se conservan en todos los awaits.
+- **Búsqueda**: `openSearchView` (input + recientes en chips),
+  `doSearch(q, filter)` compatible con llamadas viejas (caché por término,
+  chips Todo/Canciones/Artistas/Álbumes/Playlists), `renderArtist`
+  (top tracks + álbumes/sencillos dedupados) y `renderAlbum` (pistas
+  enriquecidas con el álbum; contexto como **string** `album.uri` — el
+  objeto del paquete rompía a `playTrackSmart`, corregido), `goBackInPanel`,
+  y casos nuevos en `renderLibView` (`search_home`/`artist`/`album`).
+- **Dispositivos**: ficha «Fuente de audio/Formato real» desde
+  `audioTechInfo`, «Letras activas» desde `karaokeMeta`, selector de fuentes
+  (cicla prioridad) y conectar/desconectar Navidrome/Subsonic, y botón
+  «Recargar letras (karaoke)» con fuerza nativa. Nota: en iOS el `prompt()`
+  de WKWebView sin UIDelegate puede no mostrarse; si no aparece, conectar
+  Subsonic requerirá un campo de texto en la próxima pasada.
+
+## §63 — DJ Offline (doble AVPlayer + crossfade) + fallback de descargas por fuentes
+
+- **`ios/Shell/OfflineDJ.swift`** (nuevo): análisis ligero de descargadas a
+  8 kHz mono con `AVAssetReader` + `vDSP_rmsqv` (~35 ms/canción, máx. 24 en
+  el arranque y el resto en 2º plano); caché `dj-profiles-v1.json` invalidada
+  por tamaño/mtime; perfiles con energía, intro/outro reales y ReplayGain
+  ligero ≤ 1.0; sets por **Flow** (olas de energía), **Fiesta**, **Chill** y
+  **Todo** con regla anti-racha de artista (2-3 recientes). `buildMirrorTrack`
+  lee el sidecar `.dlmeta.json` (título/artista/portada/dur/spid) y cae al
+  nombre de fichero `Artista - Título`.
+- **`LocalPlayer` — motor DJ**: `player` principal intacto (Lock 3:4, espejo,
+  observadores); segundo `AVPlayer` (`djFadeOutPlayer`) con pre-roll 2.2 s
+  antes del trigger y **crossfade de potencia constante** (cos/sin) mientras
+  `player` entra en la pista nueva desde `introStartMs` con su ganancia.
+  `djActive` bloquea `setNextLocal` (Swift gobierna la cola y rellena «olas»
+  al quedar ≤ 2), `play()` externo o un stream detiene el DJ conservando la
+  reproducción, y pausa/reanudar/seek/next/prev cancelan o congelan la mezcla.
+  Estado por `onDJState` → caché `djState` del shim.
+- **`WebShell`**: métodos `djState/startOfflineDJ/updateOfflineDJ/stopOfflineDJ/
+  djNext/djPrev` + casos; `OfflineDJ.debugLog` al anillo.
+- **`Downloads` + `MusicSources`**: si Innertube falla en la descarga y la
+  prioridad no es `innertubeOnly`, respaldo Piped/Invidious
+  (`resolveFallbackByVideoIdSync` + `downloadResolved` con cancelación) a
+  `.m4a` atómico. Sin tocar sonda/cooldowns §52–§60. Queda fuera, como
+  pedía el paquete del auditor, el streaming directo en
+  `resolveBestOnlineAudio` (faltan las 6 líneas de `struct AudioTrack`).
+- **`index.html`**: tarjeta DJ Offline en `renderDownloads()` (vibra Flow/
+  Fiesta/Chill/Todo + cruce 4/6/8/12 s, persistidos en `mus_dj_mode/fade`),
+  píldora flotante «Mezclando → …» fuera de panel/Inicio, interceptación
+  capture de `#next/#prev` registrada antes del `onclick` clásico,
+  `advanceAfterLocalEnded` delega en `djNext` (sin doble salto: el avance
+  nativo ya suprime el `onEnded` a JS), `playLocalFile` sale del DJ,
+  `localSyncTick` sincroniza el estado, y `playDJ()` sin conexión o sin
+  login arranca el DJ Offline si hay ≥ 2 descargadas. Fila «DJ Offline» en
+  Biblioteca bajo la del DJ de Spotify.

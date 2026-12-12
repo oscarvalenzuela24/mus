@@ -23,11 +23,11 @@ if (!window.NativeBridge) {
   var __pending = {}, __seq = 0, __cache = {};
   window.__bridgeReply = function(id, v){ if (__pending[id]) { __pending[id](v); delete __pending[id]; } };
   window.__bridgePush = function(k, v){ __cache[k] = v; };
-  function call(m, a) {
+  function call(m, a, t) {
     return new Promise(function(res) {
       var id = ++__seq; __pending[id] = res;
       window.webkit.messageHandlers.musBridge.postMessage({ id: id, m: m, a: a || [] });
-      setTimeout(function(){ if (__pending[id]) { var fn = __pending[id]; delete __pending[id]; fn(''); } }, 10000);
+      setTimeout(function(){ if (__pending[id]) { var fn = __pending[id]; delete __pending[id]; fn(''); } }, t || 10000);
     });
   }
   /* Base canonica de portada (variable de clausura: las propiedades de un
@@ -86,6 +86,17 @@ if (!window.NativeBridge) {
     prefetchCover: function(u){ call('prefetchCover', [u]); },
     prepareArtwork: function(u){ call('prepareArtwork', [u]); },
     haptic: function(){ call('haptic'); },
+    syncDock: function(j){ call('syncDock', [j || '{}']); },
+    fetchLyrics: function(t, a, al, d, force){ return call('fetchLyrics', [t || '', a || '', al || '', d || 0, force ? 1 : 0], 18000); },
+    getMusicSources: function(){ return __cache.musicSources || '{}'; },
+    setMusicSources: function(j){ return call('setMusicSources', [j || '{}']); },
+    audioTechInfo: function(){ return __cache.audioTech || '{}'; },
+    djState: function(){ return __cache.djState || '{}'; },
+    startOfflineDJ: function(mode, fadeSec){ return call('startOfflineDJ', [mode || 'flow', fadeSec != null ? fadeSec : 6], 20000); },
+    updateOfflineDJ: function(mode, fadeSec){ return call('updateOfflineDJ', [mode || '', fadeSec != null ? fadeSec : -1], 15000); },
+    stopOfflineDJ: function(){ call('stopOfflineDJ', []); },
+    djNext: function(){ call('djNext', []); },
+    djPrev: function(){ call('djPrev', []); },
     lowPower: function(){ return __cache.lowPower === '1'; }
   };
 }
@@ -369,6 +380,16 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private let scheme = MusSchemeHandler()
     private let player = LocalPlayer()
     private let downloader = DownloadManager()
+    private var dockHost: LiquidGlassDockHost?
+    private let lyricsService = LyricsService()
+    private let dockArtCache: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.countLimit = 24
+        return c
+    }()
+    private var dockArtKey: String = ""
+    private var dockArtTask: URLSessionDataTask?
+    private var lastDockInsetPx: Int = -1
     private var authSession: ASWebAuthenticationSession?
     static weak var shared: WKWebViewController?
 
@@ -408,6 +429,37 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             }
         })
         webView = WKWebView(frame: view.bounds, configuration: config)
+        let dock = LiquidGlassDockHost(
+            onSelectTab: { [weak self] tab in
+                self?.webView?.evaluateJavaScript(
+                    "window.__musDockTab && window.__musDockTab(\(jsQuote(tab.rawValue)))",
+                    completionHandler: nil
+                )
+            },
+            onExpandPlayer: { [weak self] in
+                self?.webView?.evaluateJavaScript(
+                    "window.__musDockAction && window.__musDockAction('expand')",
+                    completionHandler: nil
+                )
+            },
+            onPlayPause: { [weak self] in
+                self?.webView?.evaluateJavaScript(
+                    "window.__musDockAction && window.__musDockAction('playPause')",
+                    completionHandler: nil
+                )
+            },
+            onNext: { [weak self] in
+                self?.webView?.evaluateJavaScript(
+                    "window.__musDockAction && window.__musDockAction('next')",
+                    completionHandler: nil
+                )
+            }
+        )
+        dock.state.isVisible = false
+        dock.mount(in: self)
+        dock.hostingController.view.isHidden = true
+        dock.hostingController.view.isUserInteractionEnabled = false
+        self.dockHost = dock
         view.backgroundColor = .black
         webView.isOpaque = false
         webView.backgroundColor = .black
@@ -519,6 +571,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         downloader.onSearchResult = { [weak self] id, json in self?.push(cacheKey: "search:\(id)", value: json) }
         downloader.onChanged = { [weak self] in self?.refreshDownloadsCache(sync: true) } // determinista al terminar descarga (§43)
         Innertube.debugLog = { [weak self] msg in self?.player.onDebug?(msg) }
+        LyricsService.debugLog = { [weak self] msg in self?.player.onDebug?(msg) }
+        MusicSources.debugLog = { [weak self] msg in self?.player.onDebug?(msg) }
+        OfflineDJ.debugLog = { [weak self] msg in self?.player.onDebug?(msg) }
+        player.onDJState = { [weak self] json in
+            self?.push(cacheKey: "djState", value: json)
+        }
+        push(cacheKey: "musicSources", value: MusicSources.shared.publicConfigJSON())
+        push(cacheKey: "djState", value: player.djStateJSON())
         push(cacheKey: "deviceModel", value: UIDevice.current.model)
         if LocalServer.shared.start() { serverOrigin = "http://127.0.0.1:\(LocalServer.port)" }
         refreshDownloadsCache()
@@ -714,6 +774,101 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         return true
     }
 
+    @MainActor
+    private func updateDockFromJS(_ json: String) {
+        guard let dock = dockHost,
+              let data = json.data(using: .utf8),
+              let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+
+        let visible = (d["visible"] as? Bool) ?? false
+        if let rawTab = d["tab"] as? String, let tab = DockTab(rawValue: rawTab) {
+            if dock.state.activeTab != tab { dock.state.activeTab = tab }
+        }
+        let title = d["title"] as? String ?? ""
+        let artist = d["artist"] as? String ?? ""
+        let playing = (d["playing"] as? Bool) ?? false
+        let showMini = ((d["mini"] as? Bool) ?? false) && !title.isEmpty
+        let progress = min(max((d["progress"] as? Double) ?? 0, 0), 1)
+        let cover = d["cover"] as? String ?? ""
+
+        dock.state.isVisible = visible
+        dock.state.showMiniPlayer = showMini
+        dock.state.trackTitle = title
+        dock.state.trackArtist = artist
+        dock.state.isPlaying = playing
+        dock.state.progress = progress
+
+        dock.hostingController.view.isHidden = !visible
+        dock.hostingController.view.isUserInteractionEnabled = visible
+
+        let inset = dock.reservedBottomInsetPx
+        if inset != lastDockInsetPx {
+            lastDockInsetPx = inset
+            webView?.evaluateJavaScript(
+                "document.documentElement.style.setProperty('--mus-dock-h', '\(inset)px')",
+                completionHandler: nil
+            )
+        }
+
+        if showMini {
+            loadDockArtwork(cover)
+        } else if title.isEmpty {
+            dockArtKey = ""
+            dock.state.artwork = nil
+        }
+    }
+
+    @MainActor
+    private func loadDockArtwork(_ raw: String) {
+        guard let dock = dockHost else { return }
+        if raw.isEmpty {
+            dockArtKey = ""
+            dock.state.artwork = nil
+            return
+        }
+        if raw == dockArtKey { return }
+        dockArtKey = raw
+        dockArtTask?.cancel()
+        dockArtTask = nil
+
+        if let cached = dockArtCache.object(forKey: raw as NSString) {
+            dock.state.artwork = cached
+            return
+        }
+
+        // Ruta local (/local/... o musapp://...): lectura directa en disco sin pasar por HTTP
+        if raw.contains("/local/") || raw.hasPrefix("musapp://") {
+            let tail = raw.components(separatedBy: "/local/").last ?? raw.components(separatedBy: "/").last ?? ""
+            let clean = tail.components(separatedBy: "?").first?.removingPercentEncoding ?? tail
+            if let safe = MusSchemeHandler.safeName(clean) {
+                let fileURL = MusSchemeHandler.musDir.appendingPathComponent(safe)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let data = try? Data(contentsOf: fileURL),
+                          let img = UIImage(data: data) else { return }
+                    DispatchQueue.main.async {
+                        guard let self, self.dockArtKey == raw else { return }
+                        self.dockArtCache.setObject(img, forKey: raw as NSString)
+                        self.dockHost?.state.artwork = img
+                    }
+                }
+                return
+            }
+        }
+
+        guard let url = URL(string: raw),
+              let scheme = url.scheme, scheme == "https" || scheme == "http" else { return }
+        let task = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data, let img = UIImage(data: data) else { return }
+            DispatchQueue.main.async {
+                guard let self, self.dockArtKey == raw else { return }
+                self.dockArtCache.setObject(img, forKey: raw as NSString)
+                self.dockHost?.state.artwork = img
+            }
+        }
+        dockArtTask = task
+        task.resume()
+    }
+
     private func flushPendingMediaCmds() {
         let now = Date()
         let fresh = pendingMediaCmds.filter { now.timeIntervalSince($0.1) < cmdTTL($0.0) }
@@ -897,6 +1052,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             player.playOnlineStream(query: s(0), title: s(1), artist: s(2), cover: s(3),
                                      durationMs: n(4), startMs: n(5), token: s(6),
                                      coverBase: s(7).isEmpty ? nil : s(7))
+            let tech = AudioTechInspector.encode(source: "YouTube Music (Innertube)", codec: "AAC", container: "M4A", bitrateKbps: 128, sampleRateHz: 44100, channels: 2, isLossless: false)
+            push(cacheKey: "audioTech", value: tech)
         case "prefetchOnlineStream":
             player.prefetchOnlineStream(query: s(0), coverUrl: s(1), expectedMs: n(2))
         case "deleteDownload":
@@ -916,6 +1073,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 pendingCache.removeValue(forKey: "connectState")
                 webView?.evaluateJavaScript("window.__exitConnectFromNative && window.__exitConnectFromNative()", completionHandler: nil)
                 player.play(fileName: safe, startMs: n(1), durationMs: n(2))
+                let fileURL = MusSchemeHandler.musDir.appendingPathComponent(safe)
+                Task.detached(priority: .utility) { [weak self] in
+                    let tech = await AudioTechInspector.inspectLocalFile(at: fileURL, source: "Descarga local")
+                    await MainActor.run { self?.push(cacheKey: "audioTech", value: tech) }
+                }
             }
         case "setNextLocal":
             player.setNextLocal(file: s(0), repeatTrack: s(1) == "1")
@@ -928,7 +1090,9 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "setMediaInfo":
             player.setMediaInfo(title: s(0), artist: s(1), cover: s(2),
                                 durationMs: n(3), posMs: n(5), playing: n(4) > 0, coverBase: s(7).isEmpty ? nil : s(7))
-        case "clearMedia": player.clearMedia()
+        case "clearMedia":
+            player.clearMedia()
+            push(cacheKey: "audioTech", value: "{}")
         case "setSpotifyAuth":
             player.setSpotifyAuth(token: s(0), expiresAtMs: n(1))
         case "enterConnectMode":
@@ -942,6 +1106,9 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 trackId: s(8), coverBase: s(9).isEmpty ? nil : s(9),
                 localSdkDeviceId: s(10)
             )
+            let devLabel = s(1).isEmpty ? "Spotify Connect" : "Spotify Connect (\(s(1)))"
+            let tech = AudioTechInspector.encode(source: devLabel, codec: "Spotify Stream", container: "Connect", isLossless: false)
+            push(cacheKey: "audioTech", value: tech)
         case "exitConnectMode":
             pendingCache.removeValue(forKey: "connectState")
             player.exitConnectMode(clearCard: n(0) > 0)
@@ -952,6 +1119,42 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "prefetchCover": player.prefetchCover(urlString: s(0))
         case "prepareArtwork": player.prepareArtwork(cover: s(0))
         case "haptic": UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        case "syncDock":
+            updateDockFromJS(s(0))
+        case "fetchLyrics":
+            lyricsService.fetch(
+                id: id,
+                title: s(0),
+                artist: s(1),
+                album: s(2),
+                durationMs: n(3),
+                forceRefresh: n(4) > 0
+            ) { [weak self] reqId, json in
+                self?.reply(id: reqId, value: json)
+            }
+        case "setMusicSources":
+            let saved = MusicSources.shared.updateFromJSON(s(0))
+            push(cacheKey: "musicSources", value: saved)
+            reply(id: id, value: saved)
+        case "startOfflineDJ":
+            let mode = OfflineDJMode(rawValue: s(0)) ?? .flow
+            let fade = n(1)
+            player.startOfflineDJ(mode: mode, crossfadeSec: fade) { [weak self] json in
+                self?.reply(id: id, value: json)
+            }
+        case "updateOfflineDJ":
+            let mode = s(0).isEmpty ? nil : OfflineDJMode(rawValue: s(0))
+            let fadeArg = n(1)
+            let fade: Double? = fadeArg >= 0 ? fadeArg : nil
+            player.updateOfflineDJ(mode: mode, crossfadeSec: fade) { [weak self] json in
+                self?.reply(id: id, value: json)
+            }
+        case "stopOfflineDJ":
+            player.stopOfflineDJMode(keepPlayback: true)
+        case "djNext":
+            player.djNext()
+        case "djPrev":
+            player.djPrev()
         default: break
         }
         _ = id // las respuestas largas vuelven por __bridgePush; reply() se usa si hace falta
