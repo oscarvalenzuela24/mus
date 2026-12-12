@@ -243,7 +243,7 @@ final class LocalPlayer: NSObject {
                 let decA = ArtworkComposer.resolvedDecision(cg: cg, preferFull: pref)
                 val = decA.useCrop
                 provDec = decA.provisional
-                self?.onDebug?("seamdec smart12 crop=\(decA.useCrop) conf=\(String(format: "%.2f", decA.confidence)) reason=\(decA.reason)\(decA.provisional ? " provisional" : "")")
+                self.onDebug?("seamdec smart12 crop=\(decA.useCrop) conf=\(String(format: "%.2f", decA.confidence)) reason=\(decA.reason)\(decA.provisional ? " provisional" : "")")
             } else { val = pref }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
