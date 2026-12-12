@@ -18,7 +18,7 @@ final class LocalPlayer: NSObject {
     var onMediaCommand: ((String) -> Void)?
     var onLocalState: ((String) -> Void)?
     var onDebug: ((String) -> Void)?
-    var onStreamAudioTech: ((AudioTrack) -> Void)?
+    var onStreamAudioTech: ((Innertube.AudioTrack) -> Void)?
     var onEnded: ((String) -> Void)?
     var onError: ((String, String) -> Void)?
     var onTallReady: ((String) -> Void)?
