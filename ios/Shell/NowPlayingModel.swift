@@ -105,7 +105,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
             duration: .finite(max(0, durationSec)),
             artwork: Artwork(id: hasTallStatic ? "\(artID)-ts" : artID) { _ in
                 if hasTallStatic, let tj {
-                    let tallKey = "\(artID)|tallstatic|\(fileSig(tj))" as NSString
+                    let tallKey = "\(artID)|tallstatic|\(Self.fileSig(tj))" as NSString
                     if let hit = Self.previewCache.object(forKey: tallKey) {
                         return try ArtworkRepresentation(data: hit as Data)
                     }
