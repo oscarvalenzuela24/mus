@@ -128,14 +128,17 @@ enum ArtworkComposer {
     /// ventana conjunta conserva caras/texto/objetos (ArtworkHybridV12).
     /// `preferFull` se conserva por compatibilidad de llamadas pero ya no
     /// autoriza ni fuerza ningún recorte (sin selector A/B).
-    static func resolvedFullBleed(cg: CGImage, preferFull: Bool, debugLog: ((String) -> Void)? = nil) -> Bool {
+    static func resolvedDecision(cg: CGImage, preferFull: Bool) -> ArtworkHybridV12.Decision {
         _ = preferFull
         if isBackgrounded {
-            debugLog?("smart12 ambient crop=false reason=background")
-            return false
+            return ArtworkHybridV12.Decision(useCrop: false, offX: 0, offY: 0, anchorX: 0.5, anchorY: 0.5, zoom: 1, confidence: 0, reason: "background", provisional: true)
         }
-        let d = ArtworkHybridV12.analyze(cg, targetAspect: 0.75, allowVision: true)
-        debugLog?("smart12 crop=\(d.useCrop) conf=\(String(format: "%.2f", d.confidence)) reason=\(d.reason)")
+        return ArtworkHybridV12.analyze(cg, targetAspect: 0.75, allowVision: true)
+    }
+
+    static func resolvedFullBleed(cg: CGImage, preferFull: Bool, debugLog: ((String) -> Void)? = nil) -> Bool {
+        let d = resolvedDecision(cg: cg, preferFull: preferFull)
+        debugLog?("smart12 crop=\(d.useCrop) conf=\(String(format: "%.2f", d.confidence)) reason=\(d.reason)\(d.provisional ? " provisional" : "")")
         return d.useCrop
     }
 
@@ -437,7 +440,31 @@ enum ArtworkComposer {
         }
 
         func sstep(_ v: Float) -> Float { let u = min(1, max(0, v)); return u * u * (3 - 2 * u) }
-        let growth: Float = hasTopDetail ? 2.4 : 1.3       // σ del blur por px de distancia
+
+        // Clasificación del borde superior → tratamiento:
+        //  · plano/rampa (poco detalle): continúa el degradado (pendiente vertical de las filas
+        //    superiores, suavizada y con decaimiento) en vez de congelar el color;
+        //  · textura fina: el blur crece rápido (el grano no se vuelve barro ni columnas);
+        //  · alto contraste (letras, pelo, líneas): se disuelve en pocos píxeles al color medio
+        //    local, sin estirar el trazo.
+        let smoothTop = topDetail < 5.0 && topEdgeFrac < 0.01
+        var slope = [[Float]](repeating: [Float](repeating: 0, count: W), count: 3)
+        if smoothTop, coverH >= 12 {
+            for c in 0..<3 {
+                var raw = [Float](repeating: 0, count: W)
+                for x in 0..<W {
+                    var a: Float = 0, b: Float = 0
+                    for r in 0..<3 { a += Float(px[(coverTopRow + r) * bpr + x * 4 + chIdx[c]]) }
+                    for r in 8..<11 { b += Float(px[(coverTopRow + r) * bpr + x * 4 + chIdx[c]]) }
+                    raw[x] = ((a - b) / 3) / 8            // niveles por píxel hacia fuera
+                }
+                slope[c] = boxBlurRow(raw, radius: max(4, W / 24)).map { max(-1.2, min(1.2, $0)) }
+            }
+        }
+        var useSlope = false
+        for c in 0..<3 { for x in 0..<W where abs(slope[c][x]) > 0.02 { useSlope = true; break } }
+
+        let growth: Float = hasTopDetail ? 3.2 : 1.3       // σ del blur por px de distancia
         let farD = Float(min(bandTop, hasTopDetail ? 90 : 150))
         let washMax: Float = hasTopDetail ? 0.55 : 0.30
 
@@ -451,13 +478,18 @@ enum ArtworkComposer {
             let wFar = sstep(Float(d) / max(1, farD))
             let u = Float(d) / Float(max(1, bandTop - 1))
             let wash = washMax * sstep((u - 0.25) / 0.75)
+            let wMean: Float = hasTopDetail ? sstep(Float(d) / 14) : 0
+            let slopeOffset: Float = 40 * (1 - exp(-Float(d) / 40)) * (1 - 0.6 * wash)
             var out = [[Float]](repeating: [Float](repeating: 0, count: W), count: 3)
             for c in 0..<3 {
-                let a = levels[k - 1][c], b = levels[k][c], f = far[c]
+                let a = levels[k - 1][c], b = levels[k][c], f = far[c], m = levels[5][c]
                 for x in 0..<W {
-                    let row = a[x] + (b[x] - a[x]) * t
+                    var row = a[x] + (b[x] - a[x]) * t
+                    if wMean > 0 { row += (m[x] - row) * wMean }
                     let base = row + (f[x] - row) * wFar
-                    out[c][x] = base + (corner[c] - base) * wash
+                    var v = base + (corner[c] - base) * wash
+                    if useSlope { v += slope[c][x] * slopeOffset }
+                    out[c][x] = v
                 }
             }
             return out
@@ -608,17 +640,19 @@ enum ArtworkVideoMaker {
         let bgEntry = ArtworkComposer.isBackgrounded
         if bgEntry && !allowBackground { return }
         // El nombre lo decide la imagen QUE SE GENERA (resuelta), no la preferencia del llamador.
-        let resolved: Bool
+        let dec: ArtworkHybridV12.Decision?
         if let cg0 = ArtworkComposer.normalizedForDecision(image) {
-            resolved = ArtworkComposer.resolvedFullBleed(cg: cg0, preferFull: fullBleed)
-        } else { resolved = fullBleed }
+            dec = ArtworkComposer.resolvedDecision(cg: cg0, preferFull: fullBleed)
+        } else { dec = nil }
+        let resolved = dec?.useCrop ?? fullBleed
+        let provisionalDec = dec?.provisional ?? false
         let tallURL = dir.appendingPathComponent("art-\(hash)_3x4v13\(resolved ? "b" : "a").mp4")
         let tallJpegURL = dir.appendingPathComponent("art-\(hash)_tall13\(resolved ? "b" : "a").jpg")
         let tallOk = render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: resolved,
                             allowBackground: allowBackground, out: tallURL, jpegOut: tallJpegURL)
         if tallOk {
             let nvMarker = dir.appendingPathComponent("art-\(hash)_3x4v13a.nv")
-            if !resolved && (bgEntry || ArtworkComposer.isBackgrounded) {
+            if !resolved && (bgEntry || ArtworkComposer.isBackgrounded || provisionalDec) {
                 try? Data().write(to: nvMarker) // _a provisional sin Vision: reevaluar al despertar (§44)
             } else {
                 try? FileManager.default.removeItem(at: nvMarker)

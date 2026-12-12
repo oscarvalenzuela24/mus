@@ -2901,3 +2901,72 @@ Verificación en dispositivo (§53): streaming <3 s con `stream-ok
 VISIONOS-101 direct` (o 6/TVHTML5) + `stream-ready … mime=audio/mp4`;
 descarga de playlist con progreso visible y cabecera por playlist en orden;
 si algo rechaza, `stream-probe-fail`/`yt-playability`/`dl-err` dicen el HTTP.
+
+## §54 — Smart Crop v13c + auditoría de descargas: la tarea de fondo ya no cancela al bloquear
+
+Sobre `fbd5beb` (§53). **Sin compilar** (orden del usuario: compilar tras los
+siguientes fixes). Incluye v13c (motor con detector de trazos finos, camino
+`quiet-strips` sin Vision, `DecisionStore` persistente, alfa aplanado sobre
+color medio; composición con borde superior clasificado: rampa extrapolada,
+textura con blur rápido, alto contraste disuelto en ~14 px) integrada igual
+que v13b, más el manejo de `decision.provisional`: `resolvedDecision` expone
+la provisionalidad y `makeClips` escribe la marca `.nv` también en ese caso
+(la maquinaria §44 la re-evalúa al despertar; nunca se congela una ambiental
+provisional como final). El snippet de Now Playing de la guía no se aplicó:
+el nuestro ya cumple (animID estable por hash+variante, preview y clip de la
+misma composición, `artworkID` por hash); y no se quita el mp4 (la doc no
+confirma paridad 3:4 sin vídeo).
+
+**Auditoría de «no se guardan las descargas»** (código leído de punta a punta;
+sin volcado del iPhone, orden por evidencia):
+
+1. **La tarea de fondo mataba la descarga al bloquear**: el handler de
+   expiración de `beginBackgroundTask` llamaba a `cancelDownload(id:)`. Con la
+   pantalla bloqueada cada tramo es corto; una playlist moría en el primer
+   track lento (y la red de recuperación JS la daba por fallida). Ahora el
+   handler **renueva** (pide otro tramo y termina el anterior) en vez de
+   cancelar; la cancelación solo llega por `ytCancel` explícito o por los
+   deadlines internos (600 s por fichero).
+2. **Stall de 30 s por track si se perdía el reply de `saveFile`**: el shim
+   `call()` resolvía a los 30 s; con el trabajo WebContent suspendido el
+   `evaluateJavaScript` de respuesta se pierde y cada `storeDlMeta`/
+   `saveCoverForTrack` esperaba el timeout entero. Timeout del shim a 10 s.
+3. **`known[]` vacío en frío**: `listDownloads()` solo leía la caché JS; si el
+   primer escaneo aún no había llegado, la playlist se re-descargaba entera.
+   El shim ahora dispara el refresco nativo al leer.
+4. **Desalineo de sanitizado**: JS cortaba a 110 caracteres y Swift a 120 →
+   `known[]`/recuperación por disco fallaban en títulos largos (re-descarga
+   perpetua). JS alineado a 120.
+5. **Deadline de espera JS corto**: 240 s por candidato frente a cadenas
+   resolve+sonda+descarga de §52/§53 → subido a 420 s (la recuperación por
+   disco al timeout se conserva).
+
+Descartado tras leer el código: `push()` **sí** cachea siempre `dl:`/`search:`
+y los replaya al volver (no hay pérdida al bloquear); `LocalServer` sirve
+`.dlmeta.json` sin whitelist de extensión; la tolerancia de duración ya está
+alineada (35 s descarga / 30 s resolución); `Innertube.download` maneja
+200-sin-rango, 416 y tamaños correctamente.
+
+Pendiente: compilar (§54 completo) cuando el usuario lo ordene; en dispositivo,
+descargar una playlist **con la pantalla bloqueada** y confirmar en
+`debugRing` las líneas `dl-ok` por tema.
+
+## §55 — Auditoría pre-compilación (§54): sello de la renovación de fondo y throttle de escaneo
+
+Revisión completa de los diffs §49–§54 antes de compilar, sin tocar calidad:
+
+- **Bug real cazado**: la renovación de la tarea de fondo (§54) podía crear una
+  tarea nueva **huérfana** si la expiración llegaba justo tras terminar la
+  operación (nadie la cerraba). `BGBox` gana marca `done` (lock): el handler
+  de expiración no renueva si la operación ya acabó, y el `defer` la marca
+  antes de cerrar. Handler y cierre van serializados en main.
+- **Optimización segura**: el shim `listDownloads` dispara un escaneo del
+  directorio en cada llamada JS (renderizados frecuentes); throttle de 5 s en
+  el shim (la lectura sigue devolviendo la caché al instante).
+- **Verificado sin cambios**: símbolos externos del motor v13c intactos
+  (`analyze`, `Decision`, `trimmedContent`, `revision`); la extracción
+  `checkPlayerTick` + timer de reloj real + KVO en `init` quedó limpia;
+  `claimAudioSession` no actualiza `lastClaimAt` al fallar y loguea el error;
+  los callers de `Innertube.search/resolveAudio` siguen compatibles por los
+  parámetros con valor por defecto; `storeDlMeta` async no rechaza nunca
+  (los llamantes sin await son inofensivos).

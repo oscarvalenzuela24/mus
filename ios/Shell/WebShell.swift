@@ -27,7 +27,7 @@ if (!window.NativeBridge) {
     return new Promise(function(res) {
       var id = ++__seq; __pending[id] = res;
       window.webkit.messageHandlers.musBridge.postMessage({ id: id, m: m, a: a || [] });
-      setTimeout(function(){ if (__pending[id]) { var fn = __pending[id]; delete __pending[id]; fn(''); } }, 30000);
+      setTimeout(function(){ if (__pending[id]) { var fn = __pending[id]; delete __pending[id]; fn(''); } }, 10000);
     });
   }
   /* Base canonica de portada (variable de clausura: las propiedades de un
@@ -48,7 +48,7 @@ if (!window.NativeBridge) {
     showKeyboard: function(){ call('showKeyboard'); return false; },
     hideKeyboard: function(){ call('hideKeyboard'); },
     openExternal: function(u){ call('openExternal', [u]); },
-    listDownloads: function(){ return __cache.downloads || '[]'; },
+    listDownloads: function(){ var nw = Date.now(); if (!window.__listDlAt || nw - window.__listDlAt > 5000) { window.__listDlAt = nw; call('listDownloads'); } return __cache.downloads || '[]'; },
     saveFile: function(f, b){ return call('saveFile', [f, b]); }, // Promise<"1"|"">: resultado real (§43)
     ytSearchAsync: function(q){ var id = ++__seq; call('ytSearchAsync', [q, id]); return id; },
     ytSearchResult: function(id){ return __cache['search:' + id] || ''; },

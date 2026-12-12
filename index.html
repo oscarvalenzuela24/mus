@@ -3925,7 +3925,7 @@ async function hydrateDlMeta(){
 function sanitizeFileBase(s){
   var out = String(s || 'cancion').replace(/[/\\:*?"<>|]/g, '-').replace(/\s+/g, ' ').trim();
   out = out.replace(/^[\s.]+|[\s.]+$/g, ''); // safeName rechaza puntos iniciales (§45)
-  return out ? out.slice(0, 110) : 'track';
+  return out ? out.slice(0, 120) : 'track';
 }
 async function resolveVideoIds(track){
   /* Query: artista PRINCIPAL + título (antes: todos los artistas, título primero,
@@ -4067,7 +4067,7 @@ async function downloadAudioFor(tracks, groupName){
       var doneName = '', lastSt = '';
       for (var vi = 0; vi < vids.length && !doneName; vi++) {
         var id = NativeBridge.ytDownload(vids[vi], base, t.duration_ms || 0);
-        var deadline = Date.now() + 240000, st = '';
+        var deadline = Date.now() + 420000, st = '';
         while (Date.now() < deadline) {
           await new Promise(function(res){ setTimeout(res, 800); });
           try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
@@ -5003,7 +5003,7 @@ async function playYouTubeInstead(track, learn){
     var doneName = '', lastSt = '';
     for (var vi = 0; vi < vids.length && !doneName; vi++) {
       var id = NativeBridge.ytDownload(vids[vi], base, track.duration_ms || 0);
-      var deadline = Date.now() + 240000, st = '';
+      var deadline = Date.now() + 420000, st = '';
       while (Date.now() < deadline) {
         await new Promise(function(r){ setTimeout(r, 800); });
         try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }

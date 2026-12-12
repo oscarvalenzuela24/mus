@@ -79,7 +79,10 @@ final class DownloadManager {
 
     private final class BGBox {
         private var id: UIBackgroundTaskIdentifier = .invalid
+        private var done = false
         private let lock = NSLock()
+        func markDone() { lock.lock(); done = true; lock.unlock() }
+        var isDone: Bool { lock.lock(); defer { lock.unlock() }; return done }
         func set(_ v: UIBackgroundTaskIdentifier) { lock.lock(); id = v; lock.unlock() }
         func take() -> UIBackgroundTaskIdentifier { lock.lock(); defer { lock.unlock() }; let v = id; id = .invalid; return v }
     }
@@ -87,14 +90,23 @@ final class DownloadManager {
     func download(videoId: String, baseName: String, id: Int, expectedMs: Double = 0) {
         // El handler de expiracion DEBE terminar la tarea: si no, iOS mata la app.
         let box = BGBox()
-        box.set(UIApplication.shared.beginBackgroundTask(withName: "mus-download-\(id)") { [weak self, box] in
-            self?.cancelDownload(id: id)
-            let t = box.take(); if t != .invalid { UIApplication.shared.endBackgroundTask(t) }
-        })
+        var expHandler: (() -> Void)?
+        expHandler = { [box] in
+            guard !box.isDone else { return }
+            // Renovar en vez de cancelar: pedir otro tramo y seguir descargando.
+            // Con la pantalla bloqueada cada tramo es corto; cancelar aqui mataba
+            // las playlists enteras al bloquear el iPhone (§54).
+            let old = box.take()
+            let nt = UIApplication.shared.beginBackgroundTask(withName: "mus-download-\(id)") { expHandler?() }
+            box.set(nt)
+            if old != .invalid { UIApplication.shared.endBackgroundTask(old) }
+        }
+        box.set(UIApplication.shared.beginBackgroundTask(withName: "mus-download-\(id)", expirationHandler: { expHandler?() }))
         let cancelGen = beginDownload(id: id)
         let base = sanitize(baseName)
         downloadQueue.addOperation { [weak self] in
             defer {
+                box.markDone()
                 self?.clearCancelled(id: id, gen: cancelGen)
                 DispatchQueue.main.async {
                     let t = box.take(); if t != .invalid { UIApplication.shared.endBackgroundTask(t) }

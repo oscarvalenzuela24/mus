@@ -1,6 +1,6 @@
 // ArtworkHybridV12.swift
 // Deterministic, content-aware 3:4 artwork analysis for mus iOS.
-// REVISIÓN 13b (drop-in): mismo API que v12 (`analyze`, `Decision`), el enum conserva el
+// REVISIÓN 13c (drop-in): mismo API que v12 (`analyze`, `Decision`), el enum conserva el
 // nombre para no tocar ningún call site. Cambios: ver SMART-CROP-V13.md.
 // Requires iOS 17+ (Vision, CoreGraphics, CoreVideo).
 
@@ -25,6 +25,9 @@ enum ArtworkHybridV12 {
         let reason: String
         let topSafeFadeFrac: CGFloat
         let hasTopTextOrFace: Bool
+        /// true = decisión tomada sin análisis completo (térmica/ahorro): NO persistir como final
+        /// (p. ej. no escribir un clip «a» con nombre permanente).
+        let provisional: Bool
 
         init(
             useCrop: Bool,
@@ -36,7 +39,8 @@ enum ArtworkHybridV12 {
             confidence: Float,
             reason: String,
             topSafeFadeFrac: CGFloat = 0.32,
-            hasTopTextOrFace: Bool = false
+            hasTopTextOrFace: Bool = false,
+            provisional: Bool = false
         ) {
             self.useCrop = useCrop
             self.offX = offX
@@ -48,6 +52,7 @@ enum ArtworkHybridV12 {
             self.reason = reason
             self.topSafeFadeFrac = topSafeFadeFrac
             self.hasTopTextOrFace = hasTopTextOrFace
+            self.provisional = provisional
         }
     }
 
@@ -120,6 +125,102 @@ enum ArtworkHybridV12 {
         init(_ value: Decision) { self.value = value }
     }
 
+
+    /// Decisiones finales persistidas en Caches (JSON, máx. 600): misma portada + misma
+    /// versión de algoritmo = misma decisión entre sesiones, sin repetir Vision.
+    /// Las decisiones provisionales y los fallos transitorios nunca se guardan.
+    private final class DecisionStore: @unchecked Sendable {
+        static let shared = DecisionStore()
+
+        private struct Stored: Codable {
+            var useCrop: Bool
+            var offX: Double
+            var offY: Double
+            var anchorX: Double
+            var anchorY: Double
+            var zoom: Double
+            var confidence: Float
+            var reason: String
+            var topSafeFadeFrac: Double
+            var hasTopTextOrFace: Bool
+
+            init(_ d: Decision) {
+                useCrop = d.useCrop
+                offX = Double(d.offX); offY = Double(d.offY)
+                anchorX = Double(d.anchorX); anchorY = Double(d.anchorY)
+                zoom = Double(d.zoom)
+                confidence = d.confidence
+                reason = d.reason
+                topSafeFadeFrac = Double(d.topSafeFadeFrac)
+                hasTopTextOrFace = d.hasTopTextOrFace
+            }
+
+            var decision: Decision {
+                Decision(
+                    useCrop: useCrop,
+                    offX: CGFloat(offX), offY: CGFloat(offY),
+                    anchorX: CGFloat(anchorX), anchorY: CGFloat(anchorY),
+                    zoom: CGFloat(zoom), confidence: confidence, reason: reason,
+                    topSafeFadeFrac: CGFloat(topSafeFadeFrac),
+                    hasTopTextOrFace: hasTopTextOrFace
+                )
+            }
+        }
+
+        private struct Payload: Codable {
+            var table: [String: Stored]
+            var order: [String]
+        }
+
+        private let lock = NSLock()
+        private let queue = DispatchQueue(label: "mus.artwork.decisions", qos: .utility)
+        private var table: [String: Stored] = [:]
+        private var order: [String] = []
+        private var saveScheduled = false
+        private let url: URL?
+
+        private init() {
+            let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            url = base?.appendingPathComponent("artwork-decisions-v\(ArtworkHybridV12.revision).json")
+            if let url = url,
+               let data = try? Data(contentsOf: url),
+               let payload = try? JSONDecoder().decode(Payload.self, from: data) {
+                table = payload.table
+                order = payload.order
+            }
+        }
+
+        func get(_ key: String) -> Decision? {
+            lock.lock(); defer { lock.unlock() }
+            return table[key]?.decision
+        }
+
+        func set(_ key: String, _ decision: Decision) {
+            lock.lock()
+            if table[key] == nil { order.append(key) }
+            table[key] = Stored(decision)
+            while order.count > 600 {
+                let oldest = order.removeFirst()
+                table[oldest] = nil
+            }
+            let schedule = !saveScheduled
+            saveScheduled = true
+            lock.unlock()
+            if schedule {
+                queue.asyncAfter(deadline: .now() + 2) { [self] in flush() }
+            }
+        }
+
+        private func flush() {
+            lock.lock()
+            let payload = Payload(table: table, order: order)
+            saveScheduled = false
+            lock.unlock()
+            guard let url = url, let data = try? JSONEncoder().encode(payload) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
     // NSCache es thread-safe; no hace falta lock propio.
     private static let decisionCache: NSCache<NSString, DecisionBox> = {
         let cache = NSCache<NSString, DecisionBox>()
@@ -140,7 +241,9 @@ enum ArtworkHybridV12 {
     /// contenido junto a la barra difiere claramente de ella. Una portada minimalista
     /// (fondo negro con texto) no cumple estas condiciones y se devuelve intacta.
     /// Debe aplicarse en el mismo punto para decisión y composición (ver `normalized`).
-    static func trimmedContent(_ image: CGImage) -> CGImage {
+    static func trimmedContent(_ original: CGImage) -> CGImage {
+        // Alfa: se compone sobre el color medio de los píxeles opacos (nunca sobre negro).
+        let image = flattenedOnMeanColor(original)
         let w = image.width, h = image.height
         guard w >= 96, h >= 96 else { return image }
         let rw = min(w, 256), rh = min(h, 256)
@@ -217,6 +320,45 @@ enum ArtworkHybridV12 {
             guard newW >= 64 else { return image }
             return image.cropping(to: CGRect(x: l, y: 0, width: newW, height: h)) ?? image
         }
+    }
+
+
+    /// Portadas con transparencia (PNG) se aplanan sobre el color medio de sus píxeles
+    /// opacos: así ni el análisis ni la extensión ven un halo negro.
+    private static func flattenedOnMeanColor(_ image: CGImage) -> CGImage {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast: return image
+        default: break
+        }
+        let w = image.width, h = image.height
+        guard w >= 8, h >= 8,
+              let probe = makeRaster(image, width: min(w, 64), height: min(h, 64)) else { return image }
+        var sr: Float = 0, sg: Float = 0, sb: Float = 0, n: Float = 0
+        var minAlpha: UInt8 = 255
+        for i in 0..<(probe.width * probe.height) {
+            let a = probe.rgba[i * 4 + 3]
+            minAlpha = min(minAlpha, a)
+            if a >= 230 {
+                let af = Float(a) / 255
+                sr += min(1, Float(probe.rgba[i * 4]) / 255 / af)
+                sg += min(1, Float(probe.rgba[i * 4 + 1]) / 255 / af)
+                sb += min(1, Float(probe.rgba[i * 4 + 2]) / 255 / af)
+                n += 1
+            }
+        }
+        guard minAlpha < 250 else { return image }
+        let mr = n > 0 ? CGFloat(sr / n) : 0.5
+        let mg = n > 0 ? CGFloat(sg / n) : 0.5
+        let mb = n > 0 ? CGFloat(sb / n) : 0.5
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: cs,
+            bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return image }
+        ctx.setFillColor(red: mr, green: mg, blue: mb, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? image
     }
 
     // MARK: - Analysis
@@ -301,8 +443,13 @@ enum ArtworkHybridV12 {
         if let cached = decisionCache.object(forKey: cacheKey as NSString) {
             return cached.value
         }
+        if let persisted = DecisionStore.shared.get(cacheKey) {
+            decisionCache.setObject(DecisionBox(persisted), forKey: cacheKey as NSString, cost: 128)
+            return persisted
+        }
         func store(_ d: Decision) -> Decision {
             decisionCache.setObject(DecisionBox(d), forKey: cacheKey as NSString, cost: 128)
+            DecisionStore.shared.set(cacheKey, d)
             return d
         }
 
@@ -315,6 +462,41 @@ enum ArtworkHybridV12 {
                 anchorX: 0.5, anchorY: 0.5, zoom: 1,
                 confidence: 1, reason: "framed-cover"
             ))
+        }
+
+        // Análisis barato a 384 px (sin Vision): estructura fina de alto contraste y contraste
+        // local. Sirve para (a) camino rápido, (b) veto de líneas de corte, (c) detectar texto
+        // estilizado que Vision no etiqueta.
+        let structure = StructureMap.make(image)
+        if let s = structure {
+            let x0f = Float(slackX) * 0.5 / Float(mapWidth)
+            let y0f = Float(slackY) * 0.5 / Float(mapHeight)
+            // Franjas que se tirarían + guarda del 3 % hacia dentro: sin trazos finos y con
+            // contraste local casi nulo (cielo, degradado, fondo liso) = nada que proteger.
+            if s.isQuiet(
+                x0: x0f, x1: x0f + Float(winWidth) / Float(mapWidth),
+                y0: y0f, y1: y0f + Float(winHeight) / Float(mapHeight),
+                guardX: slackX > 0 ? 0.03 : 0, guardY: slackY > 0 ? 0.03 : 0
+            ) {
+                return store(Decision(
+                    useCrop: true,
+                    offX: CGFloat(slackX) * 0.5 / CGFloat(mapWidth) * sourceWidth,
+                    offY: CGFloat(slackY) * 0.5 / CGFloat(mapHeight) * sourceHeight,
+                    anchorX: 0.5, anchorY: 0.5, zoom: 1,
+                    confidence: 1, reason: "quiet-strips"
+                ))
+            }
+        }
+
+        // Sin decisión previa y con térmica seria/ahorro de energía: ambiental provisional,
+        // sin Vision y sin guardarla (la próxima reproducción en frío la decide bien).
+        let process = ProcessInfo.processInfo
+        if process.thermalState == .serious || process.thermalState == .critical || process.isLowPowerModeEnabled {
+            return Decision(
+                useCrop: false, offX: centered.offX, offY: centered.offY,
+                anchorX: 0.5, anchorY: 0.5, zoom: 1,
+                confidence: 0, reason: "thermal-provisional", provisional: true
+            )
         }
 
         // Vision corre sin lock (una descarga en background ya no bloquea la pista actual).
@@ -358,6 +540,7 @@ enum ArtworkHybridV12 {
         )
         let baseImportance = buildImportanceMap(raster, saliency: vision.saliency)
         var regions = vision.regions
+        let guardVeto = structure?.guardVetoes(mapWidth: mapWidth, mapHeight: mapHeight)
 
         func rejected(_ reason: String, _ regs: [Region]) -> Decision {
             // Margen superior libre de regiones críticas (coordenadas Vision: y=1 arriba).
@@ -392,7 +575,7 @@ enum ArtworkHybridV12 {
             var map = baseImportance
             addRegionPriors(regions, to: &map, width: mapWidth, height: mapHeight)
             map = smooth(map, width: mapWidth, height: mapHeight)
-            guard let outcome = searchWindow(map, regions: regions, visionConfidence: vision.confidence, grid: grid) else {
+            guard let outcome = searchWindow(map, regions: regions, visionConfidence: vision.confidence, guardVeto: guardVeto, grid: grid) else {
                 return rejected("no-window", regions)
             }
             guard outcome.accepted else { return rejected(outcome.reason, regions) }
@@ -445,6 +628,7 @@ enum ArtworkHybridV12 {
         let coverage: Float
         let critical: Float
         let sliced: Int
+        let vetoed: Bool
     }
 
     private struct SearchOutcome {
@@ -457,6 +641,7 @@ enum ArtworkHybridV12 {
         _ importance: [Float],
         regions allRegions: [Region],
         visionConfidence: Float,
+        guardVeto: (x: [Bool], y: [Bool])?,
         grid: Grid
     ) -> SearchOutcome? {
         let mapWidth = grid.mapWidth, mapHeight = grid.mapHeight
@@ -565,13 +750,25 @@ enum ArtworkHybridV12 {
                 let centerPenalty = min(1, dx * dx + dy * dy)
                 let regionLoss = 1 - weightedCoverage
                 let hardMissPenalty: Float = hardMiss ? 10 : 0
+                // Veto por estructura fina (texto/trazos sin etiquetar) en la línea de corte.
+                var vetoed = false
+                if let gv = guardVeto {
+                    if slackX > 0 {
+                        if x > 0, gv.x[x] { vetoed = true }
+                        if x + winWidth < mapWidth, gv.x[x + winWidth] { vetoed = true }
+                    }
+                    if slackY > 0 {
+                        if y > 0, gv.y[y] { vetoed = true }
+                        if y + winHeight < mapHeight, gv.y[y + winHeight] { vetoed = true }
+                    }
+                }
                 let score = 0.56 * loss + 0.24 * regionLoss + 0.05 * edge +
                     0.02 * centerPenalty + 0.08 * subjectCenter + 0.05 * marginPenalty +
-                    hardMissPenalty + 3.0 * Float(sliced)
+                    hardMissPenalty + 3.0 * Float(sliced) + (vetoed ? 4 : 0)
 
                 if best == nil || score < best!.score {
                     best = Candidate(x: x, y: y, score: score, loss: loss,
-                                     coverage: weightedCoverage, critical: worstCritical, sliced: sliced)
+                                     coverage: weightedCoverage, critical: worstCritical, sliced: sliced, vetoed: vetoed)
                 }
             }
         }
@@ -591,8 +788,8 @@ enum ArtworkHybridV12 {
         let accepted = chosen.loss <= lossLimit &&
             chosen.coverage >= 0.91 &&
             (!hasCriticalRegion || chosen.critical >= 0.92) &&
-            chosen.sliced == 0
-        let reason = chosen.sliced > 0 ? "text-sliced" :
+            chosen.sliced == 0 && !chosen.vetoed
+        let reason = chosen.vetoed ? "thin-detail-cut" : chosen.sliced > 0 ? "text-sliced" :
             chosen.loss > lossLimit ? "saliency-loss" :
             chosen.coverage < 0.91 ? "region-retention" : "critical-region-cut"
         return SearchOutcome(chosen: chosen, accepted: accepted, reason: reason)
@@ -729,6 +926,175 @@ enum ArtworkHybridV12 {
             }
         }
         return found
+    }
+
+
+    // MARK: - Estructura fina (lo que Vision no etiqueta)
+
+    /// Mapa a 384 px de estructura fina de alto contraste (top-hat/black-hat con ventana del
+    /// 2.6 % del lado corto: trazos de texto, líneas, logos finos, outlines) y de contraste
+    /// local (rango 5×5). Calibrado en pruebas sintéticas (texto fino cruzando el corte sobre
+    /// fotos/texturas/fondos lisos): recall ≈ 0.82 con ≈ 0.04 de falsos vetos. Es una red de
+    /// seguridad ADICIONAL al OCR/caras, no un sustituto.
+    private struct StructureMap {
+        let width: Int
+        let height: Int
+        let thin: [Float]
+        let range: [Float]
+
+        static func make(_ image: CGImage) -> StructureMap? {
+            let longSide = 384
+            let aspect = CGFloat(image.width) / CGFloat(max(1, image.height))
+            let w: Int
+            let h: Int
+            if aspect >= 1 {
+                w = longSide
+                h = max(32, Int((CGFloat(longSide) / aspect).rounded()))
+            } else {
+                h = longSide
+                w = max(32, Int((CGFloat(longSide) * aspect).rounded()))
+            }
+            guard let ras = ArtworkHybridV12.makeRaster(image, width: w, height: h) else { return nil }
+            let luma = ras.luminance
+            let k = max(3, Int((Float(min(w, h)) * 0.026).rounded()) | 1)
+            let r = k / 2
+            let opened = ArtworkHybridV12.morph(
+                ArtworkHybridV12.morph(luma, width: w, height: h, radius: r, takeMax: false),
+                width: w, height: h, radius: r, takeMax: true
+            )
+            let closed = ArtworkHybridV12.morph(
+                ArtworkHybridV12.morph(luma, width: w, height: h, radius: r, takeMax: true),
+                width: w, height: h, radius: r, takeMax: false
+            )
+            let hi = ArtworkHybridV12.morph(luma, width: w, height: h, radius: 2, takeMax: true)
+            let lo = ArtworkHybridV12.morph(luma, width: w, height: h, radius: 2, takeMax: false)
+            var thin = [Float](repeating: 0, count: luma.count)
+            var range = [Float](repeating: 0, count: luma.count)
+            for i in 0..<luma.count {
+                thin[i] = max(luma[i] - opened[i], closed[i] - luma[i])
+                range[i] = hi[i] - lo[i]
+            }
+            return StructureMap(width: w, height: h, thin: thin, range: range)
+        }
+
+        /// Todo lo que queda fuera del núcleo de la ventana (descartado + guarda) está en calma.
+        func isQuiet(x0: Float, x1: Float, y0: Float, y1: Float, guardX: Float, guardY: Float) -> Bool {
+            let ix0 = (x0 + guardX) * Float(width), ix1 = (x1 - guardX) * Float(width)
+            let iy0 = (y0 + guardY) * Float(height), iy1 = (y1 - guardY) * Float(height)
+            var total = 0, thinHits = 0, rangeHits = 0
+            for y in 0..<height {
+                let fy = Float(y) + 0.5
+                let yIn = fy >= iy0 && fy < iy1
+                for x in 0..<width {
+                    let fx = Float(x) + 0.5
+                    if yIn && fx >= ix0 && fx < ix1 { continue }
+                    let i = y * width + x
+                    total += 1
+                    if thin[i] >= 0.22 { thinHits += 1 }
+                    if range[i] >= 0.10 { rangeHits += 1 }
+                }
+            }
+            guard total > 0 else { return false }
+            return Float(thinHits) / Float(total) < 0.002 && Float(rangeHits) / Float(total) < 0.01
+        }
+
+        /// Para cada posible línea de corte (en unidades de la rejilla de búsqueda): ¿hay
+        /// estructura fina densa y anómala (≥ 8 % en una banda de ±3 % × segmento del 8 %,
+        /// y ≥ 6× la densidad global, para no vetar texturas) justo en ella?
+        func guardVetoes(mapWidth: Int, mapHeight: Int) -> (x: [Bool], y: [Bool]) {
+            var flags = [Int32](repeating: 0, count: width * height)
+            var hits = 0
+            for i in 0..<flags.count where thin[i] >= 0.50 { flags[i] = 1; hits += 1 }
+            let glob = Float(hits) / Float(max(1, flags.count))
+            let stride = width + 1
+            var integral = [Int32](repeating: 0, count: stride * (height + 1))
+            for y in 0..<height {
+                var row: Int32 = 0
+                for x in 0..<width {
+                    row += flags[y * width + x]
+                    integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + row
+                }
+            }
+            func rect(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) -> Int32 {
+                integral[y1 * stride + x1] - integral[y0 * stride + x1] -
+                    integral[y1 * stride + x0] + integral[y0 * stride + x0]
+            }
+            func hot(_ d: Float) -> Bool { d >= 0.08 && d >= 6 * glob }
+            let gx = max(2, Int((Float(width) * 0.03).rounded()))
+            let gy = max(2, Int((Float(height) * 0.03).rounded()))
+            let segY = max(4, Int((Float(height) * 0.08).rounded()))
+            let segX = max(4, Int((Float(width) * 0.08).rounded()))
+
+            var vx = [Bool](repeating: false, count: width + 1)
+            if width > 2 {
+                for x in 1..<width {
+                    let a = max(0, x - gx), b = min(width, x + gx)
+                    var best: Float = 0
+                    var y = 0
+                    while y + segY <= height {
+                        best = max(best, Float(rect(a, y, b, y + segY)) / Float((b - a) * segY))
+                        y += 1
+                    }
+                    vx[x] = hot(best)
+                }
+            }
+            var vy = [Bool](repeating: false, count: height + 1)
+            if height > 2 {
+                for y in 1..<height {
+                    let a = max(0, y - gy), b = min(height, y + gy)
+                    var best: Float = 0
+                    var x = 0
+                    while x + segX <= width {
+                        best = max(best, Float(rect(x, a, x + segX, b)) / Float((b - a) * segX))
+                        x += 1
+                    }
+                    vy[y] = hot(best)
+                }
+            }
+            var outX = [Bool](repeating: false, count: mapWidth + 1)
+            for g in 0...mapWidth {
+                let sx = min(width, max(0, Int((Float(g) / Float(mapWidth) * Float(width)).rounded())))
+                outX[g] = vx[sx]
+            }
+            var outY = [Bool](repeating: false, count: mapHeight + 1)
+            for g in 0...mapHeight {
+                let sy = min(height, max(0, Int((Float(g) / Float(mapHeight) * Float(height)).rounded())))
+                outY[g] = vy[sy]
+            }
+            return (outX, outY)
+        }
+    }
+
+    /// Filtro de mínimo/máximo cuadrado (separable) con borde replicado.
+    private static func morph(_ src: [Float], width: Int, height: Int, radius r: Int, takeMax: Bool) -> [Float] {
+        var tmp = src
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                var v = src[row + x]
+                let lo = max(0, x - r), hi = min(width - 1, x + r)
+                if takeMax {
+                    for xx in lo...hi { v = max(v, src[row + xx]) }
+                } else {
+                    for xx in lo...hi { v = min(v, src[row + xx]) }
+                }
+                tmp[row + x] = v
+            }
+        }
+        var out = tmp
+        for x in 0..<width {
+            for y in 0..<height {
+                var v = tmp[y * width + x]
+                let lo = max(0, y - r), hi = min(height - 1, y + r)
+                if takeMax {
+                    for yy in lo...hi { v = max(v, tmp[yy * width + x]) }
+                } else {
+                    for yy in lo...hi { v = min(v, tmp[yy * width + x]) }
+                }
+                out[y * width + x] = v
+            }
+        }
+        return out
     }
 
     // MARK: - Raster and identity
