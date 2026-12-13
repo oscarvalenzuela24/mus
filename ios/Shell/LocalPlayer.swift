@@ -948,6 +948,7 @@ final class LocalPlayer: NSObject {
               currentStreamLocalFile == nil,
               !currentStreamQuery.isEmpty,
               streamRetryToken != failedFile else { return false }
+        guard userWantsPlaying else { return false } /* pausa del usuario a mitad de resolucion (§80) */
         streamRetryToken = failedFile
         Innertube.invalidateStreamCache(query: currentStreamQuery)
         let resumeMs = elapsedNow() * 1000.0
@@ -986,6 +987,7 @@ final class LocalPlayer: NSObject {
             self.isResolvingStream = false
             self.streamRequestID += 1 // invalida el cancelCheck de la operación en curso
             self.onDebug?("stream-resolve-timeout tok=\(token)")
+            if !self.userWantsPlaying { return }
             if self.retryCurrentStreamOnce(reason: "resolve-timeout", failedFile: token) { return }
             self.failedNotified = true
             self.markPlaying(false)
@@ -999,8 +1001,7 @@ final class LocalPlayer: NSObject {
         }
         streamResolveWatchdog = wdStream
         DispatchQueue.main.asyncAfter(deadline: .now() + 35, execute: wdStream)
-        prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil
-        prefetchRequestID += 1
+        // §80: NO cancelar el prefetch en curso (puede ser esta misma pista ya resuelta).
 
         // Si tiene copia local en disco: sonar directo el .m4a conservando token stream: y espejo de playlist.
         if let safe = localSafe {
@@ -1174,6 +1175,7 @@ final class LocalPlayer: NSObject {
                     self.isResolvingStream = false
                     if (error as NSError).localizedDescription == "cancelled" { return }
                     self.onDebug?("stream-err tok=\(token) msg=\(error.localizedDescription)")
+                    if !self.userWantsPlaying { return }
                     if self.retryCurrentStreamOnce(reason: "resolve-err", failedFile: token) { return }
                     if UIApplication.shared.applicationState != .active, !self.nextLocalList.isEmpty, self.errStreak < 3 {
                         self.errStreak += 1

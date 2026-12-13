@@ -4231,3 +4231,85 @@ cola serial (enqueueArt no admite closures async, §78.1).
 
 Verificado pre-compilacion: node --check OK (4 scripts), llaves
 CSS/Swift equilibradas.
+
+## §80 — Ajustes propio (nivel grafico incluido) + restos de streaming/descargas
+
+Auditorias post-§79 (streaming y descargas). Nota de proceso: el lote
+§79 se aplico tres veces por error y hubo que rehacer los Swift en
+una pasada (§79.1-§79.3); §80 se ha aplicado en pasadas separadas por
+fichero para que no vuelva a pasar.
+
+**Ajustes organizado (nuevo)**
+- Vista «Ajustes de la app» propia dentro de Escuchar en (fila siempre
+  visible en iOS, tambien con Solo-Spotify activado; vuelve con
+  «Escuchar en» al abrir el panel): Nivel grafico (preferencia +
+  efectivo ahora, cicla con el mismo `cycleQuality`), Streaming
+  online nativo, Fuentes de musica, Navidrome/Subsonic, Instancia
+  Piped propia, Recargar letras, Regenerar portadas y Volumen.
+  Con Solo-Spotify DESACTIVADO esas filas siguen inline en Escuchar
+  en como hasta ahora (duplicacion deliberada de bajo riesgo).
+
+**Streaming (restos)**
+- El `trackId` por fin llega en el play principal: el handler de
+  `playOnlineStreamNative` no pasaba `s(8)` — play y prefetch
+  resolvian la misma cancion dos veces con claves distintas. Y el
+  play ya no cancela el prefetch en curso (puede ser esta pista).
+- Pausar durante la resolucion se respeta: ni reintentos ni error
+  si el usuario pauso (Swift + JS); al reanudar se re-resuelve.
+- El error duplicado `stream:m.*` ya no se adopta antes del chequeo
+  de duplicado (adoptar un token viejo dejaba el tick sordo y la
+  pista siguiente muda).
+- Deadline unico desde que llega el play (`waitBegan+35`), waiter de
+  vuelo topado a ese deadline, suelo de `resolveCap` real con
+  `deadlineDate`; watchdog JS 80s->110s.
+- Stream que sobrevive a la recarga del WebContent: persistencia
+  `sp_stream_resume` (token/ctx/ventana de cola) al entrar y
+  readquisicion en boot/foreground si el estado nativo sigue siendo
+  ese token (antes JS despertaba en modo SDK con el audio sonando
+  en Swift por duplicado).
+- Duplicados con el mismo id: `playTrackSmart` acepta indice de
+  ocurrencia desde las filas (playlist/recientes/populares/album/
+  me gusta), validado por id antes de usarlo.
+- Entrega fin/error: el contador de reintentos se rearma al fijar un
+  pendiente nuevo y al limpiar en los handlers de play.
+
+**Descargas (restos)**
+- Subsonic primero DE VERDAD en descargas cuando es la prioridad
+  elegida (antes Innertube siempre iba delante y el servidor LAN
+  nunca se probaba si Innertube tardaba).
+- Fallback Piped/Invidious por candidatos: se prueba cada instancia
+  hasta que una descarga valida (antes la primera URL muerta mataba
+  el fallback) y el error del fallback ya no queda tapado por el de
+  Innertube.
+- Deadline de descarga nativo deslizable (se renueva con cada chunk
+  con progreso; 600s ya no anula descargas lentas sanas) y el de
+  `downloadResolved` 300s->600s. Backoff de 1s entre intentos.
+  `working` ya no se emite si el token de la operacion nacio muerto
+  (ids reutilizados tras recarga).
+- `timed()` ahora cubre tambien la lectura del cuerpo (antes un
+  servidor que goteaba el cuerpo colgaba la descarga para siempre
+  con `__dlRunning` puesto).
+- El rescate YouTube encolado ya no se pierde al cambiar de token.
+- `hydrateDlMeta` marca los 404 como comprobados (antes re-escaneaba
+  en cada refresh para siempre).
+- Dedup real de caratulas por sesion (el chequeo contra la lista de
+  descargas nunca veia los .jpg: se re-descargaba la misma portada
+  por pista del album).
+- `ensureLyricsCached` con single-flight en todas las plataformas.
+- Costes con bibliotecas grandes: la firma del indice hit se reusa
+  la de `refreshDownloads` (sin re-join por llamada), el indice
+  guarda la meta por nombre para `localQueueNames`, y
+  `renderDownloads` parsea las metas UNA vez en un mapa para
+  ordenar y pintar (antes: parse por comparacion y por fila).
+
+Diferido a proposito (alcance iOS): fixes nativos de Android
+(ytCancel con executor, deadline/206 del chunk Java, allowlist
+.lrc/.json en saveFile/servidor local, exclusiones .part- en su
+listado, alineacion de sanitize) — JS compartido si se beneficia
+(timed, hydrate, dedupe, single-flight, deadlines). Resumen de
+reanudacion tras corte de red: no implementado (re-resolver y
+anexar de otra URL arriesga corrupcion; el deadline deslizable y
+el backoff cubren el caso lento, no el corte).
+
+Verificado pre-compilacion: node --check OK (4 scripts), llaves
+CSS/Swift equilibradas.

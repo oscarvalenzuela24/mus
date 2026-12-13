@@ -474,6 +474,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 if UIApplication.shared.applicationState != .active, !endedFile.hasPrefix("stream:") {
                     self.pendingEndedFile = endedFile
                     self.pendingLocalEnded = true
+                    self.pendingDeliverRetries = 0
                     return
                 }
                 if endedFile.hasPrefix("stream:") {
@@ -509,6 +510,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 guard let self else { return }
                 if UIApplication.shared.applicationState != .active, !failedFile.hasPrefix("stream:") {
                     self.pendingLocalError = (msg, failedFile)
+                    self.pendingDeliverRetries = 0
                     return
                 }
                 if failedFile.hasPrefix("stream:") {
@@ -1192,12 +1194,13 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             audioTechGen += 1
             webReassertWork?.cancel(); webReassertWork = nil
             pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
+            pendingDeliverRetries = 0
             pendingMediaCmds.removeAll()
             pendingCache.removeValue(forKey: "connectState")
             webView?.evaluateJavaScript("window.__exitConnectFromNative && window.__exitConnectFromNative()", completionHandler: nil)
             player.playOnlineStream(query: s(0), title: s(1), artist: s(2), cover: s(3),
                                      durationMs: n(4), startMs: n(5), token: s(6),
-                                     coverBase: s(7).isEmpty ? nil : s(7))
+                                     coverBase: s(7).isEmpty ? nil : s(7), trackId: s(8))
             // Sin ficha inventada: la real llega por onStreamAudioTech al adjuntar el item.
         case "setNativeVolume":
             player.setUserVolume(Float(n(0)))
@@ -1216,6 +1219,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             if let safe = MusSchemeHandler.safeName(s(0)) {
                 webReassertWork?.cancel(); webReassertWork = nil
                 pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
+            pendingDeliverRetries = 0
                 pendingMediaCmds.removeAll()
                 pendingCache.removeValue(forKey: "connectState")
                 webView?.evaluateJavaScript("window.__exitConnectFromNative && window.__exitConnectFromNative()", completionHandler: nil)
@@ -1293,6 +1297,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "startOfflineDJ":
             webReassertWork?.cancel(); webReassertWork = nil
             pendingLocalEnded = false; pendingEndedFile = ""; pendingLocalError = nil
+            pendingDeliverRetries = 0
             pendingMediaCmds.removeAll()
             pendingCache.removeValue(forKey: "connectState")
             webView?.evaluateJavaScript("window.__exitConnectFromNative && window.__exitConnectFromNative()", completionHandler: nil)

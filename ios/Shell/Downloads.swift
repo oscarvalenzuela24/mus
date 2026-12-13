@@ -132,15 +132,39 @@ final class DownloadManager {
                     let t = box.take(); if t != .invalid { UIApplication.shared.endBackgroundTask(t) }
                 }
             }
-            self?.onStatus?(id, "working")
+            if self?.isCancelled(id: id, gen: cancelGen) != true { self?.onStatus?(id, "working") }
             var outURL: URL?
             let cancelCheck: () -> Bool = { [weak self] in self?.isCancelled(id: id, gen: cancelGen) == true }
             do {
                 var downloadedOut: URL?
                 var lastErr: Error?
+                if downloadedOut == nil, !cancelCheck(), MusicSources.shared.config.priority == .subsonicFirst,
+                   let sub = MusicSources.shared.resolveSubsonicSync(query: base, expectedMs: expectedMs, shouldCancel: cancelCheck) {
+                    do {
+                        let extSub = sub.codec.uppercased().contains("FLAC") ? ".flac" : (sub.codec.uppercased().contains("MP3") ? ".mp3" : (sub.codec.uppercased().contains("WAV") ? ".wav" : (sub.codec.uppercased().contains("AIFF") ? ".aiff" : ".m4a")))
+                        let out = MusSchemeHandler.musDir.appendingPathComponent(base + extSub)
+                        let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + "-" + String(cancelGen.uuidString.prefix(8)) + extSub)
+                        outURL = part
+                        try MusicSources.shared.downloadResolved(sub, to: part, shouldCancel: cancelCheck)
+                        if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
+                        let partSizeS = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                        if partSizeS > 0, DownloadManager.headLooksAudio(part) {
+                            if FileManager.default.fileExists(atPath: out.path) {
+                                _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
+                            } else {
+                                try FileManager.default.moveItem(at: part, to: out)
+                            }
+                            downloadedOut = out
+                        }
+                    } catch {
+                        if cancelCheck() { throw error }
+                        if lastErr == nil { lastErr = error }
+                    }
+                }
                 do {
                 for dlAttempt in 0..<2 {
                     if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
+                    if dlAttempt > 0 { Thread.sleep(forTimeInterval: 1.0) } /* §80: respiro entre intentos */
                     let t = try Innertube.resolveAudio(videoId: videoId, allowHLS: false, verifyDirectURL: true, timeoutSec: 20, deadlineSec: 45, shouldCancel: cancelCheck)
                     guard !t.mime.contains("webm") else { throw NSError(domain: "mus", code: -3, userInfo: [NSLocalizedDescriptionKey: "audio solo WebM (no playable en iOS)"]) }
                     // Puerta laxa como el streaming (§75): >90 s es otra version; <=90 s se acepta.
@@ -180,49 +204,30 @@ final class DownloadManager {
                     if cancelCheck() { throw error }
                     if lastErr == nil { lastErr = error }
                 }
-                if downloadedOut == nil, !cancelCheck(), MusicSources.shared.config.priority == .subsonicFirst,
-                   let sub = MusicSources.shared.resolveSubsonicSync(query: base, expectedMs: expectedMs, shouldCancel: cancelCheck) {
-                    do {
-                        let extSub = sub.codec.uppercased().contains("FLAC") ? ".flac" : (sub.codec.uppercased().contains("MP3") ? ".mp3" : (sub.codec.uppercased().contains("WAV") ? ".wav" : (sub.codec.uppercased().contains("AIFF") ? ".aiff" : ".m4a")))
-                        let out = MusSchemeHandler.musDir.appendingPathComponent(base + extSub)
-                        let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + "-" + String(cancelGen.uuidString.prefix(8)) + extSub)
-                        outURL = part
-                        try MusicSources.shared.downloadResolved(sub, to: part, shouldCancel: cancelCheck)
-                        if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
-                        let partSizeS = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
-                        if partSizeS > 0, DownloadManager.headLooksAudio(part) {
-                            if FileManager.default.fileExists(atPath: out.path) {
-                                _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
-                            } else {
-                                try FileManager.default.moveItem(at: part, to: out)
+                if downloadedOut == nil, !cancelCheck(), MusicSources.shared.config.priority != .innertubeOnly {
+                    for fb in MusicSources.shared.resolveFallbackCandidatesByVideoIdSync(videoId, shouldCancel: cancelCheck) {
+                        if cancelCheck() { break }
+                        do {
+                            let out = MusSchemeHandler.musDir.appendingPathComponent(base + ".m4a")
+                            let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + "-" + String(cancelGen.uuidString.prefix(8)) + ".m4a")
+                            outURL = part
+                            try MusicSources.shared.downloadResolved(fb, to: part, shouldCancel: cancelCheck)
+                            if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
+                            let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
+                            if partSize > 0, DownloadManager.headLooksAudio(part) {
+                                if FileManager.default.fileExists(atPath: out.path) {
+                                    _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
+                                } else {
+                                    try FileManager.default.moveItem(at: part, to: out)
+                                }
+                                downloadedOut = out
+                                break
                             }
-                            downloadedOut = out
+                            lastErr = NSError(domain: "mus", code: -7, userInfo: [NSLocalizedDescriptionKey: "contenido no es audio (fallback)"])
+                        } catch {
+                            if cancelCheck() { throw error }
+                            lastErr = error
                         }
-                    } catch {
-                        if cancelCheck() { throw error }
-                        if lastErr == nil { lastErr = error }
-                    }
-                }
-                if downloadedOut == nil, !cancelCheck(), MusicSources.shared.config.priority != .innertubeOnly,
-                   let fb = MusicSources.shared.resolveFallbackByVideoIdSync(videoId, shouldCancel: cancelCheck) {
-                    do {
-                        let out = MusSchemeHandler.musDir.appendingPathComponent(base + ".m4a")
-                        let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + "-" + String(cancelGen.uuidString.prefix(8)) + ".m4a")
-                        outURL = part
-                        try MusicSources.shared.downloadResolved(fb, to: part, shouldCancel: cancelCheck)
-                        if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
-                        let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
-                        if partSize > 0, DownloadManager.headLooksAudio(part) {
-                            if FileManager.default.fileExists(atPath: out.path) {
-                                _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
-                            } else {
-                                try FileManager.default.moveItem(at: part, to: out)
-                            }
-                            downloadedOut = out
-                        }
-                    } catch {
-                        if cancelCheck() { throw error }
-                        if lastErr == nil { lastErr = error }
                     }
                 }
                 guard let out = downloadedOut else { throw lastErr ?? NSError(domain: "mus", code: -6, userInfo: [NSLocalizedDescriptionKey: "descarga fallida"]) }
@@ -871,7 +876,7 @@ enum Innertube {
         var lastError: Error?
         let resolveStart = Date()
         let baseCap = Swift.max(90, deadlineSec * 3)
-        let resolveCap = deadlineDate.map { min(baseCap, max(10, $0.timeIntervalSince(resolveStart))) } ?? baseCap
+        let resolveCap = deadlineDate.map { min(baseCap, max(1, $0.timeIntervalSince(resolveStart))) } ?? baseCap
         var hlsFallbacksAll: [(key: String, track: AudioTrack)] = []
         for attempt in 0..<2 {
             if attempt > 0, Date().timeIntervalSince(resolveStart) > resolveCap { break }
@@ -1057,7 +1062,7 @@ enum Innertube {
                 if shouldCancel?() == true { throw err("cancelled") }
                 _ = sem.wait(timeout: .now() + 5)
                 if shouldCancel?() == true { throw err("cancelled") }
-                if Date().timeIntervalSince(waitBegan) > 40 { throw err("timeout esperando resolucion en curso") }
+                if Date().timeIntervalSince(waitBegan) > 35 { throw err("timeout esperando resolucion en curso") }
                 continue
             }
             let sem = DispatchSemaphore(value: 0)
@@ -1073,7 +1078,7 @@ enum Innertube {
             myFlightSem?.signal()
         }
 
-        let overallDeadline = Date().addingTimeInterval(35)
+        let overallDeadline = waitBegan.addingTimeInterval(35) /* §80: el reloj corre desde que llego este play, no tras la espera de vuelo */
         func cacheAndReturn(_ track: AudioTrack, cache: Bool = true) -> AudioTrack {
             let nowC = Date()
             var expAt = nowC.addingTimeInterval(45 * 60)
@@ -1183,7 +1188,7 @@ enum Innertube {
         let chunk = 1024 * 1024
         var written = 0
         var expected = t.contentLength > 0 ? Int(t.contentLength) : -1
-        let downloadDeadline = Date().addingTimeInterval(600)
+        var downloadDeadline = Date().addingTimeInterval(600)
         let maxBytes = 250 * 1024 * 1024
         if FileManager.default.fileExists(atPath: out.path) { try FileManager.default.removeItem(at: out) }
         FileManager.default.createFile(atPath: out.path, contents: nil)
@@ -1315,6 +1320,7 @@ enum Innertube {
                 }
             }
             written += chunkCount
+            if chunkCount > 0 { downloadDeadline = Date().addingTimeInterval(600) } /* §80: se renueva con progreso */
             if Date() > downloadDeadline { throw err("descarga excedio el tiempo") }
             if code == 200, prevExpected < 0 || written >= expected { break }
             if chunkCount == 0 {

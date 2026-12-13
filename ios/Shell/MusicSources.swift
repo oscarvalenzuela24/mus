@@ -215,9 +215,10 @@ final class MusicSources {
 
     // MARK: - Respaldo Piped / Invidious para un videoId ya resuelto
 
-    func resolveFallbackByVideoId(_ videoId: String) async -> ResolvedExternalStream? {
+    func resolveFallbackCandidatesByVideoId(_ videoId: String) async -> [ResolvedExternalStream] {
         let cfg = config
-        guard cfg.priority != .innertubeOnly, !videoId.isEmpty else { return nil }
+        guard cfg.priority != .innertubeOnly, !videoId.isEmpty else { return [] }
+        var found: [ResolvedExternalStream] = []
 
         for base in cfg.pipedInstances {
             guard let url = URL(string: "\(base)/streams/\(videoId)") else { continue }
@@ -238,14 +239,14 @@ final class MusicSources {
                let streamURL = URL(string: rawURL) {
                 let kbps = (best["bitrate"] as? Int ?? 0) / 1000
                 Self.debugLog?("sources piped hit \(base) \(kbps)k")
-                return ResolvedExternalStream(
+                found.append(ResolvedExternalStream(
                     url: streamURL,
                     sourceName: "Piped",
                     codec: "AAC (M4A)",
                     bitrateKbps: kbps,
                     isLossless: false,
                     headers: [:]
-                )
+                ))
             }
         }
 
@@ -269,17 +270,21 @@ final class MusicSources {
                 let rawBr = Int(best["bitrate"] as? String ?? "") ?? (best["bitrate"] as? Int ?? 0)
                 let kbps = rawBr / 1000
                 Self.debugLog?("sources invidious hit \(base) \(kbps)k")
-                return ResolvedExternalStream(
+                found.append(ResolvedExternalStream(
                     url: streamURL,
                     sourceName: "Invidious",
                     codec: "AAC (M4A)",
                     bitrateKbps: kbps,
                     isLossless: false,
                     headers: [:]
-                )
+                ))
             }
         }
-        return nil
+        return found
+    }
+
+    func resolveFallbackByVideoId(_ videoId: String) async -> ResolvedExternalStream? {
+        await resolveFallbackCandidatesByVideoId(videoId).first
     }
 
     /// Versión síncrona para DownloadManager (OperationQueue en background).
@@ -298,6 +303,24 @@ final class MusicSources {
         while sem.wait(timeout: .now() + 0.25) == .timedOut {
             if shouldCancel?() == true { return nil }
             if Date() > waitDeadline { return nil }
+        }
+        lock.lock(); defer { lock.unlock() }
+        return out
+    }
+
+    func resolveFallbackCandidatesByVideoIdSync(_ videoId: String, shouldCancel: (() -> Bool)? = nil) -> [ResolvedExternalStream] {
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var out: [ResolvedExternalStream] = []
+        Task.detached(priority: .utility) {
+            let r = await self.resolveFallbackCandidatesByVideoId(videoId)
+            lock.lock(); out = r; lock.unlock()
+            sem.signal()
+        }
+        let waitDeadline = Date().addingTimeInterval(30)
+        while sem.wait(timeout: .now() + 0.25) == .timedOut {
+            if shouldCancel?() == true { return [] }
+            if Date() > waitDeadline { return [] }
         }
         lock.lock(); defer { lock.unlock() }
         return out
@@ -326,7 +349,7 @@ final class MusicSources {
             sem.signal()
         }
         task.resume()
-        let dlDeadline = Date().addingTimeInterval(300)
+        let dlDeadline = Date().addingTimeInterval(600)
         while sem.wait(timeout: .now() + 0.25) == .timedOut {
             if shouldCancel?() == true {
                 task.cancel()
