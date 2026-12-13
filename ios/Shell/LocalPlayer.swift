@@ -1190,10 +1190,10 @@ final class LocalPlayer: NSObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.prefetchRequestID == pID else { return }
             self.prefetchQueue.addOperation { [weak self] in
-                _ = try? Innertube.resolveBestOnlineAudio(query: q, expectedMs: expectedMs, trackId: trackId, shouldCancel: { [weak self] in
+                _ = try? Innertube.resolveBestOnlineAudio(query: q, expectedMs: expectedMs, shouldCancel: { [weak self] in
                     guard let self else { return true }
                     return !self.prefetchStillCurrent(pID)
-                })
+                }, trackId: trackId)
             }
         }
         prefetchDebounceWork = work
@@ -2475,7 +2475,7 @@ final class LocalPlayer: NSObject {
             tallJpegHashes.remove(fk)
             return
         }
-        enqueueArt(priority: .low, qos: .utility) { [weak self] in
+        Task.detached(priority: .medium) { [weak self] in
             let resolvedFB: Bool
             var provFB = false
             var decJStore: ArtworkHybridV12.Decision? = nil
