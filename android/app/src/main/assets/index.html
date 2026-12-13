@@ -718,6 +718,311 @@ html.ios-dock #panel .sheet {
 #djOfflinePill .dot { width: 7px; height: 7px; border-radius: 50%; background: #38bdf8; flex: 0 0 auto; }
 #djOfflinePill.mix .dot { background: #a78bfa; animation: djPulse .9s ease-in-out infinite; }
 @keyframes djPulse { 0%,100% { transform: scale(1); opacity: 1; } 50% { transform: scale(1.45); opacity: .55; } }
+/* =====================================================================
+   mus iOS — UI v2 (estilo Apple Music)
+   PEGAR AL FINAL del <style> de index.html (después del bloque DJ Offline).
+   Todo va dentro de html.ios: Fire TV, Tizen y Android no cambian.
+   Reglas de rendimiento: solo transform/opacity animados, un único
+   backdrop-filter (el Dock nativo), sin animaciones infinitas.
+   ===================================================================== */
+
+html.ios {
+  --ios-sep: rgba(255,255,255,.09);
+  --ios-fill: rgba(255,255,255,.09);
+  --ios-fill-2: rgba(255,255,255,.16);
+  --ios-text-2: rgba(255,255,255,.62);
+  --ios-out: cubic-bezier(.2,.8,.2,1);
+  --ios-spring: cubic-bezier(.32,1.25,.5,1);
+  --ios-pad: 20px;
+  -webkit-text-size-adjust: 100%;
+}
+html.ios body { overscroll-behavior: none; -webkit-user-select: none; user-select: none; }
+html.ios input { -webkit-user-select: text; user-select: text; }
+
+/* ---------- Ahorro de batería: quitar movimiento continuo ---------- */
+html.ios .mesh.on,
+html.ios.max .mesh,
+html.ios.max:not(.paused) #cover,
+html.ios.max #cover .cv.on,
+html.ios .hub-status.live .dot { animation: none !important; }
+html.ios.max #cover::after { display: none !important; }
+html.ios #cover { transition: transform .5s var(--ios-spring), box-shadow .5s var(--ios-out); }
+html.ios.paused #cover:not(:active) { transform: scale(.88); box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 8px 20px rgba(0,0,0,.35); }
+html.ios.paused #cover { animation: none; }
+
+/* ---------- Elementos que sobraban en iOS (duplicados o de otras plataformas) ---------- */
+html.ios #spLibraryPlay,      /* duplicado de «Explorar música» */
+html.ios #spQuality,          /* calidad gráfica: la decide la app */
+html.ios #homeQuality,
+html.ios #homeTabInicio,      /* ya estás en Inicio: el Dock lo marca */
+html.ios #homeFs, html.ios #spFs,
+html.ios .hub-hint,           /* texto de ayuda de la versión PC */
+html.ios.spotify .hub-status, /* «Esperando conexión» es de la telemetría de PC */
+html.ios .devline:empty { display: none !important; }
+html.ios.ios-dock .home-search,          /* la búsqueda vive en el Dock */
+html.ios.ios-dock #homeDlSec,            /* Descargas ya tiene su pestaña */
+html.ios.ios-dock #homeDownloads { display: none !important; }
+html.ios .ios-dup { display: none !important; } /* filas marcadas por ios-ui-v2.js */
+
+/* ---------- Botones base ---------- */
+html.ios button { transition: transform .22s var(--ios-spring), background-color .2s ease, opacity .2s ease; }
+html.ios button:active { transform: scale(.94); }
+html.ios .tab {
+  padding: 8px 16px; font-size: 14px; font-weight: 600; letter-spacing: -.005em;
+  background: var(--ios-fill); color: rgba(255,255,255,.85);
+}
+html.ios .tab.on { background: #fff; color: #0a0a0e; }
+html.ios button.sm { background: var(--ios-fill); }
+html.ios button.sm:active { background: var(--ios-fill-2); }
+
+/* =====================================================================
+   REPRODUCTOR (vertical)
+   Apple Music: portada grande, título + artista, barra, 3 controles
+   grandes y una fila inferior de accesos. Solo CSS: #info/#cardSlot/#card
+   pasan a display:contents y sus hijos se colocan en la rejilla de #app.
+   ===================================================================== */
+html.ios.portrait #app.solo,
+html.ios.portrait #app.lyr {
+  display: grid; align-items: center; justify-items: stretch; row-gap: 0; column-gap: 12px;
+  padding: max(env(safe-area-inset-top), 16px) var(--ios-pad) max(env(safe-area-inset-bottom), 18px);
+}
+html.ios.portrait #app.solo {
+  grid-template-columns: minmax(0,1fr);
+  grid-template-rows: minmax(0,1fr) auto auto auto;
+  grid-template-areas: "cover" "meta" "times" "ctl";
+}
+html.ios.portrait #app.lyr {
+  grid-template-columns: 56px minmax(0,1fr);
+  grid-template-rows: auto minmax(0,1fr) auto auto;
+  grid-template-areas: "cover meta" "lyr lyr" "times times" "ctl ctl";
+  row-gap: 0;
+}
+html.ios.portrait #info,
+html.ios.portrait #cardSlot,
+html.ios.portrait #card { display: contents; animation: none; }
+html.ios.portrait #card::before, html.ios.portrait #card::after { display: none; }
+html.ios.portrait.paused #meta, html.ios.portrait.paused #times { display: grid; }
+html.ios.portrait.paused #meta { display: block; }
+
+/* Portada */
+html.ios.portrait #cw { grid-area: cover; width: 100%; min-height: 0; display: flex; align-items: center; justify-content: center; container-type: size; }
+html.ios.portrait #cover {
+  width: min(100cqw, 100cqh, 440px); height: auto; max-width: none; aspect-ratio: 1; border-radius: 14px;
+  border: 0; box-shadow: 0 22px 50px rgba(0,0,0,.5), 0 4px 14px rgba(0,0,0,.3);
+}
+html.ios.portrait #app.lyr #cw { container-type: normal; width: 56px; justify-content: flex-start; }
+html.ios.portrait #app.lyr #cover { width: 56px; height: 56px; border-radius: 9px; font-size: 22px; box-shadow: 0 4px 12px rgba(0,0,0,.4); }
+html.ios .cv { transition: opacity .35s ease, transform .5s var(--ios-out); }
+
+/* Título y artista */
+html.ios.portrait #meta { grid-area: meta; min-width: 0; padding: 22px 2px 0; }
+html.ios.portrait #app.lyr #meta { padding: 0; }
+html.ios.portrait #title { font-family: var(--font-big); font-size: 22px; font-weight: 700; letter-spacing: -.015em; line-height: 1.2; }
+html.ios.portrait #artist { font-size: 18px; font-weight: 400; color: var(--ios-text-2); line-height: 1.3; }
+html.ios.portrait #app.lyr #title { font-size: 17px; }
+html.ios.portrait #app.lyr #artist { font-size: 15px; }
+html.ios .devline { margin-top: 2px; text-align: left; font-size: 12px; }
+
+/* Barra de progreso: tiempos debajo, se engrosa al tocar */
+html.ios.portrait #times { grid-area: times; display: grid; grid-template-columns: 1fr 1fr; row-gap: 8px; padding: 22px 2px 0; font-size: 12px; color: var(--ios-text-2); }
+html.ios.portrait #times > * + * { margin-left: 0; }
+html.ios.portrait #bar { grid-column: 1 / -1; grid-row: 1; height: 6px; border-radius: 3px; background: rgba(255,255,255,.2); transition: transform .22s var(--ios-out); transform-origin: center; }
+html.ios.portrait #bar:active { transform: scaleY(1.7); }
+html.ios.portrait #bar::before { top: -16px; bottom: -16px; }
+html.ios.portrait #cur { grid-row: 2; justify-self: start; }
+html.ios.portrait #dur { grid-row: 2; justify-self: end; }
+html.ios #fill { background: rgba(255,255,255,.92); box-shadow: none; }
+
+/* Controles */
+html.ios.portrait #ctl {
+  grid-area: ctl; display: grid; grid-template-columns: repeat(3, 1fr); row-gap: 14px;
+  align-items: center; justify-items: center; padding: 12px 0 0;
+}
+html.ios.portrait #ctl > * + * { margin-left: 0; }
+html.ios.portrait #ctl #prev { grid-row: 1; grid-column: 1; }
+html.ios.portrait #ctl #play { grid-row: 1; grid-column: 2; }
+html.ios.portrait #ctl #next { grid-row: 1; grid-column: 3; }
+html.ios.portrait #ctl #fav  { grid-row: 2; grid-column: 1; }
+html.ios.portrait #ctl #lib  { grid-row: 2; grid-column: 2; }
+html.ios.portrait #ctl #mode { grid-row: 2; grid-column: 3; }
+html.ios.portrait #ctl #prev, html.ios.portrait #ctl #next { width: 64px; height: 64px; }
+html.ios.portrait #ctl #prev svg, html.ios.portrait #ctl #next svg { width: 34px; }
+html.ios.portrait #ctl #play { width: 76px; height: 76px; }
+html.ios.portrait #ctl #play svg { width: 40px; }
+html.ios.portrait #ctl button.sm { width: 46px; height: 46px; background: none; }
+html.ios.portrait #ctl button.sm svg { width: 22px; opacity: .72; }
+html.ios.portrait #ctl button.sm.on { background: var(--ios-fill-2); }
+html.ios.portrait #ctl button.sm.on svg { opacity: 1; }
+html.ios.portrait #ctl button:active { background: var(--ios-fill); }
+
+/* Letras: tamaño legible en teléfono */
+html.ios.portrait #app.lyr #lyr { grid-area: lyr; margin: 10px calc(var(--ios-pad) * -1) 0; padding: 0 var(--ios-pad); }
+html.ios.portrait .l { font-size: clamp(26px, 7.6vw, 34px); line-height: 1.2; }
+html.ios .l { transition: opacity .45s ease, transform .45s var(--ios-out); }
+html.ios.portrait .l-tr { font-size: .56em; }
+
+/* =====================================================================
+   INICIO
+   ===================================================================== */
+html.ios #home {
+  background: radial-gradient(130% 46% at 50% 0%, var(--p1), transparent 72%), #0a0a0f;
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+  padding-left: max(var(--ios-pad), env(safe-area-inset-left)); padding-right: max(var(--ios-pad), env(safe-area-inset-right));
+}
+html.ios #home.open { animation: iosFade .26s ease both; }
+html.ios.rich .home-head { background: none; -webkit-backdrop-filter: none; backdrop-filter: none; padding: 0; border-radius: 0; }
+html.ios .home-head { flex-wrap: wrap; align-items: flex-start; margin-bottom: 4px; position: relative; padding-bottom: 8px; }
+html.ios .home-head::after { content: ""; position: absolute; left: calc(var(--ios-pad) * -1); right: calc(var(--ios-pad) * -1); bottom: 0; height: .5px; background: var(--ios-sep); opacity: 0; transition: opacity .2s; }
+html.ios .home-head.ios-scrolled::after { opacity: 1; }
+html.ios .home-head > div:first-child { display: flex; flex-direction: column-reverse; flex: 1; min-width: 0; }
+html.ios #homeGreet { font-size: 34px; font-weight: 700; letter-spacing: -.025em; line-height: 1.1; }
+html.ios #homeDate { font-size: 13px; font-weight: 600; color: var(--ios-text-2); text-transform: capitalize; margin: 0 0 2px; }
+html.ios #homeClose { order: 2; width: 34px; height: 34px; margin-top: 2px; background: var(--ios-fill-2); }
+html.ios #homeClose svg { width: 13px; }
+html.ios .home-head .sheet-tabs { order: 3; width: 100%; margin: 12px 0 0; padding: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+html.ios .home-head .sheet-tabs::-webkit-scrollbar { display: none; }
+html.ios .home-head .tab { flex: 0 0 auto; }
+
+html.ios .home-scroll { padding-right: 0; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+html.ios .home-sec { border: 0; margin: 26px 0 12px; padding: 0; font-size: 22px; font-weight: 700; letter-spacing: -.02em; }
+html.ios .sheet-note { font-size: 13px; color: var(--ios-text-2); }
+
+/* Estantes en carrusel horizontal */
+html.ios .shelf {
+  display: flex; gap: 14px; overflow-x: auto; overflow-y: hidden; scroll-snap-type: x proximity;
+  margin: 0 calc(var(--ios-pad) * -1); padding: 2px var(--ios-pad) 6px; scroll-padding-left: var(--ios-pad);
+  scrollbar-width: none; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain;
+}
+html.ios .shelf::-webkit-scrollbar { display: none; }
+html.ios .shelf .card { flex: 0 0 148px; width: 148px; scroll-snap-align: start; }
+html.ios .shelf .card.hero { flex-basis: 296px; width: 296px; }
+html.ios .card, html.ios.rich .card:hover, html.ios.max .card:hover {
+  background: none; border: 0; box-shadow: none; padding: 0; transform: none;
+}
+html.ios .card img, html.ios .card .cimg { border-radius: 10px; box-shadow: 0 6px 16px rgba(0,0,0,.35); }
+html.ios .card.hero img, html.ios .card.hero .cimg { aspect-ratio: 296 / 148; }
+html.ios .card .cname { margin-top: 8px; font-size: 14px; font-weight: 600; letter-spacing: -.005em; }
+html.ios .card .csub { font-size: 13px; color: var(--ios-text-2); }
+html.ios .card:active, html.ios.rich .card:active { transform: scale(.96); }
+html.ios.rich .card { animation: iosRise .42s var(--ios-out) backwards; animation-delay: calc(min(var(--i, 0), 6) * 36ms); }
+html.ios .card.skel .cimg { animation: none; background: var(--ios-fill); }
+/* fundido de carátulas: solo si ios-ui-v2.js está activo (clase ios-v2) */
+html.ios-v2 .card img, html.ios-v2 .row img, html.ios-v2 .mus-card img { opacity: 0; transition: opacity .3s ease; }
+html.ios-v2 .card img.ld, html.ios-v2 .row img.ld, html.ios-v2 .mus-card img.ld { opacity: 1; }
+
+/* =====================================================================
+   PANEL (Biblioteca / Descargas / Buscar / detalle / Cola / Dispositivos)
+   Hoja a pantalla completa con título grande; cabecera según la vista
+   (ios-ui-v2.js marca #panel[data-ios-view]).
+   ===================================================================== */
+html.ios #panel { background: #0a0a0f; }
+html.ios #panel.open .sheet { animation: iosSheetIn .34s var(--ios-out) both; }
+html.ios .sheet, html.ios .sheet.hg {
+  background: none; border: 0; border-radius: 0; box-shadow: none;
+  -webkit-backdrop-filter: none; backdrop-filter: none; animation: none;
+  padding-left: max(var(--ios-pad), env(safe-area-inset-left)); padding-right: max(var(--ios-pad), env(safe-area-inset-right));
+}
+html.ios .sheet::before { display: none; }
+html.ios .sheet-head { position: relative; min-height: 44px; margin-bottom: 4px; padding-bottom: 6px; }
+html.ios .sheet-head::after { content: ""; position: absolute; left: calc(var(--ios-pad) * -1); right: calc(var(--ios-pad) * -1); bottom: 0; height: .5px; background: var(--ios-sep); opacity: 0; transition: opacity .2s; }
+html.ios .sheet-head.ios-scrolled::after { opacity: 1; }
+
+/* Control segmentado: solo en raíz de biblioteca, cola y dispositivos */
+html.ios #panel .sheet-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 0; flex: 1; padding: 2px; background: var(--ios-fill); border-radius: 10px; overflow: hidden; }
+html.ios #panel .tab { text-align: center; padding: 7px 0; font-size: 13px; background: none; color: var(--ios-text-2); border-radius: 8px; }
+html.ios #panel .tab.on { background: rgba(255,255,255,.22); color: #fff; }
+html.ios.ios-v2 #panel[data-ios-view="detail"] .sheet-tabs,
+html.ios.ios-v2 #panel[data-ios-view="search"] .sheet-tabs,
+html.ios.ios-v2 #panel[data-ios-view="downloads"] .sheet-tabs { display: none; }
+
+/* El botón X pasa a ser «‹ atrás» solo en vistas de detalle */
+html.ios.ios-dock.ios-v2 #panelClose { display: none; }
+html.ios.ios-v2 #panel[data-ios-view="detail"] #panelClose { display: grid; margin: 0; width: 44px; height: 44px; background: none; }
+html.ios.ios-v2 #panel[data-ios-view="detail"] #panelClose svg { display: none; }
+html.ios.ios-v2 #panel[data-ios-view="detail"] #panelClose::before {
+  content: ""; width: 11px; height: 11px; margin-left: 5px; border-left: 2.6px solid #fff; border-bottom: 2.6px solid #fff; transform: rotate(45deg); border-radius: 1px;
+}
+
+html.ios .sheet-title { font-size: 34px; font-weight: 700; letter-spacing: -.025em; line-height: 1.15; padding: 8px 0 0; margin-bottom: 8px; }
+html.ios .sheet-body { padding-right: 0; -webkit-overflow-scrolling: touch; overscroll-behavior: contain; }
+html.ios .plhead { padding: 4px 0 12px; }
+html.ios .plhead img { border-radius: 12px; box-shadow: 0 10px 26px rgba(0,0,0,.45); }
+html.ios .pltitle { font-size: 24px; font-weight: 700; letter-spacing: -.02em; }
+html.ios .plgroup { padding: 18px 0 6px; font-size: 20px; letter-spacing: -.02em; }
+
+/* Filas */
+html.ios .row { position: relative; margin-bottom: 0; padding: 8px 0; background: none; border: 0; border-radius: 0; box-shadow: none; transform: none; }
+html.ios .row > * + * { margin-left: 14px; }
+html.ios .row:active { background: var(--ios-fill); }
+html.ios .row img { width: 52px; height: 52px; border-radius: 8px; }
+html.ios .row .rname { font-size: 16px; font-weight: 500; letter-spacing: -.005em; }
+html.ios .row .rsub { font-size: 14px; color: var(--ios-text-2); }
+html.ios .row .rdur { font-size: 14px; }
+html.ios .row .rnum { width: 24px; font-size: 15px; font-weight: 500; }
+html.ios .row .badge { background: var(--ios-fill-2); color: #fff; font-size: 10px; letter-spacing: .05em; }
+html.ios .row::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: .5px; background: var(--ios-sep); pointer-events: none; }
+html.ios .row:has(img)::after { left: 66px; }
+html.ios.rich .row { animation: iosRise .34s var(--ios-out) backwards; animation-delay: calc(min(var(--i, 0), 8) * 24ms); }
+html.ios.rich .row:active { transform: none; }
+
+/* Búsqueda */
+html.ios .mus-search-box input {
+  height: 40px; border: 0; border-radius: 12px; padding: 0 14px 0 38px; font-size: 17px; background-color: rgba(118,118,128,.24);
+  background-repeat: no-repeat; background-position: 12px 50%; background-size: 16px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23ffffff' stroke-opacity='.55' stroke-width='2.4' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='7'/%3E%3Cpath d='m20 20-3.5-3.5'/%3E%3C/svg%3E");
+}
+html.ios .mus-search-box input:focus { background-color: rgba(118,118,128,.34); }
+html.ios .mus-chip { background: var(--ios-fill); border: 0; }
+html.ios .mus-chip.on { background: #fff; color: #0a0a0e; }
+html.ios .mus-sec-h { font-size: 20px; letter-spacing: -.02em; margin: 18px 0 10px; }
+html.ios .mus-card { background: none; border: 0; padding: 0; }
+html.ios .mus-card:active { transform: scale(.96); }
+html.ios .mus-hero { background: var(--ios-fill); border: 0; }
+html.ios .mus-pill-btn { background: #fff; color: #0a0a0e; font-weight: 600; }
+html.ios .mus-pill-btn.ghost { background: var(--ios-fill-2); color: #fff; }
+html.ios .dj-card { background: linear-gradient(135deg, rgba(138,92,255,.3), rgba(34,211,238,.16)); border: 0; }
+
+/* =====================================================================
+   PANTALLA DE INICIO SIN MÚSICA (hub): botones al estilo iOS
+   ===================================================================== */
+html.ios .sp-btn {
+  width: 100%; max-width: 420px; min-height: 50px; padding: 0 20px; border-radius: 14px; border: 0;
+  background: #fff; color: #0a0a0e; font-size: 17px; font-weight: 600; letter-spacing: -.01em; box-shadow: none;
+}
+html.ios .sp-btn.ghost { background: var(--ios-fill-2); color: #fff; border: 0; }
+html.ios .sp-btn:active { transform: scale(.97); }
+html.ios.portrait #hclock { width: 100%; }
+
+/* =====================================================================
+   AVISOS: arriba, bajo la isla/notch (abajo tapaban el Dock)
+   ===================================================================== */
+html.ios #toast, html.ios.portrait #toast {
+  top: calc(max(env(safe-area-inset-top), 12px) + 44px); bottom: auto; transform: translate(-50%, -10px) scale(.98);
+  background: rgba(34,34,40,.94); border: .5px solid rgba(255,255,255,.12); box-shadow: 0 10px 30px rgba(0,0,0,.45);
+  transition: opacity .22s ease, transform .3s var(--ios-spring); font-size: 14px; padding: 10px 18px;
+}
+html.ios #toast.on { transform: translate(-50%, 0) scale(1); }
+html.ios #toast.warn { background: rgba(92,18,26,.96); }
+
+/* =====================================================================
+   Animaciones (todas transform/opacity y de una sola pasada)
+   ===================================================================== */
+@keyframes iosFade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes iosRise { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: none; } }
+@keyframes iosSheetIn { from { opacity: 0; transform: translateY(18px); } to { opacity: 1; transform: none; } }
+
+@media (prefers-reduced-motion: reduce) {
+  html.ios .card, html.ios .row { animation: none !important; }
+  html.ios #cover, html.ios .l { transition: none !important; }
+}
+/* Pantallas pequeñas (iPhone SE / mini): controles algo más compactos */
+@media (max-height: 700px) {
+  html.ios.portrait #ctl #prev, html.ios.portrait #ctl #next { width: 56px; height: 56px; }
+  html.ios.portrait #ctl #play { width: 66px; height: 66px; }
+  html.ios.portrait #meta { padding-top: 14px; }
+  html.ios.portrait #times { padding-top: 14px; }
+  html.ios.portrait #ctl { row-gap: 8px; }
+}
 </style>
 <link rel="preconnect" href="https://lrclib.net">
 <link rel="preconnect" href="https://i.scdn.co">
@@ -1275,6 +1580,16 @@ function startKaraokeRafIfNeeded(){
   karaokeRaf = requestAnimationFrame(step);
 }
 
+function pruneLrcStore(maxKeep){
+  try {
+    var ks = [];
+    for (var li0 = 0; li0 < localStorage.length; li0++) {
+      var lk0 = localStorage.key(li0);
+      if (lk0 && lk0.indexOf('lrc:') === 0) ks.push(lk0);
+    }
+    while (ks.length > maxKeep) { try { localStorage.removeItem(ks.shift()); } catch (e2) { break; } }
+  } catch (e) {}
+}
 async function loadLyrics(m, k, attempt, forceNative){
   attempt = attempt || 0; const ck = 'lrc:' + k;
   if (!forceNative && pushedLyr && kEq(pushedLyr.key, k)) return usePushedLyrics(k);
@@ -1286,16 +1601,6 @@ async function loadLyrics(m, k, attempt, forceNative){
     if (hit && hit !== 0) mem[ck] = hit;
   }
   if (hit === 0) { hit = undefined; try { localStorage.removeItem(ck); } catch (e) {} }
-  function pruneLrcStore(maxKeep){
-    try {
-      var ks = [];
-      for (var li0 = 0; li0 < localStorage.length; li0++) {
-        var lk0 = localStorage.key(li0);
-        if (lk0 && lk0.indexOf('lrc:') === 0) ks.push(lk0);
-      }
-      while (ks.length > maxKeep) { try { localStorage.removeItem(ks.shift()); } catch (e2) { break; } }
-    } catch (e) {}
-  }
   var bareHit = null;
   if (hit) {
     if (hit.v === 2 && hit.synced) {
@@ -4045,7 +4350,7 @@ window.__musDockTab = function(tab){
   __dockActiveTab = tab;
   try {
     if (tab === 'home') {
-      if (panelOpen) { if ($('panelClose')) $('panelClose').click(); else setPanelOpen(false); }
+      if (panelOpen) { if (window.__musFullClosePanel) window.__musFullClosePanel(); else if ($('panelClose')) $('panelClose').click(); else setPanelOpen(false); }
       if (!homeOpen) {
         if (typeof openHome === 'function') openHome();
         else if ($('spLibraryPlay') && !hub) $('spLibraryPlay').click();
@@ -4072,7 +4377,7 @@ window.__musDockTab = function(tab){
 window.__musDockAction = function(action){
   try {
     if (action === 'expand') {
-      if (panelOpen) { if ($('panelClose')) $('panelClose').click(); else setPanelOpen(false); }
+      if (panelOpen) { if (window.__musFullClosePanel) window.__musFullClosePanel(); else if ($('panelClose')) $('panelClose').click(); else setPanelOpen(false); }
       if (homeOpen && $('homeClose')) $('homeClose').click();
     } else if (action === 'playPause') {
       if ($('play')) $('play').click();
@@ -4898,17 +5203,69 @@ function utf8ToBase64(str){
   for (var i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
   return btoa(bin);
 }
+function lrcFmtTs(ms){
+  ms = Math.max(0, Math.round(ms || 0));
+  var m2 = Math.floor(ms / 60000), s2 = Math.floor((ms % 60000) / 1000), cs = Math.floor((ms % 1000) / 10);
+  return String(m2).padStart(2, '0') + ':' + String(s2).padStart(2, '0') + '.' + String(cs).padStart(2, '0');
+}
+function syncedPayloadToLrcText(payload){
+  if (!payload || !Array.isArray(payload.lines) || !payload.lines.length) return '';
+  var sorted = payload.lines.slice().sort(function(a, b){ return (a.startMs || 0) - (b.startMs || 0); });
+  return sorted.map(function(l){
+    var head = '[' + lrcFmtTs(l.startMs || 0) + ']';
+    if (Array.isArray(l.words) && l.words.length) {
+      return head + l.words.map(function(w){ return '<' + lrcFmtTs(w.startMs || 0) + '>' + (w.text || ''); }).join('');
+    }
+    return head + (l.text || '');
+  }).join('\n');
+}
+async function fetchNativeKaraokeLyrics(t, artist){
+  if (!window.__musIOS || !window.NativeBridge || !NativeBridge.fetchLyrics) return null;
+  try {
+    var raw = await Promise.race([
+      NativeBridge.fetchLyrics(t.name || '', artist || '', (t.album && t.album.name) || '', t.duration_ms || 0, false),
+      new Promise(function(res){ setTimeout(function(){ res(null); }, 25000); })
+    ]);
+    if (!raw || raw.length < 3) return null;
+    var parsed = JSON.parse(raw);
+    var built = buildLinesFromSynced(parsed);
+    if (!built || !built.list.length || built.plain) return null;
+    return { parsed: parsed, built: built };
+  } catch (e) { return null; }
+}
 async function ensureLyricsCached(t, persistToDisk){
   var artist = (t.artists || []).map(function(a){ return a.name; }).join(', ');
   if (persistToDisk === undefined) persistToDisk = true;
   var k = t.name + '|' + artist + (t.id ? '|' + t.id : ''), has = false;
   try { has = !!(localStorage.getItem('lrc:' + k) || (t.id && localStorage.getItem('lrc:' + t.name + '|' + artist))); } catch (e) {}
   if (has) {
-    /* Ya cacheada (quizas escuchada online): persistir tambien a disco para offline (§45). */
+    var storedRaw = null;
+    try { storedRaw = localStorage.getItem('lrc:' + k) || localStorage.getItem('lrc:' + t.name + '|' + artist); } catch (e) {}
+    var storedParsed = null;
+    try { storedParsed = storedRaw ? JSON.parse(storedRaw) : null; } catch (e) {}
+    var hasWordsV2 = !!(storedParsed && storedParsed.v === 2 && storedParsed.synced && Array.isArray(storedParsed.synced.lines) && storedParsed.synced.lines.some(function(x){ return x.words && x.words.length; }));
+    if (!hasWordsV2) {
+      /* Caché antigua sin palabras: subir a karaoke nativo antes de conformarnos (§73). */
+      var upg = await fetchNativeKaraokeLyrics(t, artist);
+      if (upg) {
+        try { mem['lrc:' + k] = { v: 2, synced: upg.parsed }; } catch (e) {}
+        try { pruneLrcStore(19); localStorage.setItem('lrc:' + k, JSON.stringify({ v: 2, synced: upg.parsed })); } catch (e) {}
+        if (persistToDisk) {
+          try {
+            if (window.NativeBridge && NativeBridge.saveFile) {
+              var ltU = syncedPayloadToLrcText(upg.parsed);
+              if (ltU.trim()) await NativeBridge.saveFile('lrc-' + sanitizeFileBase(artist + ' - ' + t.name) + '.lrc', utf8ToBase64(ltU));
+            }
+          } catch (e) {}
+        }
+        return 'new';
+      }
+    }
+    /* Ya cacheada: persistir también a disco para offline (§45). */
     if (persistToDisk) {
       try {
         if (window.NativeBridge && NativeBridge.saveFile) {
-          var stored = localStorage.getItem('lrc:' + k) || localStorage.getItem('lrc:' + t.name + '|' + artist);
+          var stored = storedRaw;
           if (stored) {
             var lt0 = stored;
             try { var parsed0 = JSON.parse(stored); if (parsed0 && typeof parsed0 === 'object' && parsed0.s != null) lt0 = String(parsed0.s); else if (typeof parsed0 === 'string') lt0 = parsed0; } catch (e) {}
@@ -4918,6 +5275,22 @@ async function ensureLyricsCached(t, persistToDisk){
       } catch (e) {}
     }
     return 'had';
+  }
+  /* Sin caché: primero karaoke palabra por palabra (agregador nativo); LRCLIB solo si no hay (§73). */
+  var nat = await fetchNativeKaraokeLyrics(t, artist);
+  if (nat) {
+    try { mem['lrc:' + k] = { v: 2, synced: nat.parsed }; } catch (e) {}
+    var savedN = false;
+    try { pruneLrcStore(19); localStorage.setItem('lrc:' + k, JSON.stringify({ v: 2, synced: nat.parsed })); savedN = true; } catch (e) {}
+    if (persistToDisk) {
+      try {
+        if (window.NativeBridge && NativeBridge.saveFile) {
+          var ltN = syncedPayloadToLrcText(nat.parsed);
+          if (ltN.trim()) await NativeBridge.saveFile('lrc-' + sanitizeFileBase(artist + ' - ' + t.name) + '.lrc', utf8ToBase64(ltN));
+        }
+      } catch (e) {}
+    }
+    return savedN ? 'new' : 'fail';
   }
   var r = await fetchOneLrc(t.name, artist, t.album && t.album.name, Math.round((t.duration_ms || 0) / 1000));
   if (!r) return 'none';
@@ -4933,6 +5306,7 @@ async function ensureLyricsCached(t, persistToDisk){
   if (saved && persistToDisk) { try { if (window.NativeBridge && NativeBridge.saveFile) { var lt = (r && r.s) ? String(r.s) : JSON.stringify(r); await NativeBridge.saveFile('lrc-' + sanitizeFileBase(artist + ' - ' + t.name) + '.lrc', utf8ToBase64(lt)); } } catch (e) {} }
   return saved ? 'new' : 'fail';
 }
+
 async function downloadLyricsFor(tracks){
   var total = tracks.length, done = 0, ok = 0;
   for (var i = 0; i < tracks.length; i++) {
@@ -7248,6 +7622,174 @@ clockTick(true);
     try { pal = Object.assign({}, pal, { colors: pal.colors.map(boost), edge: boost(pal.edge || pal.colors[0]) }); } catch (e) {}
     orig(pal);
   };
+})();
+</script>
+<script>
+/* =====================================================================
+   mus iOS — UI v2: lógica mínima de la capa visual (solo iOS)
+   PEGAR como un <script> NUEVO al final del <body>, DESPUÉS de los 3
+   scripts existentes. No modifica ninguna función del proyecto: solo
+   observa el DOM del panel y marca estados para que ios-ui-v2.css los use.
+   ===================================================================== */
+(function iosUiV2(){
+  'use strict';
+  if (!window.__musIOS) return;
+  var root = document.documentElement;
+  root.classList.add('ios-v2');
+  function $(id){ return document.getElementById(id); }
+
+  /* 1) Carátulas con fundido al cargar (el CSS las deja en opacity:0 hasta .ld) */
+  document.addEventListener('load', function(e){
+    var t = e.target;
+    if (t && t.tagName === 'IMG') t.classList.add('ld');
+  }, true);
+  /* Barrido inicial: imagenes ya cargadas antes de registrar el listener (§74). */
+  try {
+    Array.prototype.forEach.call(document.querySelectorAll('img'), function(im){
+      if (im.complete && im.naturalWidth) im.classList.add('ld');
+    });
+  } catch (e) {}
+
+  /* 2) Vista actual del panel -> #panel[data-ios-view]:
+        root | queue | dev | detail | search | downloads
+        (el CSS decide si hay control segmentado, botón atrás, etc.) */
+  var panel = $('panel'), panelBody = $('panelBody'), panelTitle = $('panelTitle');
+  function classify(){
+    var v = 'root';
+    try {
+      var pt = (typeof panelTab !== 'undefined') ? panelTab : 'lib';
+      var top = (typeof libStack !== 'undefined' && libStack && libStack.length) ? libStack[libStack.length - 1] : null;
+      if (pt === 'queue') v = 'queue';
+      else if (pt === 'dev') v = 'dev';
+      else if (top) {
+        var t = top.type;
+        if (t === 'search' || t === 'search_home') v = 'search';
+        else if (t === 'downloads') v = 'downloads';
+        else if (t !== 'home') v = 'detail';
+      }
+    } catch (e) {}
+    return v;
+  }
+
+  /* 3) Quita de la biblioteca lo que ya tiene su sitio en iOS:
+        - «Descargado en este equipo» y sus grupos -> pestaña Descargas del Dock
+        - «Reproducido recientemente»            -> «Seguir escuchando» en Inicio
+        - «DJ de Spotify»                        -> botón DJ de Inicio */
+  var DUP_NAMES = ['DJ de Spotify', 'Reproducido recientemente', 'Descargado en este equipo'];
+  function tidyLibraryRoot(){
+    if (!panelBody || !panel || panel.getAttribute('data-ios-view') !== 'root') return;
+    var kids = panelBody.children;
+    for (var i = 0; i < kids.length; i++) {
+      var el = kids[i], dup = false;
+      if (el.classList.contains('row')) {
+        var n = el.querySelector('.rname'), s = el.querySelector('.rsub');
+        var name = n ? n.textContent : '', sub = s ? s.textContent : '';
+        dup = DUP_NAMES.indexOf(name) >= 0 || /·\s*en este equipo$/.test(sub);
+      } else if (el.classList.contains('plgroup')) {
+        dup = /^Descargado en este equipo/.test(el.textContent || '');
+      }
+      el.classList.toggle('ios-dup', dup);
+    }
+  }
+
+  var scheduled = false;
+  function refresh(){
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(function(){
+      scheduled = false;
+      if (!panel) return;
+      var v = classify();
+      if (panel.getAttribute('data-ios-view') !== v) panel.setAttribute('data-ios-view', v);
+      try { if (pc) pc.setAttribute('aria-label', v === 'detail' ? 'Atrás' : 'Cerrar'); } catch (e) {}
+      tidyLibraryRoot();
+      syncHairlines();
+    });
+  }
+  if (panel && 'MutationObserver' in window) {
+    var mo = new MutationObserver(refresh);
+    if (panelBody) mo.observe(panelBody, { childList: true });
+    if (panelTitle) mo.observe(panelTitle, { childList: true, characterData: true, subtree: true });
+    mo.observe(panel, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  /* 4) «Atrás» recuerda de dónde vienes.
+        Solo las tarjetas de Inicio llaman a openPlaylistView / openLikedView
+        (las filas de Biblioteca empujan a libStack directamente), así que ahí se
+        marca la raíz de la pila con fromHome. Al volver:
+          - con más niveles (playlist -> álbum -> artista) retrocede de uno en uno;
+          - en el último nivel de un recorrido iniciado en Inicio, cierra el panel
+            y te deja en Inicio;
+          - en cualquier otro caso, el comportamiento de siempre.
+        Se envuelve window.__closePanel, así que también cubre el «atrás» nativo. */
+  ['openPlaylistView', 'openLikedView'].forEach(function(name){
+    var orig = window[name];
+    if (typeof orig !== 'function') return;
+    window[name] = function(){
+      var r = orig.apply(this, arguments);
+      try { if (libStack && libStack[0]) libStack[0].fromHome = !!homeOpen; } catch (e) {}
+      return r;
+    };
+  });
+  var origClosePanel = window.__closePanel;
+  if (typeof origClosePanel === 'function') {
+    window.__closePanel = function(){
+      try {
+        if (panelOpen && homeOpen && panelTab === 'lib' && libStack.length === 2 && libStack[0] && libStack[0].fromHome) {
+          setPanelOpen(false);
+          restorePanelFocus();
+          return;
+        }
+      } catch (e) {}
+      var r = origClosePanel.apply(this, arguments);
+      refresh();
+      return r;
+    };
+  }
+  /* Cierre completo del panel (lo que el Dock espera de panelClose.click()):
+     el chevron cambia el click del usuario a «un nivel», asi que el Dock
+     usa este helper para seguir cerrando del todo (§74). */
+  window.__musFullClosePanel = function(){
+    /* Sin rastro del recorrido anterior: fuera la bandera fromHome y la
+       raiz de la pila vuelve a {type:'home'} (el Dock Biblioteca ya la
+       reconstruia; esto cubre tambien expandir/Inicio desde detalle). */
+    try { libStack = [{ type: 'home' }]; } catch (e) {}
+    try { setPanelOpen(false); restorePanelFocus(); } catch (e) {}
+  };
+  var pc = $('panelClose');
+  if (pc) {
+    var prevClick = pc.onclick;
+    pc.onclick = function(e){
+      if (panel && panel.getAttribute('data-ios-view') === 'detail' && typeof window.__closePanel === 'function') {
+        window.__closePanel();
+        try { if (typeof syncNativeDock === 'function') syncNativeDock(true); } catch (err) {}
+        return;
+      }
+      if (prevClick) return prevClick.call(this, e);
+    };
+  }
+
+  /* 5) Línea fina bajo la cabecera cuando el contenido se desplaza (como UINavigationBar) */
+  var homeHead = document.querySelector('.home-head');
+  var sheetHead = document.querySelector('#panel .sheet-head');
+  function syncHairlines(){
+    var hs = $('homeScroll');
+    if (hs && homeHead) homeHead.classList.toggle('ios-scrolled', hs.scrollTop > 6);
+    if (panelBody && sheetHead) sheetHead.classList.toggle('ios-scrolled', panelBody.scrollTop > 6);
+  }
+  function bindScroll(el){
+    if (!el) return;
+    var ticking = false;
+    el.addEventListener('scroll', function(){
+      if (ticking) return;
+      ticking = true;
+      requestAnimationFrame(function(){ ticking = false; syncHairlines(); });
+    }, { passive: true });
+  }
+  bindScroll($('homeScroll'));
+  bindScroll(panelBody);
+
+  refresh();
 })();
 </script>
 </body>

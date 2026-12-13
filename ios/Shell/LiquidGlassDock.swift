@@ -52,13 +52,17 @@ struct LiquidGlassDockView: View {
     @Namespace private var tabNamespace
 
     var body: some View {
-        if state.isVisible {
-            dockStack
-                .padding(.horizontal, 14)
-                .padding(.bottom, 6)
-                .animation(.spring(response: 0.34, dampingFraction: 0.84), value: state.showMiniPlayer)
-                .animation(.spring(response: 0.30, dampingFraction: 0.82), value: state.activeTab)
+        Group {
+            if state.isVisible {
+                dockStack
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 6)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(.spring(response: 0.38, dampingFraction: 0.86), value: state.isVisible)
+        .animation(.spring(response: 0.34, dampingFraction: 0.84), value: state.showMiniPlayer)
+        .animation(.spring(response: 0.30, dampingFraction: 0.82), value: state.activeTab)
     }
 
     @ViewBuilder
@@ -106,6 +110,7 @@ struct LiquidGlassDockView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Abrir reproductor, \(state.trackTitle)")
 
             Button {
                 hapticLight()
@@ -114,10 +119,12 @@ struct LiquidGlassDockView: View {
                 Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .musSymbolSwap()
                     .frame(width: 34, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(state.isPlaying ? "Pausar" : "Reproducir")
 
             Button {
                 hapticLight()
@@ -130,10 +137,21 @@ struct LiquidGlassDockView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Siguiente")
         }
         .padding(.leading, 8)
         .padding(.trailing, 10)
         .frame(height: 54)
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 24).onEnded { v in
+                let dx = v.translation.width, dy = v.translation.height
+                if dy < -28, abs(dy) > abs(dx) {
+                    hapticLight(); onExpandPlayer()
+                } else if dx < -44, abs(dx) > abs(dy) {
+                    hapticLight(); onNext()
+                }
+            }
+        )
         .overlay(alignment: .bottom) {
             GeometryReader { geo in
                 let clamped = min(max(state.progress, 0), 1)
@@ -156,6 +174,7 @@ struct LiquidGlassDockView: View {
                 .scaledToFill()
                 .frame(width: 38, height: 38)
                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .transition(.opacity)
         } else {
             ZStack {
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -198,6 +217,8 @@ struct LiquidGlassDockView: View {
                         .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(tab.title)
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                 }
             }
             .padding(5)
@@ -228,6 +249,16 @@ struct LiquidGlassDockView: View {
 }
 
 private extension View {
+    /// Play/pausa con transición de símbolo en iOS 17+; en versiones anteriores, igual que antes.
+    @ViewBuilder
+    func musSymbolSwap() -> some View {
+        if #available(iOS 17.0, *) {
+            self.contentTransition(.symbolEffect(.replace))
+        } else {
+            self
+        }
+    }
+
     @ViewBuilder
     func musGlassCapsule(interactive: Bool = true) -> some View {
         if #available(iOS 26.0, *) {

@@ -3790,3 +3790,51 @@ Si en caché solo había un bare `{s}` sin palabras, se intenta la subida
 de nivel antes de persistir y se devuelve `'new'`. Sin respuesta nativa
 útil (o fuera de iOS), el flujo sigue exactamente como antes con
 `fetchOneLrc`. Verificado con `node --check` (3 scripts OK). Sin compilar.
+
+## §74 — Rediseño UI iOS v2 externo integrado (sin compilar, por orden del usuario)
+
+Tanda del auditor externo sobre `mus-ios-interfaz-73/` (CSS + JS + Dock):
+capa solo `html.ios`, sin tocar Lock Screen. Integrado en el árbol sobre
+HEAD `09c80a3` junto a §73, **sin compilar, sin sync-web y sin commit**
+hasta que el usuario lo ordene.
+
+- **CSS**: `ios-ui-v2.css` pegado al final del `<style>` (tras el bloque
+  DJ Offline). Reproductor vertical tipo Apple Music vía rejilla con
+  `display:contents` en `#info/#cardSlot/#card`; Inicio con estantes en
+  carrusel horizontal; panel a pantalla completa con título grande,
+  segmentado solo en raíz/cola/dispositivos y chevron «atrás» en detalle;
+  toast arriba bajo la isla; sin animaciones en bucle (fuera mesh,
+  «respirar» y brillo diagonal en iOS). Adaptación: `margin-bottom:0`
+  en `.row` para que el separador inset quede pegado a la fila.
+- **JS**: `ios-ui-v2(1).js` (la versión con origen en el «atrás») como
+  4.º `<script>` al final del `<body>`. Verificado contra el árbol real:
+  `libStack[0]` es siempre `{type:'home'}`, `openPlaylistView/liked` son
+  síncronas y solo las llaman las tarjetas de Inicio, y `panelClose` es
+  `onclick`, así que envolverlas marcando `fromHome` y envolver
+  `window.__closePanel` es correcto (cubre también el «atrás» nativo,
+  segundo nivel incluido). Adaptaciones: barrido inicial de imágenes ya
+  cargadas (si no, quedarían en `opacity:0` sin su `.ld`) y
+  `aria-label` «Atrás»/«Cerrar» según la vista.
+- **Bug cazado pre-integración**: el chevron cambiaba la semántica de
+  `panelClose.click()`, que el Dock usa para cerrar del todo (pestaña
+  Inicio y expandir mini-player). Nuevo `window.__musFullClosePanel()`
+  (cierre completo) y esos dos call sites apuntan a él; el click del
+  usuario en detalle sigue retrocediendo un nivel.
+- **Swift**: `LiquidGlassDock.swift` externo verbatim (misma API
+  pública, `WebShell` no cambia): spring de entrada/salida,
+  `musSymbolSwap` (iOS 17+, protegido), etiquetas de accesibilidad,
+  swipe en mini-player (arriba abre, izquierda siguiente) y transition
+  en la carátula. Nuestro Dock no tenía la versión extendida, así que
+  la sustitución completa es el diff mínimo revisado línea a línea.
+
+Verificación estática: `node --check` OK en los 4 scripts, balance de
+llaves CSS/Swift OK, copia `ios/web/index.html` intacta (sin sync).
+
+Pendiente de probar en dispositivo al compilar: iPhone pequeño
+(<700 px), horizontal (el reproductor mantiene el diseño anterior salvo
+el encogido de portada en pausa), entrar/salir de letras y rotar
+(`display:contents` en modo letras), salidas del panel sin X en
+raíz/buscar/descargas (Dock Inicio y mini-player), doble disparo
+botón+swipe en el mini-player (`simultaneousGesture`: si salta dos
+veces, pasar a `.gesture` o quitar el `DragGesture`), y que el swipe
+sobre botones no se coma los taps.
