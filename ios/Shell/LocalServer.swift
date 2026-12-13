@@ -25,7 +25,7 @@ final class LocalServer {
     }
 
     private let boundPortLock = NSLock()
-    private var _boundPort: UInt16 = Self.port
+    private var _boundPort: UInt16 = LocalServer.port
     private(set) var boundPort: UInt16 {
         get { boundPortLock.lock(); defer { boundPortLock.unlock() }; return _boundPort }
         set { boundPortLock.lock(); _boundPort = newValue; boundPortLock.unlock() }
