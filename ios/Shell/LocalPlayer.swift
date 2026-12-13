@@ -751,6 +751,16 @@ final class LocalPlayer: NSObject {
                         self.player.play()
                         self.markPlaying(true)
                     }
+                    if self.userWantsPlaying, self.pausedTicks >= 40, self.currentFile.hasPrefix("stream:") {
+                        self.pausedTicks = 0
+                        let stalledFile = self.currentFile
+                        if !self.retryCurrentStreamOnce(reason: "paused-stall", failedFile: stalledFile) {
+                            self.failedNotified = true
+                            self.markPlaying(false)
+                            self.player.pause(); self.player.replaceCurrentItem(with: nil)
+                            self.onError?("stream detenido en pausa", stalledFile)
+                        }
+                    }
                 }
             } else if self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate, self.userWantsPlaying, !self.currentFile.isEmpty {
                 if fromWallTimer {
@@ -963,6 +973,7 @@ final class LocalPlayer: NSObject {
             self.isResolvingStream = false
             self.streamRequestID += 1 // invalida el cancelCheck de la operación en curso
             self.onDebug?("stream-resolve-timeout tok=\(token)")
+            if self.retryCurrentStreamOnce(reason: "resolve-timeout", failedFile: token) { return }
             self.failedNotified = true
             self.markPlaying(false)
             self.endStreamTransition(stopKeepAlive: true)
@@ -1108,7 +1119,7 @@ final class LocalPlayer: NSObject {
             }
             if cancelCheck() { return }
             do {
-                let track = try Innertube.resolveBestOnlineAudio(query: realQuery, expectedMs: durationMs, shouldCancel: cancelCheck)
+                let track = try Innertube.resolveBestOnlineAudio(query: realQuery, expectedMs: durationMs, shouldCancel: cancelCheck, trackId: trackId)
                 guard let url = URL(string: track.url) else {
                     throw NSError(domain: "mus", code: -2, userInfo: [NSLocalizedDescriptionKey: "URL de stream inválida"])
                 }
@@ -1116,7 +1127,6 @@ final class LocalPlayer: NSObject {
                     guard let self, self.streamRequestID == reqID, self.currentFile == token else { return }
                     self.streamResolveWatchdog?.cancel(); self.streamResolveWatchdog = nil
                     self.isResolvingStream = false
-                    self.errStreak = 0
                     self.currentStreamURL = url
                     self.currentStreamHeaders = track.headers
                     let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": track.headers])
@@ -1151,6 +1161,7 @@ final class LocalPlayer: NSObject {
                     self.isResolvingStream = false
                     if (error as NSError).localizedDescription == "cancelled" { return }
                     self.onDebug?("stream-err tok=\(token) msg=\(error.localizedDescription)")
+                    if self.retryCurrentStreamOnce(reason: "resolve-err", failedFile: token) { return }
                     if UIApplication.shared.applicationState != .active, !self.nextLocalList.isEmpty, self.errStreak < 3 {
                         self.errStreak += 1
                         self.nativeNext()
@@ -1166,7 +1177,7 @@ final class LocalPlayer: NSObject {
     }
 
     /// Precarga URL+portada de la siguiente pista online (resolución cacheada 45 min).
-    func prefetchOnlineStream(query: String, coverUrl: String, expectedMs: Double) {
+    func prefetchOnlineStream(query: String, coverUrl: String, expectedMs: Double, trackId: String = "") {
         if !coverUrl.isEmpty {
             lastOnlineNeighborCover = coverUrl
             prefetchCover(urlString: coverUrl)
@@ -1179,7 +1190,7 @@ final class LocalPlayer: NSObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.prefetchRequestID == pID else { return }
             self.prefetchQueue.addOperation { [weak self] in
-                _ = try? Innertube.resolveBestOnlineAudio(query: q, expectedMs: expectedMs, shouldCancel: { [weak self] in
+                _ = try? Innertube.resolveBestOnlineAudio(query: q, expectedMs: expectedMs, trackId: trackId, shouldCancel: { [weak self] in
                     guard let self else { return true }
                     return !self.prefetchStillCurrent(pID)
                 })
@@ -1222,7 +1233,7 @@ final class LocalPlayer: NSObject {
         nextLocalCtx = m.ctx == 1
         nextLocalList = m.list
         if let next = nextLocalList.first, let q = next.q, !q.isEmpty, (next.lf ?? "").isEmpty {
-            prefetchOnlineStream(query: q, coverUrl: next.c, expectedMs: next.d)
+            prefetchOnlineStream(query: q, coverUrl: next.c, expectedMs: next.d, trackId: next.id ?? "")
         }
         preheatNeighborsInForeground()
     }
@@ -1290,7 +1301,7 @@ final class LocalPlayer: NSObject {
                                  durationMs: tr.d, startMs: 0, token: tr.f, coverBase: nil, trackId: tr.id ?? "")
                 currentTrackId = tr.id ?? ""
                 if let next = nextLocalList.first, let nq = next.q, !nq.isEmpty, (next.lf ?? "").isEmpty {
-                    prefetchOnlineStream(query: nq, coverUrl: next.c, expectedMs: next.d)
+                    prefetchOnlineStream(query: nq, coverUrl: next.c, expectedMs: next.d, trackId: next.id ?? "")
                 }
                 return
             }
@@ -2464,7 +2475,7 @@ final class LocalPlayer: NSObject {
             tallJpegHashes.remove(fk)
             return
         }
-        Task.detached(priority: .medium) { [weak self] in
+        enqueueArt(priority: .low, qos: .utility) { [weak self] in
             let resolvedFB: Bool
             var provFB = false
             var decJStore: ArtworkHybridV12.Decision? = nil
@@ -2537,6 +2548,7 @@ final class LocalPlayer: NSObject {
                     guard let self else { return }
                     self.generatingHashes.remove(gkey)
                     if !FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_1x1v3.mp4").path) || self.existingTallClip(hash: hash) == nil {
+                        self.artFailAt = self.artFailAt.filter { Date().timeIntervalSince($0.value) < 3600 }
                         self.artFailAt[hash] = Date()
                     } else {
                         self.artFailAt.removeValue(forKey: hash)
@@ -2544,12 +2556,14 @@ final class LocalPlayer: NSObject {
                     if self.artHash() == hash { self.publish() }
                 }
             }
-            ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir, fullBleed: fb, allowBackground: bgNow) { [weak self] in
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.artHash() == hash else { return }
-                    self.lastWebClassicSig = ""
-                    self.publish()
-                    self.requestPrimary27(force: true)
+            if self?.artHash() == hash {
+                ArtworkVideoMaker.makeClips(image: img, hash: hash, dir: dir, fullBleed: fb, allowBackground: bgNow) { [weak self] in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.artHash() == hash else { return }
+                        self.lastWebClassicSig = ""
+                        self.publish()
+                        self.requestPrimary27(force: true)
+                    }
                 }
             }
         }
@@ -2684,7 +2698,7 @@ final class LocalPlayer: NSObject {
             let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
             let tall = dir.appendingPathComponent(self.tallClipName(hash, fullBleed: resolvedFB))
             if !(FileManager.default.fileExists(atPath: sq.path) && FileManager.default.fileExists(atPath: tall.path) && !provFB && !self.tallClipNeedsVision(hash)) {
-                ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir, fullBleed: resolvedFB)
+                if self.artHash() == hash { ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir, fullBleed: resolvedFB) }
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }

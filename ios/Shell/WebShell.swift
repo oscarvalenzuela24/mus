@@ -56,10 +56,10 @@ if (!window.NativeBridge) {
     ytSearchResult: function(id){ return __cache['search:' + id] || ''; },
     ytDownload: function(v, b, d){ var id = ++__seq; call('ytDownload', [v, b, id, d || 0]); return id; },
     ytCancel: function(id){ call('ytCancel', [id]); },
-    playOnlineStreamNative: function(q, t, a, c, d, s2, tk){ var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {} call('playOnlineStreamNative', [q, t, a, c, d || 0, s2 || 0, tk || '', cb]); },
-    prefetchOnlineStream: function(q, c, d){ call('prefetchOnlineStream', [q, c || '', d || 0]); },
+    playOnlineStreamNative: function(q, t, a, c, d, s2, tk){ var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {} return call('playOnlineStreamNative', [q, t, a, c, d || 0, s2 || 0, tk || '', cb]); },
+    prefetchOnlineStream: function(q, c, d, t){ call('prefetchOnlineStream', [q, c || '', d || 0, t || '']); },
     downloadStatus: function(id){ return __cache['dl:' + id] || 'working'; },
-    deleteDownload: function(f){ call('deleteDownload', [f]); },
+    deleteDownload: function(f){ window.__listDlAt = 0; call('deleteDownload', [f]); },
     playLocalFileNative: function(f, s, d){ call('playLocalFileNative', [f, s || 0, d || 0]); },
     setNextLocal: function(f, r){ call('setNextLocal', [f, r]); },
     regenArtwork: function(){ call('regenArtwork', []); },
@@ -692,6 +692,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var pendingLocalEnded = false
     private var pendingEndedFile = ""
     private var pendingLocalError: (String, String)?
+    private var pendingDeliverRetries = 0
     private var bridgePageGen = 0
     private var audioTechGen = 0
     private var lastLocalStateFile = ""
@@ -732,7 +733,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             // Sin cambios no hay que despertar al WebContent (localState/debug se empujaban 0,5-2 s sin parar).
             if !force, self.pendingCache[cacheKey] == value { return }
             if self.pendingCache.count > 80 {
-                let stale = self.pendingCache.keys.filter { $0.hasPrefix("dl:") || $0.hasPrefix("search:") }.sorted {
+                let stale = self.pendingCache.keys.filter { k in
+                    guard k.hasPrefix("dl:") || k.hasPrefix("search:") else { return false }
+                    let v = self.pendingCache[k] ?? ""
+                    return !(v.hasPrefix("done:") || v.hasPrefix("error:"))
+                }.sorted {
                     let na = Int($0.split(separator: ":").last ?? "") ?? 0
                     let nb = Int($1.split(separator: ":").last ?? "") ?? 0
                     return na < nb
@@ -804,6 +809,13 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     /// Entrega fin/error pendientes con handler obligatorio (throw si falta):
     /// solo se limpian las flags (y solo se descartan comandos de avance) con exito confirmado.
     @discardableResult
+    private func schedulePendingRedeliver() {
+        guard pendingDeliverRetries < 3 else { return }
+        pendingDeliverRetries += 1
+        let delays = [2.0, 6.0, 15.0]
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
+    }
+
     private func deliverPendingEndedError() -> Bool {
         guard pendingLocalEnded || pendingLocalError != nil else { return false }
         let wasEnded = pendingLocalEnded
@@ -814,14 +826,20 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         }
         if wasEnded {
             webView?.evaluateJavaScript("window.__localNativeEnded ? window.__localNativeEnded(\(jsQuote(f))) : (() => { throw new Error('no-handler') })()") { [weak self] _, e in
-                guard let self, e == nil, self.pendingEndedFile == f else { return }
+                guard let self else { return }
+                if e != nil { self.schedulePendingRedeliver(); return }
+                guard self.pendingEndedFile == f else { return }
+                self.pendingDeliverRetries = 0
                 self.pendingLocalEnded = false; self.pendingEndedFile = ""
                 dropAdvance()
             }
         }
         if let err {
             webView?.evaluateJavaScript("window.__localNativeError ? window.__localNativeError(\(jsQuote(err.0)), \(jsQuote(err.1))) : (() => { throw new Error('no-handler') })()") { [weak self] _, e2 in
-                guard let self, e2 == nil, self.pendingLocalError?.1 == err.1 else { return }
+                guard let self else { return }
+                if e2 != nil { self.schedulePendingRedeliver(); return }
+                guard self.pendingLocalError?.1 == err.1 else { return }
+                self.pendingDeliverRetries = 0
                 self.pendingLocalError = nil
                 dropAdvance()
             }
@@ -923,7 +941,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                           let img = UIImage(data: data) else {
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.dockArtKey == raw else { return }
-                            self.dockArtKey = ""; self.dockState.artwork = nil
+                            self.dockState.artwork = nil
                         }
                         return
                     }
@@ -939,14 +957,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
         guard let url = URL(string: raw),
               let scheme = url.scheme, scheme == "https" || scheme == "http" else {
-            dockArtKey = ""; dockState.artwork = nil
+            dockState.artwork = nil
             return
         }
         let task = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let data, let img = UIImage(data: data) else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.dockArtKey == raw else { return }
-                    self.dockArtKey = ""; self.dockState.artwork = nil
+                    self.dockState.artwork = nil
                 }
                 return
             }
@@ -1176,7 +1194,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         case "setNativeVolume":
             player.setUserVolume(Float(n(0)))
         case "prefetchOnlineStream":
-            player.prefetchOnlineStream(query: s(0), coverUrl: s(1), expectedMs: n(2))
+            player.prefetchOnlineStream(query: s(0), coverUrl: s(1), expectedMs: n(2), trackId: s(3))
         case "deleteDownload":
             if let safe = MusSchemeHandler.safeName(s(0)) {
                 let fm = FileManager.default

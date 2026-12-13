@@ -4024,3 +4024,99 @@ discrimina (stream-resolve-timeout / stream-dur-* / yt-playability
 Las instancias Piped/Invidious por defecto estan muertas hoy (sonda
 en vivo): el rescate real es ANDROID_VR/VISIONOS; Piped JS solo
 sirve con instancia propia (`sp_piped`).
+
+## §78 — Optimizacion sin romper espacios + letras instantaneas + auditoria global por zonas
+
+Cuatro auditorias (agente especial global iOS + letras + streaming +
+descargas) sobre HEAD 722eaf4. Cambios, todos de bajo riesgo y con los
+espacios/layout verificados intactos salvo la portada vertical:
+
+**Letras con respuesta inmediata (la queja principal)**
+- `loadLyrics` reordenado: lo local primero y al instante — bare de
+  cache o `.lrc` de disco se MUESTRA enseguida (con las palabras de
+  sus tags `<mm:ss>` si las trae) y el agregador nativo queda como
+  MEJORA en segundo plano que reemplaza si llega algo mejor y sigue
+  siendo la misma cancion. Antes, offline con disco, se esperaba la
+  cascada de red entera (techo 42,5s/60s) antes de leer el fichero.
+  El hit local se persiste tambien en localStorage (antes solo mem).
+- Gate offline real (`navigator.onLine === false`): sin red no se
+  pide nativo ni LRCLIB JS, nota inmediata (sin envenenar la cache
+  negativa). Online el orden de calidad no cambia.
+- Single-flight JS de letras (`nativeLyricsFlight`) compartido por
+  `loadLyrics`, `fetchNativeKaraokeLyrics` y el precalentado: una
+  sola cascada por cancion (antes podian correr 2-3 en paralelo).
+  Race de descarga 12s->25s coherente con el nuevo deadline Swift.
+- Swift `LyricsService`: deadline global 20s comprobado entre
+  proveedores (KuGou/LRCLIB ya no se lanzan si LyricsPlus agoto el
+  tiempo), y la cache se busca tambien sin sufijo `-d<seg>` (un dur
+  presente/ausente entre llamadas ya no fuerza otra cascada).
+- `saveFile` del `.lrc` ya no se espera en `ensureLyricsCached`
+  (localStorage manda; el disco escribe detras, sin bloquear colas).
+
+**Streaming/descargas (restos de las auditorias)**
+- `search()` tambien protege su `visitorData` con reintento (el fix
+  §77 solo cubria `resolveAudio`); waiter de visitor con deadline
+  total; cooldown 300s en cualquier status no-OK y en throws del
+  player; pasada HLS sin URLs duplicadas; Subsonic de streaming con
+  cancelacion; `bestAny` ya no se cachea (la cache lo rechazaba
+  siempre: re-resolucion en cada play).
+- LocalPlayer: un fallo de RESOLUCION (catch y watchdog) reintenta
+  una vez con `retryCurrentStreamOnce` antes de entregar error;
+  stall en `.paused` tras ready escala a reintento/error a los ~20s
+  (antes: silencio indefinido); sin reset de `errStreak` al adjuntar.
+- Cache de streams por query+trackId (dos versiones mismo titulo ya
+  no se devuelven la URL equivocada; el prefetch pasa el id por todos
+  los caminos) y expulsion de las entradas mas proximas a expirar
+  (antes `removeAll` al pasar de 40).
+- WebShell: `deliverPendingEndedError` reintenta 2/6/15s si la
+  entrega falla; la poda de `pendingCache` nunca expulsa terminales
+  `dl:` done:/error:; el shim devuelve la promesa de
+  `playOnlineStreamNative` y JS la encadena a `handleStreamError`;
+  `deleteDownload` invalida el throttle de `listDownloads` (+refresco
+  del miss-memo de intercepcion); la caratula del dock ya no se
+  re-descarga cada 1-2s cuando la URL esta rota (se conserva la clave).
+- JS: `recoverLocal` con races (getCurrentState 3s, activateSdkRace)
+  — si el SDK cuelga al volver de segundo plano ya no queda
+  bloqueado para siempre; `__sdkWatch` con guarda in-flight;
+  rescate por disco con REINTENTOS en ambas rutas de descarga (el
+  shim cachea el listado 5s: un solo `find` leia la lista vieja) y
+  deadlines a 1500s coherentes con el peor caso Swift (~1470s);
+  `playYouTubeInstead` con extension tras bloqueo y cancelacion si
+  cambia el token a mitad de descarga; el mapa de errores se marca
+  DESPUES de manejar (si el handler lanzaba, la reentrega se perdia);
+  `expectTrack.fb` no se desarma si la pista del fallback llega
+  pausada; `streamMirrorIndex` busca el id en otra posicion si el
+  indice miente; filas de ajustes: instancia Piped propia (prompt,
+  guarda `sp_piped` y la manda a `setMusicSources` — la maquinaria
+  Swift ya existia; timeouts del cascada fallback 5s->3s).
+
+**Optimizacion / no romperse con el tiempo**
+- `findLocalHit` con indice unico (mapas spid/base construidos una
+  vez por lista; antes: hasta ~300 escaneos con JSON.parse por
+  descarga en cada cambio de pista, y re-escaneo por poll del SDK
+  cuando no habia copia — ahora con memo de miss por cancion).
+- Operaciones de arte obsoletas ya no renderizan clips (guarda de
+  vigencia por hash) y el tall-JPEG entra en la cola serial de arte
+  en vez de detached paralelo; `artFailAt` podado a 1h.
+- Caches JS acotadas al escribir: `mem` de letras (helper unico
+  `setLrcMem`, 7 sitios), `artMem`, `palCache`, `pageCache` (80),
+  `__streamTracks` (32) y mapas consumed de fin/error (64).
+
+**UI pedida por el usuario**
+- Barra de progreso COMO ANTES: color del album que se difumina a
+  blanco a lo largo — `#fill`/`#homeFill` en degradado `--edge -> #fff` y el
+  mini-player con `LinearGradient` color->blanco sobre el relleno
+  (sin --edge sigue el primario de siempre). El #cur sigue en --edge.
+- Vertical sin letras: la portada ocupa el espacio vacio — `#cw` en
+  solo se estira al alto de su fila (contenedor con alto definido:
+  `100cqh` ya significa algo), tope de tamano 440->620px y aire
+  meta/times 22->14px respetando safe-areas. Horizontal intacto.
+
+Diferido a proposito (riesgo > beneficio ahora): mirrors de
+LyricsPlus en paralelo con TaskGroup, HLS para DESCARGAR (remux),
+prefetch de la letra de la siguiente pista; instancias Piped
+publicas por defecto (las verificadas hoy estan muertas: el usuario
+puede poner la suya en Ajustes).
+
+Verificado pre-compilacion: node --check OK (4 scripts), llaves CSS
+y Swift equilibradas (Downloads +9/+9 sobre §77).

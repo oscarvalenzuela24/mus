@@ -74,9 +74,16 @@ final class LyricsService {
         let cacheURL = Self.cacheFileURL(artist: primaryArtist, title: cleanTitle, durationMs: Int(durationMs))
 
         Task.detached(priority: .userInitiated) {
+            let startedAt = Date()
             var cachedBest: SyncedLyrics? = nil
-            if let cachedL = Self.cachedLyrics(at: cacheURL) {
-                if !forceRefresh, cachedL.syncLevel >= .word, let txt = Self.readCache(at: cacheURL) {
+            var effCacheURL = cacheURL
+            var cachedL = Self.cachedLyrics(at: cacheURL)
+            if cachedL == nil, durationMs > 0, let altURL = Self.cacheFileURL(artist: primaryArtist, title: cleanTitle, durationMs: 0), let altL = Self.cachedLyrics(at: altURL) {
+                cachedL = altL
+                effCacheURL = altURL
+            }
+            if let cachedL {
+                if !forceRefresh, cachedL.syncLevel >= .word, let txt = Self.readCache(at: effCacheURL) {
                     await MainActor.run { completion(id, txt) }
                     return
                 }
@@ -99,7 +106,7 @@ final class LyricsService {
             if let lp = await Self.fetchLyricsPlus(title: cleanTitle, artist: primaryArtist, album: album, durationSec: durSec) {
                 consider(lp)
                 if lp.syncLevel >= .word {
-                    if let cb = cachedBest, cb.syncLevel > lp.syncLevel, let txt = Self.readCache(at: cacheURL) {
+                    if let cb = cachedBest, cb.syncLevel > lp.syncLevel, let txt = Self.readCache(at: effCacheURL) {
                         await MainActor.run { completion(id, txt) }
                     } else {
                         Self.debugLog?("lyr ok \(lp.source) level=\(lp.syncLevel.rawValue)")
@@ -111,10 +118,10 @@ final class LyricsService {
             }
 
             // 2. KuGou KRC (palabra por palabra) con respaldo LRC
-            if let kg = await Self.fetchKuGou(title: cleanTitle, artist: primaryArtist, durationMs: Int(durationMs)) {
+            if Date().timeIntervalSince(startedAt) <= 20, let kg = await Self.fetchKuGou(title: cleanTitle, artist: primaryArtist, durationMs: Int(durationMs)) {
                 consider(kg)
                 if kg.syncLevel >= .word {
-                    if let cb = cachedBest, cb.syncLevel > kg.syncLevel, let txt = Self.readCache(at: cacheURL) {
+                    if let cb = cachedBest, cb.syncLevel > kg.syncLevel, let txt = Self.readCache(at: effCacheURL) {
                         await MainActor.run { completion(id, txt) }
                     } else {
                         Self.debugLog?("lyr ok \(kg.source) level=\(kg.syncLevel.rawValue)")
@@ -126,14 +133,14 @@ final class LyricsService {
             }
 
             // 3. LRCLIB (catálogo amplio por línea + texto plano)
-            if best == nil || best!.syncLevel < .word {
+            if (best == nil || best!.syncLevel < .word), Date().timeIntervalSince(startedAt) <= 20 {
                 if let lrc = await Self.fetchLRCLIB(title: cleanTitle, artist: primaryArtist, album: album, durationSec: durSec) {
                     consider(lrc)
                 }
             }
 
             if let finalLyrics = best {
-                if let cb = cachedBest, cb.syncLevel > finalLyrics.syncLevel, let txt = Self.readCache(at: cacheURL) {
+                if let cb = cachedBest, cb.syncLevel > finalLyrics.syncLevel, let txt = Self.readCache(at: effCacheURL) {
                     await MainActor.run { completion(id, txt) }
                 } else {
                     Self.debugLog?("lyr ok \(finalLyrics.source) level=\(finalLyrics.syncLevel.rawValue)")

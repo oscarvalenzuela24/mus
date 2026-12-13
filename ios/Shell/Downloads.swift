@@ -390,8 +390,10 @@ enum Innertube {
             return v
         }
         if let semW = visitorFetchSem {
+            let waitBeganW = Date()
             visitorLock.unlock()
             while semW.wait(timeout: .now() + 0.5) == .timedOut {
+                if Date().timeIntervalSince(waitBeganW) > deadlineSec + 10 { throw err("timeout visitorData") }
                 if shouldCancel?() == true { throw err("cancelled") }
                 // Otro waiter pudo consumir la unica señal: si el cache ya
                 // esta poblado, salir ya en vez de esperar para siempre (§75).
@@ -497,7 +499,15 @@ enum Innertube {
             debugLog?("ytm fallback: \(error.localizedDescription)")
         }
         if shouldCancel?() == true { throw err("cancelled") }
-        let vd = try ensureVisitorData(timeoutSec: min(timeoutSec, 12), deadlineSec: min(remainingSec(), 20), shouldCancel: shouldCancel)
+        let vd: String
+        do {
+            vd = try ensureVisitorData(timeoutSec: min(timeoutSec, 12), deadlineSec: min(remainingSec(), 20), shouldCancel: shouldCancel)
+        } catch {
+            if shouldCancel?() == true { throw error }
+            debugLog?("search vd reintento: \(error.localizedDescription)")
+            invalidateVisitorData()
+            vd = try ensureVisitorData(timeoutSec: min(timeoutSec, 12), deadlineSec: min(remainingSec(), 20), shouldCancel: shouldCancel)
+        }
         // Respaldo WEB primero (devuelve videoRenderer consistente); VISIONOS solo si WEB devuelve vacío.
         let webBody: [String: Any] = [
             "context": ["client": ["clientName": "WEB", "clientVersion": "2.20260707.01.00", "hl": "en", "gl": "US", "visitorData": vd]],
@@ -898,7 +908,7 @@ enum Innertube {
                         let reason = ps?["reason"] as? String ?? ""
                         lastError = err("\(c.key): \(status) \(reason)")
                         debugLog?("yt-playability \(c.key) \(status) \(reason)")
-                        if status == "LOGIN_REQUIRED" { markClientCooldown(c.key, seconds: 600) }
+                        if status == "LOGIN_REQUIRED" { markClientCooldown(c.key, seconds: 600) } else { markClientCooldown(c.key, seconds: 300) }
                         continue
                     }
                     let sd = d["streamingData"] as? [String: Any]
@@ -957,6 +967,7 @@ enum Innertube {
                 } catch {
                     if shouldCancel?() == true { throw error }
                     lastError = error
+                    markClientCooldown(c.key, seconds: 300)
                 }
             }
 
@@ -965,7 +976,9 @@ enum Innertube {
         }
         // Pasada 2 (tras agotar intentos con visitor fresco): HLS verificando playlist hija.
         if allowHLS {
-            for cand in hlsFallbacksAll {
+            var seenHLS = Set<String>()
+            let hlsDedup = hlsFallbacksAll.filter { seenHLS.insert($0.track.url).inserted }
+            for cand in hlsDedup {
                 if shouldCancel?() == true { throw err("cancelled") }
                 if Date().timeIntervalSince(resolveStart) > resolveCap { break }
                 let probe = probePlayable(cand.track, isHLS: true, shouldCancel: shouldCancel, finishBy: resolveStart.addingTimeInterval(resolveCap))
@@ -1004,10 +1017,10 @@ enum Innertube {
     }
 
     static func invalidateStreamCache(query: String) {
-        let key = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else { return }
+        let base = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return }
         streamCacheLock.lock()
-        streamCache.removeValue(forKey: key)
+        streamCache = streamCache.filter { $0.key != base && !$0.key.hasPrefix(base + "|") }
         streamCacheLock.unlock()
     }
 
@@ -1023,8 +1036,8 @@ enum Innertube {
         return URL(string: rawURL + (rawURL.contains("?") ? "&" : "?") + rangeVal)
     }
 
-    static func resolveBestOnlineAudio(query: String, expectedMs: Double, shouldCancel: (() -> Bool)? = nil) throws -> AudioTrack {
-        let key = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+    static func resolveBestOnlineAudio(query: String, expectedMs: Double, shouldCancel: (() -> Bool)? = nil, trackId: String = "") throws -> AudioTrack {
+        let key = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) + (trackId.isEmpty ? "" : "|" + trackId)
         var myFlightSem: DispatchSemaphore?
         let waitBegan = Date()
         while true {
@@ -1061,17 +1074,20 @@ enum Innertube {
         }
 
         let overallDeadline = Date().addingTimeInterval(35)
-        func cacheAndReturn(_ track: AudioTrack) -> AudioTrack {
+        func cacheAndReturn(_ track: AudioTrack, cache: Bool = true) -> AudioTrack {
             let nowC = Date()
             var expAt = nowC.addingTimeInterval(45 * 60)
             if let urlExp = urlExpireDate(track.url) {
                 expAt = min(expAt, urlExp.addingTimeInterval(-120))
             }
-            if expAt > nowC.addingTimeInterval(30) {
+            if cache, expAt > nowC.addingTimeInterval(30) {
                 streamCacheLock.lock()
                 if streamCache.count > 40 {
                     streamCache = streamCache.filter { $0.value.expiresAt > nowC }
-                    if streamCache.count > 40 { streamCache.removeAll() }
+                    if streamCache.count > 40 {
+                        let byExpiry = streamCache.sorted { $0.value.expiresAt < $1.value.expiresAt }
+                        for (k2, _) in byExpiry.prefix(streamCache.count - 40) { streamCache.removeValue(forKey: k2) }
+                    }
                 }
                 streamCache[key] = (track, expAt)
                 streamCacheLock.unlock()
@@ -1079,7 +1095,7 @@ enum Innertube {
             return track
         }
         if MusicSources.shared.config.priority == .subsonicFirst, shouldCancel?() != true,
-           let st = MusicSources.shared.resolveSubsonicSync(query: query, expectedMs: expectedMs) {
+           let st = MusicSources.shared.resolveSubsonicSync(query: query, expectedMs: expectedMs, shouldCancel: shouldCancel) {
             let codecUp = st.codec.uppercased()
             let mime = codecUp.contains("FLAC") ? "audio/flac" : codecUp.contains("ALAC") ? "audio/alac" : codecUp.contains("MP3") ? "audio/mpeg" : "audio/mp4"
             return cacheAndReturn(AudioTrack(url: st.url.absoluteString, mime: mime, bitrate: st.bitrateKbps * 1000, headers: st.headers, lengthMs: 0))
@@ -1144,7 +1160,7 @@ enum Innertube {
         if let bb = bestAny {
             // Ultimo recurso (§77): reproducible aunque la version difiera >90 s.
             debugLog?("stream-dur-last diff=\(Int(bb.diffMs / 1000))s")
-            return cacheAndReturn(bb.track)
+            return cacheAndReturn(bb.track, cache: false)
         }
         throw lastErr ?? err("ningún candidato online reproducible")
     }

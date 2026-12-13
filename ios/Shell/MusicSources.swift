@@ -221,7 +221,7 @@ final class MusicSources {
 
         for base in cfg.pipedInstances {
             guard let url = URL(string: "\(base)/streams/\(videoId)") else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 5)
+            var req = URLRequest(url: url, timeoutInterval: 3)
             req.setValue("mus/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
             guard let (data, resp) = try? await URLSession.shared.data(for: req),
                   (resp as? HTTPURLResponse)?.statusCode == 200,
@@ -251,7 +251,7 @@ final class MusicSources {
 
         for base in cfg.invidiousInstances {
             guard let url = URL(string: "\(base)/api/v1/videos/\(videoId)?fields=adaptiveFormats") else { continue }
-            var req = URLRequest(url: url, timeoutInterval: 5)
+            var req = URLRequest(url: url, timeoutInterval: 3)
             req.setValue("mus/1.0 (iOS)", forHTTPHeaderField: "User-Agent")
             guard let (data, resp) = try? await URLSession.shared.data(for: req),
                   (resp as? HTTPURLResponse)?.statusCode == 200,

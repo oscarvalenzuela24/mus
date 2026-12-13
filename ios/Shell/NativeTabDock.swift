@@ -201,7 +201,7 @@ private struct MusMiniPlayerView: View {
         return GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.14))
-                Capsule().fill(edgeColor).frame(width: max(0, geo.size.width * p))
+                Capsule().fill(state.edgeHex.isEmpty ? AnyShapeStyle(Color.primary.opacity(0.7)) : AnyShapeStyle(LinearGradient(colors: [edgeColor, Color.white], startPoint: .leading, endPoint: .trailing))).frame(width: max(0, geo.size.width * p))
             }
         }
         .frame(height: 2)
