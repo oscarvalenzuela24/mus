@@ -4120,3 +4120,114 @@ puede poner la suya en Ajustes).
 
 Verificado pre-compilacion: node --check OK (4 scripts), llaves CSS
 y Swift equilibradas (Downloads +9/+9 sobre §77).
+
+## §79 — Bateria/calor sin perder calidad + DJ Offline muy mejorado + espacios de las capturas + Solo Spotify
+
+Auditorias: agente especial global iOS + zonas bateria, DJ Offline e
+interfaz (con las capturas del usuario como evidencia). Sin tocar
+arquitecturas verificadas; cada cambio es local y reversible.
+
+**Espacios (lo que se veia en las capturas)**
+- El desborde horizontal del panel NO era el padding de la hoja
+  (box-sizing global ya existia): era el scroll-x del cuerpo +
+  botones que pierden `border-box` por `all:unset`. Fix iOS-only:
+  `.sheet-body`/`.home-scroll` con `overflow-x:hidden`, botones
+  (.tab/.mus-pill-btn/.mus-chip/.rowdel/.mus-card) con
+  `box-sizing:border-box; width:auto`, boton Buscar del buscador
+  oculto en iOS (el teclado ya envia), `.dlwrap` con alineacion
+  centrada y `min-width:0`, `.rowdel` 44x44 centrado (fuera las
+  columnas altisimas), tarjeta DJ con `min-width:0` en el info.
+- La nota inferior del panel quedaba bajo el Dock flotante: en
+  iOS 26 el safe area del web NO incluye tab bar + accesorio
+  (confirmado en capturas). `reservedBottomInsetPx` iOS 26 pasa a
+  128 con mini-player / 72 sin el; CSS con `max(env, var)` una sola
+  vez en `.sheet` (levanta nota y cuerpo) y `#panelBody` solo con
+  respiro de 18px. En <26 sin cambios de comportamiento.
+- **Escuchar en solo-Spotify**: toggle nuevo «Solo dispositivos
+  Spotify» (persistencia `sp_dev_only_spotify`, solo iOS, visible
+  siempre para poder quitarlo). Activado (defecto en iOS) oculta
+  streaming nativo, fuentes/Subsonic/Piped, recargar letras,
+  diagnostico, regenerar portadas y volumen; quedan este equipo,
+  renombrar, la lista de dispositivos y Desconectar Spotify.
+
+**Bateria/calor (sin bajar calidad visible ni sonora)**
+- Artwork: los encodes completos de clips ya solo corren en primer
+  plano (en background se difieren, el tall estatico cubre el Lock;
+  al desbloquear se completan); precalentamiento de vecinas 6/3 ->
+  2/1 (nominal) y 3->2 (fair).
+- Timers: `tickLoop` a 1000ms oculto y 500ms en pausa sin cambios;
+  karaoke sin trabajo duplicado tickLoop/RAF, RAF a ~30fps y
+  `--p` cuantizado a pasos del 2% (el gradiente se repinta la mitad,
+  imperceptible); `pollPlayer` en local tras 60s de gracia espacia
+  a 45s; `sdkWatch` no pregunta oculto; `musLowPower` 5s->30s;
+  fecha de Inicio formateada solo al cambiar de dia.
+- Swift: `pushLocalState` en primer plano a max 2/s si solo cambia
+  la posicion (play/pausa/fichero siguen al instante);
+  `publish()` local iOS 27 con la misma guarda por firma que la web;
+  poll de Connect bloqueado sonando a 15s (solo con >=10s de tema;
+  el Lock interpola solo).
+- GPU: fuera la animacion del boot invisible, `will-change` del
+  mesh en iOS, y `#coverbg.raw` sin blur CSS (el camino bueno ya
+  usa imagen pre-difuminada en canvas).
+
+**DJ Offline muy mejorado**
+- Normalizacion de verdad: el gain se DERIVA del `rmsDb` ya medido
+  (clamp 0.32..1.0, sin reanalizar), y los temas sin perfil usan la
+  MEDIANA de la biblioteca en vez de 0.85 fijo. Al detener el DJ el
+  volumen ya no salta en el tema actual.
+- Fade efectivo por cancion: `effectiveCrossfadeSec` (min pedido,
+  25% del tema, outro util) usado en el trigger y en la duracion
+  real del cruce — canciones cortas con fade 12s ahora cruzan a ~6s
+  en vez de corte duro. Nuevo chip «No» (sin cruce).
+- El deck saliente debe estar listo para cruzar (margen 1.2s si no):
+  fuera el corte seco + fade-in desde cero inaudible.
+- Orden musical por modo con selector greedy unico: Fiesta sube en
+  rampa al pico al 65% y baja suave (antes: pico inmediato y caida a
+  lo flojo), Chill banda baja 0.32-0.50 (antes terminaba en lo mas
+  fuerte), Todo elige el vecino de energia mas cercano (antes:
+  shuffle puro), Flow conserva su onda con penalizacion a dos
+  cortos (<30s) seguidos en todos los modos.
+- Sin repeticiones hasta agotar: `djPlayedFiles` (se limpia al
+  agotar el ciclo en el replenish) + el historial nativo se anota
+  ANTES del guard de cola vacia (el tema acabado ya no puede ser el
+  primero del bloque siguiente) + veto duro en cuanto queda algo
+  fresco en `buildOrderedSet`.
+- Analisis en segundo plano controlado: epoca + registro en vuelo
+  (parar/rearrancar cancela; dos prepareSet ya no duplican
+  decodificaciones), el resto solo sin Low Power ni calor serious,
+  perfiles de ficheros borrados podados al preparar el set.
+- UX: progreso real del cruce en `djStateJSON` (pildora con % y
+  tarjeta viva sin re-render: «Mezclando -> titulo · %», y el
+  subtitulo de Siguiente deja de quedar rancio), boton «Terminar
+  cruce» (djSkipMix nativo, solo visible mezclando), guard anti
+  doble-tap al arrancar.
+
+**Resto de auditorias (global/streaming)**
+- El play principal JS por fin pasa el `trackId`: play y prefetch
+  comparten cache y single-flight (misma clave) — antes resolvian
+  dos veces la misma cancion. Watchdog JS 42s->80s para no matar el
+  reintento unico de Swift a mitad.
+- `dlHitIndex` ya no queda rancio tras hidratar metas (la firma era
+  solo nombres) y el memo de miss solo se limpia si cambia la lista;
+  `__dlMetaChecked` se marca solo tras guardar la meta.
+- `recoverLocal`: una segunda intencion (force Lock o nueva
+  generacion) se encadena tras la recuperacion en curso en vez de
+  perderse; `__sdkWatch` con token monotone (single-flight sin
+  carreras de limpieza).
+- Entrega de fin/error: los reintentos 2/6/15s se REARMAN al llegar
+  un terminal nuevo o al entregar bien el inicial.
+- Arte del dock: un fallo ya no condena la portada de ese tema (ni
+  re-descarga cada 1-2s): reintento unico a los 30s.
+- `artFailAt` solo se marca si el encode llego a intentarse (las
+  ops saltadas por hash ya no bloquean 60s la portada buena);
+  cache `lyr-*.json` podada (>300 ficheros y >30MB, los mas viejos);
+  `heroFocalCache`/`favTryAt` acotados.
+
+Diferido a proposito: mirrors LyricsPlus en paralelo y beatmatch
+del DJ (necesitan analisis nuevo y prueba en dispositivo), HLS
+para descargar, boosts de gain >1 por AVPlayer (el volumen de
+AVPlayer no pasa de 1; haria falta AVAudioMix), tall-JPEG en la
+cola serial (enqueueArt no admite closures async, §78.1).
+
+Verificado pre-compilacion: node --check OK (4 scripts), llaves
+CSS/Swift equilibradas.

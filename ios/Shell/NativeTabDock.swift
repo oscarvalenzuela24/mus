@@ -66,8 +66,12 @@ final class LiquidGlassDockState: ObservableObject {
     /// iOS 26+: UIKit ya mete tab bar + mini-player en el safe area del web → 0.
     /// iOS < 26: la cápsula del mini-player flota sobre la tab bar → altura propia.
     var reservedBottomInsetPx: Int {
+        if #available(iOS 26.0, *) {
+            // §79 (capturas): el flotante NO va en el safe area del web en iOS 26/27.
+            guard isVisible else { return 0 }
+            return hasActiveTrack ? 128 : 72
+        }
         guard isVisible, hasActiveTrack else { return 0 }
-        if #available(iOS 26.0, *) { return 0 }
         return 68
     }
 }

@@ -56,7 +56,7 @@ if (!window.NativeBridge) {
     ytSearchResult: function(id){ return __cache['search:' + id] || ''; },
     ytDownload: function(v, b, d){ var id = ++__seq; call('ytDownload', [v, b, id, d || 0]); return id; },
     ytCancel: function(id){ call('ytCancel', [id]); },
-    playOnlineStreamNative: function(q, t, a, c, d, s2, tk){ var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {} return call('playOnlineStreamNative', [q, t, a, c, d || 0, s2 || 0, tk || '', cb]); },
+    playOnlineStreamNative: function(q, t, a, c, d, s2, tk, tid){ var cb = ''; try { cb = __musCoverBase(c); } catch (ex) {} return call('playOnlineStreamNative', [q, t, a, c, d || 0, s2 || 0, tk || '', cb, tid || '']); },
     prefetchOnlineStream: function(q, c, d, t){ call('prefetchOnlineStream', [q, c || '', d || 0, t || '']); },
     downloadStatus: function(id){ return __cache['dl:' + id] || 'working'; },
     deleteDownload: function(f){ window.__listDlAt = 0; call('deleteDownload', [f]); },
@@ -99,6 +99,10 @@ if (!window.NativeBridge) {
     updateOfflineDJ: function(mode, fadeSec){ return call('updateOfflineDJ', [mode || '', fadeSec != null ? fadeSec : -1], 45000); },
     stopOfflineDJ: function(){ call('stopOfflineDJ', []); },
     djNext: function(){ call('djNext', []); },
+    djSkipMix: function(){ call('djSkipMix', []); },
+    djSkipMix: function(){ call('djSkipMix', []); },
+    djSkipMix: function(){ call('djSkipMix', []); },
+    djSkipMix: function(){ call('djSkipMix', []); },
     djPrev: function(){ call('djPrev', []); },
     lowPower: function(){ return __cache.lowPower === '1'; }
   };
@@ -407,6 +411,10 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         return c
     }()
     private var dockArtKey: String = ""
+    private var dockArtFailedAt: Date? = nil""
+    private var dockArtFailedAt: Date? = nil""
+    private var dockArtFailedAt: Date? = nil""
+    private var dockArtFailedAt: Date? = nil""
     private var dockArtTask: URLSessionDataTask?
     private var lastDockInsetPx: Int = -1
     private var authSession: ASWebAuthenticationSession?
@@ -483,11 +491,12 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 self.webView?.evaluateJavaScript("window.__localNativeEnded ? window.__localNativeEnded(\(jsQuote(endedFile))) : (() => { throw new Error('no-handler') })()") { [weak self] _, error in
                     guard let self else { return }
                     if error == nil {
-                        if self.pendingEndedFile == endedFile { self.pendingLocalEnded = false; self.pendingEndedFile = "" }
+                        if self.pendingEndedFile == endedFile { self.pendingLocalEnded = false; self.pendingEndedFile = ""; self.pendingDeliverRetries = 0 }
                         return
                     }
                     self.pendingEndedFile = endedFile
                     self.pendingLocalEnded = true
+                    self.pendingDeliverRetries = 0
                     for d in [2.0, 6.0, 15.0] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
                             guard let self, self.pendingLocalEnded, self.pendingEndedFile == endedFile else { return }
@@ -514,10 +523,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                 self.webView?.evaluateJavaScript(js) { [weak self] _, error in
                     guard let self else { return }
                     if error == nil {
-                        if self.pendingLocalError?.1 == failedFile { self.pendingLocalError = nil }
+                        if self.pendingLocalError?.1 == failedFile { self.pendingLocalError = nil; self.pendingDeliverRetries = 0 }
                         return
                     }
                     self.pendingLocalError = (msg, failedFile)
+                    self.pendingDeliverRetries = 0
                     for d in [2.0, 6.0, 15.0] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + d) { [weak self] in
                             guard let self, let err = self.pendingLocalError, err.1 == failedFile else { return }
@@ -693,6 +703,10 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var pendingEndedFile = ""
     private var pendingLocalError: (String, String)?
     private var pendingDeliverRetries = 0
+    private var pendingDeliverRetries = 0
+    private var pendingDeliverRetries = 0
+    private var pendingDeliverRetries = 0
+    private var pendingDeliverRetries = 0
     private var bridgePageGen = 0
     private var audioTechGen = 0
     private var lastLocalStateFile = ""
@@ -816,6 +830,34 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
     }
 
+    private func schedulePendingRedeliver() {
+        guard pendingDeliverRetries < 3 else { return }
+        pendingDeliverRetries += 1
+        let delays = [2.0, 6.0, 15.0]
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
+    }
+
+    private func schedulePendingRedeliver() {
+        guard pendingDeliverRetries < 3 else { return }
+        pendingDeliverRetries += 1
+        let delays = [2.0, 6.0, 15.0]
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
+    }
+
+    private func schedulePendingRedeliver() {
+        guard pendingDeliverRetries < 3 else { return }
+        pendingDeliverRetries += 1
+        let delays = [2.0, 6.0, 15.0]
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
+    }
+
+    private func schedulePendingRedeliver() {
+        guard pendingDeliverRetries < 3 else { return }
+        pendingDeliverRetries += 1
+        let delays = [2.0, 6.0, 15.0]
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
+    }
+
     private func deliverPendingEndedError() -> Bool {
         guard pendingLocalEnded || pendingLocalError != nil else { return false }
         let wasEnded = pendingLocalEnded
@@ -920,7 +962,11 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             dockState.artwork = nil
             return
         }
-        if raw == dockArtKey { return }
+        if raw == dockArtKey {
+            if dockState.artwork != nil { return }
+            if let fa = dockArtFailedAt, Date().timeIntervalSince(fa) < 30 { return }
+            /* fallo anterior hace >30s: reintentar una vez (§79) */
+        }
         dockArtKey = raw
         dockArtTask?.cancel()
         dockArtTask = nil
@@ -941,7 +987,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                           let img = UIImage(data: data) else {
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.dockArtKey == raw else { return }
-                            self.dockState.artwork = nil
+                            self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockState.artwork = nil
                         }
                         return
                     }
@@ -957,14 +1003,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
         guard let url = URL(string: raw),
               let scheme = url.scheme, scheme == "https" || scheme == "http" else {
-            dockState.artwork = nil
+            dockArtFailedAt = Date(); dockState.artwork = nil
             return
         }
         let task = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let data, let img = UIImage(data: data) else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.dockArtKey == raw else { return }
-                    self.dockState.artwork = nil
+                    self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockState.artwork = nil
                 }
                 return
             }
@@ -1306,6 +1352,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             player.djNext()
         case "djPrev":
             player.djPrev()
+        case "djSkipMix":
+            player.djSkipMix()
+        case "djSkipMix":
+            player.djSkipMix()
+        case "djSkipMix":
+            player.djSkipMix()
+        case "djSkipMix":
+            player.djSkipMix()
         default: break
         }
         _ = id // las respuestas largas vuelven por __bridgePush; reply() se usa si hace falta

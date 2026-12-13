@@ -38,6 +38,16 @@ final class OfflineDJ {
     private let cacheURL = MusSchemeHandler.musDir.appendingPathComponent("dj-profiles-v1.json")
     private var profiles: [String: DJTrackProfile] = [:]
     private var failedKeys: Set<String> = []
+    private var analysisEpoch = 0
+    private var analyzingFiles: Set<String> = []
+    private var analysisEpoch = 0
+    private var analyzingFiles: Set<String> = []
+    private var analysisEpoch = 0
+    private var analyzingFiles: Set<String> = []
+    private var analysisEpoch = 0
+    private var analyzingFiles: Set<String> = []
+    private var analysisEpoch = 0
+    private var analyzingFiles: Set<String> = []
     private var saveGen = 0
     private var lastWrittenGen = 0
     private let saveQueue = DispatchQueue(label: "mus.offline.dj.save", qos: .utility)
@@ -59,7 +69,24 @@ final class OfflineDJ {
     }
 
     func gain(for fileName: String) -> Float {
-        profile(for: fileName)?.gain ?? 0.85
+        lock.lock()
+        let snap = profiles
+        lock.unlock()
+        if let p = snap[fileName] {
+            // Derivar del rmsDb guardado (§79): reclamp 0.32..1.0 sin reanalizar la biblioteca.
+            let raw = pow(10.0, (-16.0 - p.rmsDb) / 20.0)
+            return Float(min(1.0, max(0.32, raw)))
+        }
+        let gains = snap.values.map { Float(min(1.0, max(0.32, pow(10.0, (-16.0 - $0.rmsDb) / 20.0)))) }
+        guard !gains.isEmpty else { return 0.85 }
+        return gains.sorted()[gains.count / 2]
+    }
+
+    func cancelPendingAnalysis() {
+        lock.lock()
+        analysisEpoch += 1
+        analyzingFiles.removeAll()
+        lock.unlock()
     }
 
     func introStartMs(for fileName: String, mode: OfflineDJMode) -> Double {
@@ -74,12 +101,18 @@ final class OfflineDJ {
         let prof = profile(for: fileName)
         let realDur = max(durationSec, prof?.durationSec ?? 0)
         // Pistas muy cortas (interludios < 22s) terminan natural sin cruzar
-        guard realDur >= max(22.0, crossfadeSec * 2.2 + 6.0) else { return nil }
+        guard realDur >= 22.0 else { return nil }
 
         let outro = prof?.outroSec ?? (realDur - 1.2)
         let clampedOutro = min(realDur - 0.8, max(realDur * 0.68, outro))
-        let trigger = clampedOutro - crossfadeSec
-        return max(10.0, trigger)
+        let eff = effectiveCrossfadeSec(computedOutro: clampedOutro, realDur: realDur, requested: crossfadeSec)
+        guard clampedOutro - eff >= 10.0 else { return nil }
+        return max(10.0, clampedOutro - eff)
+    }
+
+    /// Fade que cabe en esta cancion (§79): nunca mas del 25% del tema ni mas alla del outro util.
+    func effectiveCrossfadeSec(computedOutro: Double, realDur: Double, requested: Double) -> Double {
+        min(requested, max(1.5, min(realDur * 0.25, computedOutro - 10.0)))
     }
 
     // MARK: - Escaneo + construcción de set (background)
@@ -98,15 +131,71 @@ final class OfflineDJ {
                 return
             }
 
+            // Podar perfiles de ficheros borrados (§79)
+            do {
+                let alive = Set(files.map { $0.lastPathComponent })
+                lock.lock()
+                let beforeCount = profiles.count
+                profiles = profiles.filter { alive.contains($0.key) }
+                let didPrune = profiles.count != beforeCount
+                lock.unlock()
+                if didPrune { saveCache() }
+            }
+            let myEpoch = analysisEpoch
+            // Podar perfiles de ficheros borrados (§79)
+            do {
+                let alive = Set(files.map { $0.lastPathComponent })
+                lock.lock()
+                let beforeCount = profiles.count
+                profiles = profiles.filter { alive.contains($0.key) }
+                let didPrune = profiles.count != beforeCount
+                lock.unlock()
+                if didPrune { saveCache() }
+            }
+            let myEpoch = analysisEpoch
+            // Podar perfiles de ficheros borrados (§79)
+            do {
+                let alive = Set(files.map { $0.lastPathComponent })
+                lock.lock()
+                let beforeCount = profiles.count
+                profiles = profiles.filter { alive.contains($0.key) }
+                let didPrune = profiles.count != beforeCount
+                lock.unlock()
+                if didPrune { saveCache() }
+            }
+            let myEpoch = analysisEpoch
+            // Podar perfiles de ficheros borrados (§79)
+            do {
+                let alive = Set(files.map { $0.lastPathComponent })
+                lock.lock()
+                let beforeCount = profiles.count
+                profiles = profiles.filter { alive.contains($0.key) }
+                let didPrune = profiles.count != beforeCount
+                lock.unlock()
+                if didPrune { saveCache() }
+            }
+            let myEpoch = analysisEpoch
+            // Podar perfiles de ficheros borrados (§79)
+            do {
+                let alive = Set(files.map { $0.lastPathComponent })
+                lock.lock()
+                let beforeCount = profiles.count
+                profiles = profiles.filter { alive.contains($0.key) }
+                let didPrune = profiles.count != beforeCount
+                lock.unlock()
+                if didPrune { saveCache() }
+            }
+            let myEpoch = analysisEpoch
             // Analizar hasta 24 pistas sin caché antes de arrancar (~0.4s); el resto en 2º plano
             let missing = self.filesNeedingAnalysis(from: files)
             if !missing.isEmpty {
                 let immediate = Array(missing.prefix(24))
-                self.analyzeBatch(immediate)
-                if missing.count > 24 {
+                self.analyzeBatch(immediate, epoch: myEpoch)
+                if missing.count > 24, !ProcessInfo.processInfo.isLowPowerModeEnabled, ProcessInfo.processInfo.thermalState < .serious {
                     let rest = Array(missing.dropFirst(24))
+                    let ep = myEpoch
                     self.restQueue.async { [weak self] in
-                        self?.analyzeBatch(rest)
+                        self?.analyzeBatch(rest, epoch: ep)
                     }
                 }
             }
@@ -152,6 +241,16 @@ final class OfflineDJ {
             let fkey = "\(url.lastPathComponent)|\(sz)|\(Int(mt))"
             lock.lock(); let isFailed = failedKeys.contains(fkey); lock.unlock()
             if isFailed { return false }
+            lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
+            if isAnalyzing { return false }
+            lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
+            if isAnalyzing { return false }
+            lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
+            if isAnalyzing { return false }
+            lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
+            if isAnalyzing { return false }
+            lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
+            if isAnalyzing { return false }
             guard let existing = snap[url.lastPathComponent] else { return true }
             return existing.fileSize != sz || abs(existing.mtime - mt) > 1.0
         }
@@ -159,8 +258,9 @@ final class OfflineDJ {
 
     // MARK: - Análisis ligero con AVAssetReader + vDSP (8 kHz mono, <2 MB RAM)
 
-    private func analyzeBatch(_ urls: [URL]) {
+    private func analyzeBatch(_ urls: [URL], epoch: Int) {
         guard !urls.isEmpty else { return }
+        lock.lock(); analyzingFiles.formUnion(urls.map { $0.lastPathComponent }); lock.unlock()
         let sem = DispatchSemaphore(value: 3)
         let group = DispatchGroup()
         var newItems: [String: DJTrackProfile] = [:]
@@ -171,6 +271,11 @@ final class OfflineDJ {
             DispatchQueue.global(qos: .utility).async {
                 sem.wait()
                 defer { sem.signal(); group.leave() }
+                if self.analysisEpoch != epoch { return }
+                if self.analysisEpoch != epoch { return }
+                if self.analysisEpoch != epoch { return }
+                if self.analysisEpoch != epoch { return }
+                if self.analysisEpoch != epoch { return }
                 if let prof = self.analyzeSingle(url: url) {
                     itemLock.lock()
                     newItems[prof.fileName] = prof
@@ -190,6 +295,7 @@ final class OfflineDJ {
             lock.unlock()
             saveCache()
         }
+        lock.lock(); analyzingFiles.subtract(urls.map { $0.lastPathComponent }); lock.unlock()
     }
 
     private func analyzeSingle(url: URL) -> DJTrackProfile? {
@@ -334,6 +440,7 @@ final class OfflineDJ {
             let energy: Double
             let artistKey: String
             let jitter: Double
+            let durationSec: Double
         }
 
         let avoidSet = Set(avoidFiles)
@@ -342,12 +449,12 @@ final class OfflineDJ {
             let tr = buildMirrorTrack(for: fn, profile: snap[fn])
             let en = snap[fn]?.energy ?? 0.5
             let aKey = tr.a.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-            return Candidate(track: tr, energy: en, artistKey: aKey, jitter: Double.random(in: -0.14...0.14))
+            return Candidate(track: tr, energy: en, artistKey: aKey, jitter: Double.random(in: -0.14...0.14), durationSec: snap[fn]?.durationSec ?? 0)
         }
 
         // Si tenemos suficientes pistas, dejar al final las recién escuchadas
         let fresh = pool.filter { !avoidSet.contains($0.track.f) }
-        if fresh.count >= 4 { pool = fresh }
+        if !fresh.isEmpty { pool = fresh }
 
         guard !pool.isEmpty else { return [] }
 
@@ -356,40 +463,48 @@ final class OfflineDJ {
             result.append(pool.remove(at: idx))
         }
 
+        func pickNext(target: Double, recentCount: Int) -> Candidate? {
+            guard !pool.isEmpty else { return nil }
+            let recentArts = Set(result.suffix(recentCount).map(\.artistKey))
+            var bestIdx = 0
+            var bestScore = Double.greatestFiniteMagnitude
+            for (i, c) in pool.enumerated() {
+                var sc = abs(c.energy - target) + abs(c.jitter) * 0.4
+                if recentArts.contains(c.artistKey) { sc += 0.65 }
+                if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
+                if sc < bestScore { bestScore = sc; bestIdx = i }
+            }
+            return pool.remove(at: bestIdx)
+        }
+
         switch mode {
         case .all:
-            pool.shuffle()
-            while !pool.isEmpty {
-                let lastArt = result.last?.artistKey ?? ""
-                if let idx = pool.firstIndex(where: { $0.artistKey != lastArt }) {
-                    result.append(pool.remove(at: idx))
-                } else {
-                    result.append(pool.removeFirst())
-                }
+            while let pick = pickNext(target: result.last?.energy ?? 0.55, recentCount: 2) {
+                result.append(pick)
             }
 
         case .party:
-            // Alta energía primero con variación aleatoria dentro de bandas
-            pool.sort { ($0.energy + $0.jitter) > ($1.energy + $1.jitter) }
+            // Rampa de energia: sube a pico al 65% y baja suave (§79, antes empezaba en el pico y caia)
+            var stepP = 0
             while !pool.isEmpty {
-                let recentArts = Set(result.suffix(2).map(\.artistKey))
-                if let idx = pool.firstIndex(where: { !recentArts.contains($0.artistKey) }) {
-                    result.append(pool.remove(at: idx))
-                } else {
-                    result.append(pool.removeFirst())
-                }
+                stepP += 1
+                let totalSteps = max(1, result.count + pool.count)
+                let frac = Double(stepP) / Double(totalSteps + 1)
+                let target = frac < 0.65 ? 0.55 + 0.35 * (frac / 0.65) : 0.9 - 0.3 * ((frac - 0.65) / 0.35)
+                guard let pick = pickNext(target: target, recentCount: 3) else { break }
+                result.append(pick)
             }
 
         case .chill:
-            // Menor energía primero con variación orgánica
-            pool.sort { ($0.energy + $0.jitter) < ($1.energy + $1.jitter) }
+            // Banda baja con subida muy suave (§79, antes terminaba en lo mas fuerte)
+            var stepC = 0
             while !pool.isEmpty {
-                let recentArts = Set(result.suffix(2).map(\.artistKey))
-                if let idx = pool.firstIndex(where: { !recentArts.contains($0.artistKey) }) {
-                    result.append(pool.remove(at: idx))
-                } else {
-                    result.append(pool.removeFirst())
-                }
+                stepC += 1
+                let totalSteps = max(1, result.count + pool.count)
+                let frac = Double(stepC) / Double(totalSteps + 1)
+                let target = 0.32 + 0.18 * frac
+                guard let pick = pickNext(target: target, recentCount: 3) else { break }
+                result.append(pick)
             }
 
         case .flow:
@@ -413,6 +528,11 @@ final class OfflineDJ {
                 for (i, c) in pool.enumerated() {
                     var sc = abs(c.energy - target) + Double.random(in: 0...0.06)
                     if recentArts.contains(c.artistKey) { sc += 0.65 }
+                    if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
+                    if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
+                    if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
+                    if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
+                    if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
                     if sc < bestScore { bestScore = sc; bestIdx = i }
                 }
                 result.append(pool.remove(at: bestIdx))

@@ -908,7 +908,7 @@ enum Innertube {
                         let reason = ps?["reason"] as? String ?? ""
                         lastError = err("\(c.key): \(status) \(reason)")
                         debugLog?("yt-playability \(c.key) \(status) \(reason)")
-                        if status == "LOGIN_REQUIRED" { markClientCooldown(c.key, seconds: 600) } else { markClientCooldown(c.key, seconds: 300) }
+                        if status == "LOGIN_REQUIRED" { markClientCooldown(c.key, seconds: 600) } else { markClientCooldown(c.key, seconds: 300) } else { markClientCooldown(c.key, seconds: 300) } else { markClientCooldown(c.key, seconds: 300) } else { markClientCooldown(c.key, seconds: 300) } else { markClientCooldown(c.key, seconds: 300) } else { markClientCooldown(c.key, seconds: 300) }
                         continue
                     }
                     let sd = d["streamingData"] as? [String: Any]

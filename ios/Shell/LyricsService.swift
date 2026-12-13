@@ -103,7 +103,7 @@ final class LyricsService {
             }
 
             // 1. LyricsPlus (Apple Music / Musixmatch / Spotify con tiempos por palabra/sílaba)
-            if let lp = await Self.fetchLyricsPlus(title: cleanTitle, artist: primaryArtist, album: album, durationSec: durSec) {
+            if let lp = await Self.fetchLyricsPlus(title: cleanTitle, artist: primaryArtist, album: album, durationSec: durSec, deadline: startedAt.addingTimeInterval(20)) {
                 consider(lp)
                 if lp.syncLevel >= .word {
                     if let cb = cachedBest, cb.syncLevel > lp.syncLevel, let txt = Self.readCache(at: effCacheURL) {
@@ -183,19 +183,148 @@ final class LyricsService {
         return text
     }
 
+    private static func pruneLyricsCache(except keep: URL) {
+        guard let dir = keep.deletingLastPathComponent(), let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        let lyr = names.filter { $0.hasPrefix("lyr-") && $0.hasSuffix(".json") }
+        guard lyr.count > 300 else { return }
+        let withDates: [(String, Date)] = lyr.map { n in
+            let u = dir.appendingPathComponent(n)
+            let mt = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return (n, mt)
+        }
+        var total = 0
+        for (n, _) in withDates { if let sz = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(n).path)[.size] as? NSNumber { total += sz.intValue } }
+        guard total > 30_000_000 else { return }
+        let sorted = withDates.sorted { $0.1 < $1.1 }
+        var remaining = lyr.count
+        var bytes = total
+        for (n, _) in sorted {
+            if remaining <= 240 && bytes <= 24_000_000 { break }
+            let u = dir.appendingPathComponent(n)
+            if u == keep { continue }
+            if let sz = try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber { bytes -= sz.intValue }
+            try? FileManager.default.removeItem(at: u)
+            remaining -= 1
+        }
+    }
+
+    private static func pruneLyricsCache(except keep: URL) {
+        guard let dir = keep.deletingLastPathComponent(), let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        let lyr = names.filter { $0.hasPrefix("lyr-") && $0.hasSuffix(".json") }
+        guard lyr.count > 300 else { return }
+        let withDates: [(String, Date)] = lyr.map { n in
+            let u = dir.appendingPathComponent(n)
+            let mt = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return (n, mt)
+        }
+        var total = 0
+        for (n, _) in withDates { if let sz = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(n).path)[.size] as? NSNumber { total += sz.intValue } }
+        guard total > 30_000_000 else { return }
+        let sorted = withDates.sorted { $0.1 < $1.1 }
+        var remaining = lyr.count
+        var bytes = total
+        for (n, _) in sorted {
+            if remaining <= 240 && bytes <= 24_000_000 { break }
+            let u = dir.appendingPathComponent(n)
+            if u == keep { continue }
+            if let sz = try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber { bytes -= sz.intValue }
+            try? FileManager.default.removeItem(at: u)
+            remaining -= 1
+        }
+    }
+
+    private static func pruneLyricsCache(except keep: URL) {
+        guard let dir = keep.deletingLastPathComponent(), let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        let lyr = names.filter { $0.hasPrefix("lyr-") && $0.hasSuffix(".json") }
+        guard lyr.count > 300 else { return }
+        let withDates: [(String, Date)] = lyr.map { n in
+            let u = dir.appendingPathComponent(n)
+            let mt = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return (n, mt)
+        }
+        var total = 0
+        for (n, _) in withDates { if let sz = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(n).path)[.size] as? NSNumber { total += sz.intValue } }
+        guard total > 30_000_000 else { return }
+        let sorted = withDates.sorted { $0.1 < $1.1 }
+        var remaining = lyr.count
+        var bytes = total
+        for (n, _) in sorted {
+            if remaining <= 240 && bytes <= 24_000_000 { break }
+            let u = dir.appendingPathComponent(n)
+            if u == keep { continue }
+            if let sz = try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber { bytes -= sz.intValue }
+            try? FileManager.default.removeItem(at: u)
+            remaining -= 1
+        }
+    }
+
+    private static func pruneLyricsCache(except keep: URL) {
+        guard let dir = keep.deletingLastPathComponent(), let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        let lyr = names.filter { $0.hasPrefix("lyr-") && $0.hasSuffix(".json") }
+        guard lyr.count > 300 else { return }
+        let withDates: [(String, Date)] = lyr.map { n in
+            let u = dir.appendingPathComponent(n)
+            let mt = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return (n, mt)
+        }
+        var total = 0
+        for (n, _) in withDates { if let sz = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(n).path)[.size] as? NSNumber { total += sz.intValue } }
+        guard total > 30_000_000 else { return }
+        let sorted = withDates.sorted { $0.1 < $1.1 }
+        var remaining = lyr.count
+        var bytes = total
+        for (n, _) in sorted {
+            if remaining <= 240 && bytes <= 24_000_000 { break }
+            let u = dir.appendingPathComponent(n)
+            if u == keep { continue }
+            if let sz = try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber { bytes -= sz.intValue }
+            try? FileManager.default.removeItem(at: u)
+            remaining -= 1
+        }
+    }
+
+    private static func pruneLyricsCache(except keep: URL) {
+        guard let dir = keep.deletingLastPathComponent(), let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        let lyr = names.filter { $0.hasPrefix("lyr-") && $0.hasSuffix(".json") }
+        guard lyr.count > 300 else { return }
+        let withDates: [(String, Date)] = lyr.map { n in
+            let u = dir.appendingPathComponent(n)
+            let mt = (try? u.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return (n, mt)
+        }
+        var total = 0
+        for (n, _) in withDates { if let sz = try? FileManager.default.attributesOfItem(atPath: dir.appendingPathComponent(n).path)[.size] as? NSNumber { total += sz.intValue } }
+        guard total > 30_000_000 else { return }
+        let sorted = withDates.sorted { $0.1 < $1.1 }
+        var remaining = lyr.count
+        var bytes = total
+        for (n, _) in sorted {
+            if remaining <= 240 && bytes <= 24_000_000 { break }
+            let u = dir.appendingPathComponent(n)
+            if u == keep { continue }
+            if let sz = try? FileManager.default.attributesOfItem(atPath: u.path)[.size] as? NSNumber { bytes -= sz.intValue }
+            try? FileManager.default.removeItem(at: u)
+            remaining -= 1
+        }
+    }
+
     private static func encodeAndCache(_ lyrics: SyncedLyrics, to url: URL?) -> String {
         if let existing = cachedLyrics(at: url), existing.syncLevel > lyrics.syncLevel, let txt = readCache(at: url) { return txt }
         guard let data = try? JSONEncoder().encode(lyrics),
               let json = String(data: data, encoding: .utf8) else { return "{}" }
-        if let url { try? data.write(to: url, options: .atomic) }
+        if let url {
+            try? data.write(to: url, options: .atomic)
+            Self.pruneLyricsCache(except: url)
+        }
         return json
     }
 
     // MARK: - Proveedor 1: LyricsPlus (multi-mirror)
 
-    private static func fetchLyricsPlus(title: String, artist: String, album: String, durationSec: Int) async -> SyncedLyrics? {
+    private static func fetchLyricsPlus(title: String, artist: String, album: String, durationSec: Int, deadline: Date = .distantFuture) async -> SyncedLyrics? {
         var bestPlus: SyncedLyrics?
         for base in lyricsPlusMirrors {
+            if Date() > deadline { break }
             guard var comps = URLComponents(string: base + "/v2/lyrics/get") else { continue }
             var items = [
                 URLQueryItem(name: "title", value: title),
