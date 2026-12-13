@@ -4390,6 +4390,9 @@ window.__musDockAction = function(action){
     } else if (action === 'next') {
       if ($('next')) $('next').click();
       else if ($('homeNext')) $('homeNext').click();
+    } else if (action === 'prev') {
+      if ($('prev')) $('prev').click();
+      else if ($('homePrev')) $('homePrev').click();
     }
   } catch (e) {}
   setTimeout(function(){ syncNativeDock(true); }, 60);

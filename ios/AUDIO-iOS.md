@@ -3901,3 +3901,59 @@ UI (§74 afinado a peticion del usuario):
 
 Verificado pre-compilacion: `node --check` OK en los 4 scripts,
 braces CSS equilibradas, delta de llaves Swift equilibrado (+16/+16).
+
+## §76 — Dock 100% nativo (UITabBarController + UITabAccessory), LiquidGlassDock fuera
+
+Sustitucion del Dock SwiftUI flotante (§61/§74) por el diseno de la IA
+externa (`NativeTabDock.swift` + WebShell adaptado), auditado contra el
+repo y corregido antes de compilar:
+
+- **Arquitectura**: `WebShellView` devuelve `MusTabBarController`
+  (UIKit) con UN solo WKWebView re-anclado entre slots de pestana sin
+  recargar; `overrideUserInterfaceStyle = .dark`, `mode = .tabBar`
+  (iOS 18+), barra oculta hasta que el JS confirma el estado
+  (`syncDock`), teardown en dismantle. iOS 26: tab bar Liquid Glass
+  del sistema + `UITabAccessory` mini-player; iOS 18-25: UITab
+  clasico + capsula legacy sobre la barra; iOS <18: tab bar clasica.
+  El mismo contrato JS (`__musDockTab`, `__musDockAction`, `syncDock`
+  con `--mus-dock-h`) — WebShell solo cambia el montaje (diff quirurgico
+  verificado linea a linea).
+- **Bug seguro corregido**: `UISearchTab` + `automaticallyActivatesSearch`
+  se usaban bajo `#available(iOS 18)`, pero son API de iOS 26 (error de
+  compilacion con deployment target 17). `configureTabs` ahora separa:
+  iOS 26 = 3 UITab + UISearchTab **sin** tocar `automaticallyActivatesSearch`
+  (default: circulo de lupa separado; sin `searchController` nativo en
+  el slot no abre buscador del sistema, manda la web), iOS 18-25 = 4
+  UITab normales, <18 = items clasicos.
+- **Seis disparos de apply() por tick**: `updateDockFromJS` asigna cada
+  campo solo si cambio, y `apply()` reconcilia lo estructural
+  (barra/pestana/mini-player) solo si cambio la firma
+  visible|tab|hasTrack (el progreso/caratula se actualizan solos: el
+  mini-player SwiftUI observa el estado). La receta CombineLatest3 +
+  removeDuplicates del auditor no compila tal cual (tuplas no Equatable).
+- **Altura del mini-player**: la fila pasa de `maxHeight: .infinity`
+  (conflicto con `intrinsicContentSize`) a min 50 / ideal 52.
+- **UITabAccessory cacheado**: una sola instancia creada en
+  `buildMiniPlayer` y reusada en cada `setBottomAccessory` (antes se
+  reenvolvia la misma vista en cada montaje: riesgo de blanco a mitad
+  de animacion).
+- **Rama `prev` en JS**: el swipe a la derecha del mini-player llamaba
+  `dockAction("prev")` y `__musDockAction` no tenia esa rama (vibraba
+  sin cambiar). Anadida (prev / homePrev).
+- **Feedback swipe arriba**: al arrastrar vertical la fila sube hasta
+  18pt bajo el dedo (antes `.zero` hasta soltar).
+- **Limpieza**: linea `art-` Cache-Control duplicada en `pumpStream`
+  eliminada (preexistente). `.symbolEffect(.replace.downUp)` ->
+  `.replace` (seguro en iOS 17, como el de §74). `MusApp` ya envolvia
+  con `.ignoresSafeArea()` (verificado).
+
+Inset inferior: iOS 26 devuelve 0 en `reservedBottomInsetPx` confiando
+en que UIKit mete tab bar + accesorio en el safe area del web; <26 la
+capsula legacy suma 68. VERIFICAR en dispositivo que la ultima fila de
+Inicio/Biblioteca no quede tapada y que tocar Buscar abre la busqueda
+web (si iOS 26 abriera su campo nativo, volver a
+`automaticallyActivatesSearch = false` ya dentro del guard de iOS 26).
+
+Verificado pre-compilacion: node --check OK (4 scripts), llaves
+equilibradas (NativeTabDock 128/128, WebShell 482/482), cero
+referencias a LiquidGlassDockHost/dockHost.

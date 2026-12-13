@@ -330,7 +330,6 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
         let length: UInt64 = total > 0 ? (end - start + 1) : 0
         var headers = ["Content-Type": mime, "Content-Length": "\(length)", "X-Content-Type-Options": "nosniff", "Accept-Ranges": "bytes"]
         if name.hasPrefix("art-") { headers["Cache-Control"] = "no-cache" }
-        if name.hasPrefix("art-") { headers["Cache-Control"] = "no-cache" }
         if statusCode == 206 { headers["Content-Range"] = "bytes \(start)-\(end)/\(total)" }
         guard let resp = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headers) else {
             failTask(task, NSError(domain: "mus", code: 500))
@@ -375,12 +374,12 @@ final class MusSchemeHandler: NSObject, WKURLSchemeHandler {
 // MARK: - Vista ---------------------------------------------------------------
 
 struct WebShellView: UIViewControllerRepresentable {
-    func makeUIViewController(context: Context) -> WKWebViewController {
-        WKWebViewController()
+    func makeUIViewController(context: Context) -> MusTabBarController {
+        MusTabBarController(web: WKWebViewController())
     }
-    func updateUIViewController(_ uiViewController: WKWebViewController, context: Context) {}
-    static func dismantleUIViewController(_ uiViewController: WKWebViewController, coordinator: ()) {
-        uiViewController.teardownBridge()
+    func updateUIViewController(_ uiViewController: MusTabBarController, context: Context) {}
+    static func dismantleUIViewController(_ uiViewController: MusTabBarController, coordinator: ()) {
+        uiViewController.web.teardownBridge()
     }
 }
 
@@ -398,7 +397,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private let scheme = MusSchemeHandler()
     private let player = LocalPlayer()
     private let downloader = DownloadManager()
-    private var dockHost: LiquidGlassDockHost?
+    /// Estado del Dock nativo (lo observa MusTabBarController).
+    let dockState = LiquidGlassDockState()
     private let lyricsService = LyricsService()
     private let dockArtCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -449,37 +449,6 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             }
         })
         webView = WKWebView(frame: view.bounds, configuration: config)
-        let dock = LiquidGlassDockHost(
-            onSelectTab: { [weak self] tab in
-                self?.webView?.evaluateJavaScript(
-                    "window.__musDockTab && window.__musDockTab(\(jsQuote(tab.rawValue)))",
-                    completionHandler: nil
-                )
-            },
-            onExpandPlayer: { [weak self] in
-                self?.webView?.evaluateJavaScript(
-                    "window.__musDockAction && window.__musDockAction('expand')",
-                    completionHandler: nil
-                )
-            },
-            onPlayPause: { [weak self] in
-                self?.webView?.evaluateJavaScript(
-                    "window.__musDockAction && window.__musDockAction('playPause')",
-                    completionHandler: nil
-                )
-            },
-            onNext: { [weak self] in
-                self?.webView?.evaluateJavaScript(
-                    "window.__musDockAction && window.__musDockAction('next')",
-                    completionHandler: nil
-                )
-            }
-        )
-        dock.state.isVisible = false
-        dock.mount(in: self)
-        dock.hostingController.view.isHidden = true
-        dock.hostingController.view.isUserInteractionEnabled = false
-        self.dockHost = dock
         view.backgroundColor = .black
         webView.isOpaque = false
         webView.backgroundColor = .black
@@ -489,7 +458,6 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
         view.addSubview(webView)
-        if let dock = dockHost { view.bringSubviewToFront(dock.hostingController.view) }
 
         player.onMediaCommand = { [weak self] cmd in self?.execMediaCommand(cmd) }
         shellTokens.append(NotificationCenter.default.addObserver(forName: Notification.Name("NSProcessInfoPowerStateDidChangeNotification"), object: nil, queue: .main) { [weak self] _ in self?.pushLowPower() })
@@ -675,11 +643,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         bridgePageGen += 1
         push(cacheKey: "bridgeGen", value: String(bridgePageGen))
         pendingCache = pendingCache.filter { !$0.key.hasPrefix("dl:") && !$0.key.hasPrefix("search:") }
-        if let dock = dockHost {
-            dock.state.isVisible = false
-            dock.hostingController.view.isHidden = true
-            dock.hostingController.view.isUserInteractionEnabled = false
-        }
+        dockState.isVisible = false
         lastDockInsetPx = -1
         if LocalServer.shared.running { serverOrigin = "http://127.0.0.1:\(LocalServer.shared.boundPort)" }
         var url = URL(string: (serverOrigin ?? "musapp://app") + "/index.html")!
@@ -864,15 +828,32 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         return true
     }
 
+    /// Pestaña tocada en el tab bar nativo -> JS.
+    @MainActor
+    func dockSelectTab(_ tab: DockTab) {
+        webView?.evaluateJavaScript(
+            "window.__musDockTab && window.__musDockTab(\(jsQuote(tab.rawValue)))",
+            completionHandler: nil
+        )
+    }
+
+    /// Acción del mini-player nativo -> JS: expand | playPause | next | prev.
+    @MainActor
+    func dockAction(_ action: String) {
+        webView?.evaluateJavaScript(
+            "window.__musDockAction && window.__musDockAction(\(jsQuote(action)))",
+            completionHandler: nil
+        )
+    }
+
     @MainActor
     private func updateDockFromJS(_ json: String) {
-        guard let dock = dockHost,
-              let data = json.data(using: .utf8),
+        guard let data = json.data(using: .utf8),
               let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
 
         let visible = (d["visible"] as? Bool) ?? false
         if let rawTab = d["tab"] as? String, let tab = DockTab(rawValue: rawTab) {
-            if dock.state.activeTab != tab { dock.state.activeTab = tab }
+            if dockState.activeTab != tab { dockState.activeTab = tab }
         }
         let title = d["title"] as? String ?? ""
         let artist = d["artist"] as? String ?? ""
@@ -881,17 +862,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         let progress = min(max((d["progress"] as? Double) ?? 0, 0), 1)
         let cover = d["cover"] as? String ?? ""
 
-        dock.state.isVisible = visible
-        dock.state.showMiniPlayer = showMini
-        dock.state.trackTitle = title
-        dock.state.trackArtist = artist
-        dock.state.isPlaying = playing
-        dock.state.progress = progress
+        if dockState.isVisible != visible { dockState.isVisible = visible }
+        if dockState.showMiniPlayer != showMini { dockState.showMiniPlayer = showMini }
+        if dockState.trackTitle != title { dockState.trackTitle = title }
+        if dockState.trackArtist != artist { dockState.trackArtist = artist }
+        if dockState.isPlaying != playing { dockState.isPlaying = playing }
+        if dockState.progress != progress { dockState.progress = progress }
 
-        dock.hostingController.view.isHidden = !visible
-        dock.hostingController.view.isUserInteractionEnabled = visible
-
-        let inset = dock.reservedBottomInsetPx
+        let inset = dockState.reservedBottomInsetPx
         if inset != lastDockInsetPx {
             lastDockInsetPx = inset
             webView?.evaluateJavaScript(
@@ -904,16 +882,15 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             loadDockArtwork(cover)
         } else if title.isEmpty {
             dockArtKey = ""
-            dock.state.artwork = nil
+            dockState.artwork = nil
         }
     }
 
     @MainActor
     private func loadDockArtwork(_ raw: String) {
-        guard let dock = dockHost else { return }
         if raw.isEmpty {
             dockArtKey = ""
-            dock.state.artwork = nil
+            dockState.artwork = nil
             return
         }
         if raw == dockArtKey { return }
@@ -922,7 +899,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         dockArtTask = nil
 
         if let cached = dockArtCache.object(forKey: raw as NSString) {
-            dock.state.artwork = cached
+            dockState.artwork = cached
             return
         }
 
@@ -937,14 +914,14 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                           let img = UIImage(data: data) else {
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.dockArtKey == raw else { return }
-                            self.dockArtKey = ""; self.dockHost?.state.artwork = nil
+                            self.dockArtKey = ""; self.dockState.artwork = nil
                         }
                         return
                     }
                     DispatchQueue.main.async {
                         guard let self, self.dockArtKey == raw else { return }
                         self.dockArtCache.setObject(img, forKey: raw as NSString)
-                        self.dockHost?.state.artwork = img
+                        self.dockState.artwork = img
                     }
                 }
                 return
@@ -953,21 +930,21 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
 
         guard let url = URL(string: raw),
               let scheme = url.scheme, scheme == "https" || scheme == "http" else {
-            dockArtKey = ""; dock.state.artwork = nil
+            dockArtKey = ""; dockState.artwork = nil
             return
         }
         let task = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
             guard let data, let img = UIImage(data: data) else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.dockArtKey == raw else { return }
-                    self.dockArtKey = ""; self.dockHost?.state.artwork = nil
+                    self.dockArtKey = ""; self.dockState.artwork = nil
                 }
                 return
             }
             DispatchQueue.main.async {
                 guard let self, self.dockArtKey == raw else { return }
                 self.dockArtCache.setObject(img, forKey: raw as NSString)
-                self.dockHost?.state.artwork = img
+                self.dockState.artwork = img
             }
         }
         dockArtTask = task
