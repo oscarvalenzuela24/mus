@@ -3769,3 +3769,24 @@ balance de llaves Swift OK (Downloads -2 preexistente), greps de cordura
 (run() DJ, bolsas null-init, sin capture listeners, sin streamTask,
 `headData` declarado). Partes limpias regeneradas en
 `~/Descargas/mus-index-partes/` (4 partes + extracto 500–1789, §72).
+
+## §73 — Descargas de letras: karaoke palabra por palabra primero (sin compilar)
+
+`ensureLyricsCached` (la vía de descarga de audio, de letras y el
+precalentado al reproducir local) ya no se conforma con el LRCLIB bare
+`{s}` de `fetchOneLrc`: en iOS consulta primero el agregador nativo
+(`NativeBridge.fetchLyrics`: LyricsPlus → KuGou → LRCLIB mejorado, con
+timeout JS de 25 s) y, si trae líneas sincronizadas no planas:
+
+- guarda el payload v2 en memoria y en `localStorage` (con
+  `pruneLrcStore(19)`, ahora a nivel superior para compartir con
+  `loadLyrics`);
+- persiste a disco el `.lrc` MEJORADO generado por
+  `syncedPayloadToLrcText`: timestamps `[mm:ss.cs]` por línea y tags
+  `<mm:ss.cs>` por palabra, para que el fichero offline sea karaoke y
+  no solo líneas.
+
+Si en caché solo había un bare `{s}` sin palabras, se intenta la subida
+de nivel antes de persistir y se devuelve `'new'`. Sin respuesta nativa
+útil (o fuera de iOS), el flujo sigue exactamente como antes con
+`fetchOneLrc`. Verificado con `node --check` (3 scripts OK). Sin compilar.

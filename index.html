@@ -1275,6 +1275,16 @@ function startKaraokeRafIfNeeded(){
   karaokeRaf = requestAnimationFrame(step);
 }
 
+function pruneLrcStore(maxKeep){
+  try {
+    var ks = [];
+    for (var li0 = 0; li0 < localStorage.length; li0++) {
+      var lk0 = localStorage.key(li0);
+      if (lk0 && lk0.indexOf('lrc:') === 0) ks.push(lk0);
+    }
+    while (ks.length > maxKeep) { try { localStorage.removeItem(ks.shift()); } catch (e2) { break; } }
+  } catch (e) {}
+}
 async function loadLyrics(m, k, attempt, forceNative){
   attempt = attempt || 0; const ck = 'lrc:' + k;
   if (!forceNative && pushedLyr && kEq(pushedLyr.key, k)) return usePushedLyrics(k);
@@ -1286,16 +1296,6 @@ async function loadLyrics(m, k, attempt, forceNative){
     if (hit && hit !== 0) mem[ck] = hit;
   }
   if (hit === 0) { hit = undefined; try { localStorage.removeItem(ck); } catch (e) {} }
-  function pruneLrcStore(maxKeep){
-    try {
-      var ks = [];
-      for (var li0 = 0; li0 < localStorage.length; li0++) {
-        var lk0 = localStorage.key(li0);
-        if (lk0 && lk0.indexOf('lrc:') === 0) ks.push(lk0);
-      }
-      while (ks.length > maxKeep) { try { localStorage.removeItem(ks.shift()); } catch (e2) { break; } }
-    } catch (e) {}
-  }
   var bareHit = null;
   if (hit) {
     if (hit.v === 2 && hit.synced) {
@@ -4898,17 +4898,69 @@ function utf8ToBase64(str){
   for (var i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
   return btoa(bin);
 }
+function lrcFmtTs(ms){
+  ms = Math.max(0, Math.round(ms || 0));
+  var m2 = Math.floor(ms / 60000), s2 = Math.floor((ms % 60000) / 1000), cs = Math.floor((ms % 1000) / 10);
+  return String(m2).padStart(2, '0') + ':' + String(s2).padStart(2, '0') + '.' + String(cs).padStart(2, '0');
+}
+function syncedPayloadToLrcText(payload){
+  if (!payload || !Array.isArray(payload.lines) || !payload.lines.length) return '';
+  var sorted = payload.lines.slice().sort(function(a, b){ return (a.startMs || 0) - (b.startMs || 0); });
+  return sorted.map(function(l){
+    var head = '[' + lrcFmtTs(l.startMs || 0) + ']';
+    if (Array.isArray(l.words) && l.words.length) {
+      return head + l.words.map(function(w){ return '<' + lrcFmtTs(w.startMs || 0) + '>' + (w.text || ''); }).join('');
+    }
+    return head + (l.text || '');
+  }).join('\n');
+}
+async function fetchNativeKaraokeLyrics(t, artist){
+  if (!window.__musIOS || !window.NativeBridge || !NativeBridge.fetchLyrics) return null;
+  try {
+    var raw = await Promise.race([
+      NativeBridge.fetchLyrics(t.name || '', artist || '', (t.album && t.album.name) || '', t.duration_ms || 0, false),
+      new Promise(function(res){ setTimeout(function(){ res(null); }, 25000); })
+    ]);
+    if (!raw || raw.length < 3) return null;
+    var parsed = JSON.parse(raw);
+    var built = buildLinesFromSynced(parsed);
+    if (!built || !built.list.length || built.plain) return null;
+    return { parsed: parsed, built: built };
+  } catch (e) { return null; }
+}
 async function ensureLyricsCached(t, persistToDisk){
   var artist = (t.artists || []).map(function(a){ return a.name; }).join(', ');
   if (persistToDisk === undefined) persistToDisk = true;
   var k = t.name + '|' + artist + (t.id ? '|' + t.id : ''), has = false;
   try { has = !!(localStorage.getItem('lrc:' + k) || (t.id && localStorage.getItem('lrc:' + t.name + '|' + artist))); } catch (e) {}
   if (has) {
-    /* Ya cacheada (quizas escuchada online): persistir tambien a disco para offline (§45). */
+    var storedRaw = null;
+    try { storedRaw = localStorage.getItem('lrc:' + k) || localStorage.getItem('lrc:' + t.name + '|' + artist); } catch (e) {}
+    var storedParsed = null;
+    try { storedParsed = storedRaw ? JSON.parse(storedRaw) : null; } catch (e) {}
+    var hasWordsV2 = !!(storedParsed && storedParsed.v === 2 && storedParsed.synced && Array.isArray(storedParsed.synced.lines) && storedParsed.synced.lines.some(function(x){ return x.words && x.words.length; }));
+    if (!hasWordsV2) {
+      /* Caché antigua sin palabras: subir a karaoke nativo antes de conformarnos (§73). */
+      var upg = await fetchNativeKaraokeLyrics(t, artist);
+      if (upg) {
+        try { mem['lrc:' + k] = { v: 2, synced: upg.parsed }; } catch (e) {}
+        try { pruneLrcStore(19); localStorage.setItem('lrc:' + k, JSON.stringify({ v: 2, synced: upg.parsed })); } catch (e) {}
+        if (persistToDisk) {
+          try {
+            if (window.NativeBridge && NativeBridge.saveFile) {
+              var ltU = syncedPayloadToLrcText(upg.parsed);
+              if (ltU.trim()) await NativeBridge.saveFile('lrc-' + sanitizeFileBase(artist + ' - ' + t.name) + '.lrc', utf8ToBase64(ltU));
+            }
+          } catch (e) {}
+        }
+        return 'new';
+      }
+    }
+    /* Ya cacheada: persistir también a disco para offline (§45). */
     if (persistToDisk) {
       try {
         if (window.NativeBridge && NativeBridge.saveFile) {
-          var stored = localStorage.getItem('lrc:' + k) || localStorage.getItem('lrc:' + t.name + '|' + artist);
+          var stored = storedRaw;
           if (stored) {
             var lt0 = stored;
             try { var parsed0 = JSON.parse(stored); if (parsed0 && typeof parsed0 === 'object' && parsed0.s != null) lt0 = String(parsed0.s); else if (typeof parsed0 === 'string') lt0 = parsed0; } catch (e) {}
@@ -4918,6 +4970,22 @@ async function ensureLyricsCached(t, persistToDisk){
       } catch (e) {}
     }
     return 'had';
+  }
+  /* Sin caché: primero karaoke palabra por palabra (agregador nativo); LRCLIB solo si no hay (§73). */
+  var nat = await fetchNativeKaraokeLyrics(t, artist);
+  if (nat) {
+    try { mem['lrc:' + k] = { v: 2, synced: nat.parsed }; } catch (e) {}
+    var savedN = false;
+    try { pruneLrcStore(19); localStorage.setItem('lrc:' + k, JSON.stringify({ v: 2, synced: nat.parsed })); savedN = true; } catch (e) {}
+    if (persistToDisk) {
+      try {
+        if (window.NativeBridge && NativeBridge.saveFile) {
+          var ltN = syncedPayloadToLrcText(nat.parsed);
+          if (ltN.trim()) await NativeBridge.saveFile('lrc-' + sanitizeFileBase(artist + ' - ' + t.name) + '.lrc', utf8ToBase64(ltN));
+        }
+      } catch (e) {}
+    }
+    return savedN ? 'new' : 'fail';
   }
   var r = await fetchOneLrc(t.name, artist, t.album && t.album.name, Math.round((t.duration_ms || 0) / 1000));
   if (!r) return 'none';
@@ -4933,6 +5001,7 @@ async function ensureLyricsCached(t, persistToDisk){
   if (saved && persistToDisk) { try { if (window.NativeBridge && NativeBridge.saveFile) { var lt = (r && r.s) ? String(r.s) : JSON.stringify(r); await NativeBridge.saveFile('lrc-' + sanitizeFileBase(artist + ' - ' + t.name) + '.lrc', utf8ToBase64(lt)); } } catch (e) {} }
   return saved ? 'new' : 'fail';
 }
+
 async function downloadLyricsFor(tracks){
   var total = tracks.length, done = 0, ok = 0;
   for (var i = 0; i < tracks.length; i++) {
