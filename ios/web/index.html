@@ -204,7 +204,7 @@ html.lite .card.skel .cimg { animation: none; }
 .nowtimes { display: flex; align-items: center;  width: 100%; margin-top: calc(12px * var(--u)); font-size: calc(12px * var(--u)); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 .nowtimes>*+*{margin-left:calc(10px * var(--u))}
 .nowbar { flex: 1; height: calc(4px * var(--u)); border-radius: 99px; background: rgba(255,255,255,.18); overflow: hidden; }
-#homeFill { height: 100%; background: linear-gradient(90deg, #fff, var(--edge, #fff)); transform-origin: left; transform: scaleX(0); }
+#homeFill { height: 100%; background: linear-gradient(90deg, var(--p1, #fff), var(--edge, #fff)); transform-origin: left; transform: scaleX(0); }
 .nowctl { display: flex; align-items: center; justify-content: center;  margin-top: calc(12px * var(--u)); }
 .nowctl>*+*{margin-left:calc(8px * var(--u))}
 .nowctl button { background: rgba(255,255,255,.10); }
@@ -834,9 +834,9 @@ html.ios.portrait #times > * + * { margin-left: 0; }
 html.ios.portrait #bar { grid-column: 1 / -1; grid-row: 1; height: 6px; border-radius: 3px; background: rgba(255,255,255,.2); transition: transform .22s var(--ios-out); transform-origin: center; }
 html.ios.portrait #bar:active { transform: scaleY(1.7); }
 html.ios.portrait #bar::before { top: -16px; bottom: -16px; }
-html.ios.portrait #cur { grid-row: 2; justify-self: start; }
+html.ios.portrait #cur { grid-row: 2; justify-self: start; color: var(--edge, #ffffff); }
 html.ios.portrait #dur { grid-row: 2; justify-self: end; }
-html.ios #fill { background: rgba(255,255,255,.92); box-shadow: none; }
+html.ios #fill { background: linear-gradient(90deg, var(--p1, #ffffff), var(--edge, #ffffff)); box-shadow: none; }
 
 /* Controles */
 html.ios.portrait #ctl {
@@ -4334,7 +4334,8 @@ function syncNativeDock(force){
   var prog = (hasTrack && M.dur > 0) ? Math.max(0, Math.min(1, curMs / M.dur)) : 0;
   var progBucket = Math.round(prog * 100);
   var cover = (hasTrack && M.coverUrl) ? String(M.coverUrl) : '';
-  var sig = [visible ? 1 : 0, tab, hasTrack ? 1 : 0, hasTrack ? M.title : '', hasTrack ? (M.artist || '') : '', (hasTrack && M.playing) ? 1 : 0, cover, visible && hasTrack ? progBucket : 0].join('|');
+  var edgeHex = ''; try { edgeHex = getComputedStyle(document.documentElement).getPropertyValue('--edge').trim(); } catch (e) {}
+  var sig = [visible ? 1 : 0, tab, hasTrack ? 1 : 0, hasTrack ? M.title : '', hasTrack ? (M.artist || '') : '', (hasTrack && M.playing) ? 1 : 0, cover, edgeHex, visible && hasTrack ? progBucket : 0].join('|');
   if (!force && sig === __dockLastSig) return;
   __dockLastSig = sig;
   try {
@@ -4346,7 +4347,8 @@ function syncNativeDock(force){
       artist: hasTrack ? (M.artist || '') : '',
       playing: !!(hasTrack && M.playing),
       progress: prog,
-      cover: cover
+      cover: cover,
+      edge: edgeHex
     }));
   } catch (e) {}
 }
@@ -5412,6 +5414,7 @@ async function resolveVideoIds(track){
   var badWords = ['en vivo', 'live', 'concierto', 'karaoke', 'instrumental', 'remix', 'remezcla', 'nightcore', 'sped up', 'slowed', 'reverb', '8d', 'cover', 'lyrics', 'letra', 'mashup', 'reaction', 'bass boosted', 'backing track'];
   function scoreItem(it){
     var vid = String(it.videoId || it.id || '');
+    if (!vid && it.url) { var vmP = String(it.url).match(/[?&]v=([\w-]{6,})/); if (vmP) vid = vmP[1]; }
     if (!vid) return null;
     var itemDur = it.durationSec || it.duration || 0;
     /* Duración desconocida = penalización grande (antes 0: ganaban los directos). */
@@ -5523,6 +5526,16 @@ async function downloadAudioFor(tracks, groupName){
     var known = {};
     downloadsCache.forEach(function(f){ known[f.name.replace(/\.[^.]+$/, '')] = f.name; });
     var ok = 0, fail = 0, done = 0, firstFail = '', lyricsOk = 0, okPresente = 0, lyrJobs = [];
+    var lyrActive = 0;
+    var launchLyr = function(t){
+      var pj = (async function(){
+        while (lyrActive >= 2) { await new Promise(function(r){ setTimeout(r, 300); }); }
+        lyrActive++;
+        try { if (await ensureLyricsCached(t) === 'new') lyricsOk++; } catch (e) {}
+        lyrActive--;
+      })();
+      lyrJobs.push(pj);
+    };
     for (var i = 0; i < tracks.length; i++) {
       var t = tracks[i];
       if (!t || !t.name) continue;
@@ -5532,7 +5545,7 @@ async function downloadAudioFor(tracks, groupName){
       dlNote('Descargando audio ' + (i + 1) + '/' + tracks.length + ': ' + t.name);
       /* La letra YA NO bloquea el audio (§75): en segundo plano; al final
          se espera una gracia corta para contar las que lleguen rapido. */
-      try { lyrJobs.push(ensureLyricsCached(t).then(function(rr){ if (rr === 'new') lyricsOk++; }).catch(function(){})); } catch (e) {}
+      try { launchLyr(t); } catch (e) {}
       if (t.album && t.album.images && t.album.images[0]) { var im2 = new Image(); im2.src = t.album.images[0].url; }
       if (known[base]) {
         var cf0 = await saveCoverForTrack(t, base);
@@ -5547,7 +5560,7 @@ async function downloadAudioFor(tracks, groupName){
       var doneName = '', lastSt = '';
       for (var vi = 0; vi < vids.length && !doneName; vi++) {
         var id = NativeBridge.ytDownload(vids[vi], base, t.duration_ms || 0);
-        var deadline = Date.now() + 420000, st = '', dlExtended = false;
+        var deadline = Date.now() + 720000, st = '', dlExtended = false;
         while (true) {
           await new Promise(function(res){ setTimeout(res, 800); });
           try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
@@ -5685,7 +5698,7 @@ function localSyncTick(){
           }
         }
         window.__localErrSkips = 0;
-        if (pl) window.__streamErrSkips = 0;
+        if (pl && nativePos > 1500) window.__streamErrSkips = 0; /* progreso real: en resolviendo Swift reporta playing con pos 0 y reseteaba siempre (§77) */
         if ((window.__seekToApplyOnReady || window.__pendingLocalSeek) && pl && nativePos >= 0) { var _ps = window.__seekToApplyOnReady || window.__pendingLocalSeek; window.__seekToApplyOnReady = 0; window.__pendingLocalSeek = 0; try { if (NativeBridge.seekLocalNative) NativeBridge.seekLocalNative(Math.round(_ps)); } catch (e) {} }
         resync(nativePos, pl);
         try { if (panelOpen) refreshLocalBadges(); } catch (e) {}
@@ -6408,7 +6421,7 @@ function enterStreamMode(track, opts){
       clearTimeout(window.__streamWatchT);
       window.__streamWatchT = setTimeout(function(){
         if (window.__streamCurToken === token && localMode && nativePos <= startMs + 1500 && M && M.playing) handleStreamError(token);
-      }, 20000);
+      }, 42000); /* §77: 42 s, despues del watchdog Swift de 35 s (antes mataba resoluciones validas) */
     } catch (e) {}
     applyNativeVolumePref();
     pushStreamMirror(token);
@@ -6558,7 +6571,13 @@ function handleStreamError(failedToken){
      Spotify. __streamFailIds (10 min) corta el bucle de intercepcion. */
   if (uriF && !window.__musDJ && !(typeof isExternalConnectActive === 'function' && isExternalConnectActive())) {
     try { toast('Streaming no disponible; probando Spotify…', 3500, true); } catch (e) {}
-    try { playUris([uriF]); } catch (e) {}
+    /* Vigilancia como la ruta SDK normal (§77): expectTrack + activateSdk,
+       si no arranca el poll rescata (YouTube) en vez de silencio eterno. */
+    var fbGen = (window.__transportGen = (window.__transportGen || 0) + 1);
+    expectTrack = { uri: uriF, at: Date.now(), prevUri: (M && M.id) ? 'spotify:track:' + M.id : '', track: t, gen: fbGen };
+    try {
+      Promise.race([activateSdk(), new Promise(function(r){ setTimeout(r, 2500); })]).then(function(){ try { playUris([uriF]); } catch (e) {} });
+    } catch (e) { try { playUris([uriF]); } catch (e2) {} }
   }
 }
 async function playTrackSmart(t, contextUri){
@@ -6655,13 +6674,18 @@ async function playYouTubeInstead(track, learn){
     var doneName = '', lastSt = '';
     for (var vi = 0; vi < vids.length && !doneName; vi++) {
       var id = NativeBridge.ytDownload(vids[vi], base, track.duration_ms || 0);
-      var deadline = Date.now() + 420000, st = '';
+      var deadline = Date.now() + 720000, st = '';
       while (Date.now() < deadline) {
         await new Promise(function(r){ setTimeout(r, 800); });
         try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
         if (st.indexOf('done:') === 0 || st.indexOf('error:') === 0) break;
       }
-      if (st.indexOf('done:') !== 0 && st.indexOf('error:') !== 0) { try { if (window.NativeBridge && NativeBridge.ytCancel) NativeBridge.ytCancel(id); } catch (e) {} }
+      if (st.indexOf('done:') !== 0 && st.indexOf('error:') !== 0) {
+        refreshDownloads();
+        var diskHitYt = downloadsCache.find(function(f){ return f && f.name && f.name.replace(/\.[^.]+$/, '') === base; });
+        if (diskHitYt) st = 'done:' + diskHitYt.name;
+        else { try { if (window.NativeBridge && NativeBridge.ytCancel) NativeBridge.ytCancel(id); } catch (e) {} }
+      }
       if (window.__ytToken !== myTok) return;
       lastSt = st;
       if (st.indexOf('done:') === 0) doneName = st.slice(5);

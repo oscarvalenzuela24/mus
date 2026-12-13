@@ -3957,3 +3957,70 @@ web (si iOS 26 abriera su campo nativo, volver a
 Verificado pre-compilacion: node --check OK (4 scripts), llaves
 equilibradas (NativeTabDock 128/128, WebShell 482/482), cero
 referencias a LiquidGlassDockHost/dockHost.
+
+## §77 — Siguen fallando online/descargas: segunda pasada completa (3 auditorias + sondas en vivo)
+
+El deadlock de §75 era real pero no la unica causa. Segunda ronda de
+auditorias (streaming JS, descarga end-to-end, Innertube) cruzada con
+sondas HTTP en vivo desde el host de desarrollo (los clientes y la
+busqueda YTM/visitorData responden bien desde datacenter; TVHTML5
+esta muerto — UNPLAYABLE — y las instancias Piped/Invidious por
+defecto tambien; VISIONOS responde con URLs planas). Fixes:
+
+**Swift (Downloads/LocalPlayer/WebShell/NativeTabDock)**
+- `ensureVisitorData` ya no lanza fuera del bucle: su fallo se guarda
+  en `lastError`, invalida y reintenta en el siguiente intento sin
+  probar ningun cliente muerto. Los waiters ademas salen si el holder
+  solto el semaforo (fallo del primer fetch) en vez de colgar.
+  `vd` y cada `httpPost` topados al `resolveCap` restante.
+- Cliente **ANDROID_VR** (num 28, paridad con Android, vivo en sonda)
+  tras los VISIONOS; TVHTML5 queda el ultimo.
+- Streaming: presupuestos coherentes — busqueda 20s->12s dentro del
+  deadline de 35s, que ademas ahora ES el deadline (sin sub-timeouts
+  que se pasen). Cache online: `durOK` 25s->90s (la entrada laxa se
+  cacheaba y el lector la rechazaba siempre: re-resolucion completa
+  en cada play). Ultimo recurso de duracion: si ningun candidato baja
+  de 90s se devuelve el reproducible con menor diferencia en vez de
+  tirar una URL buena.
+- Probe equivalente a AVPlayer en streaming (`headerRangeOnly`):
+  el fallback `?range=` solo vale para descargas (su downloadTask si
+  conmuta); AVPlayer pide Range por header o 403. En descargas, un
+  200 sin magia ahora tambien prueba `?range=`.
+- Guardas de stall menos destructivas: 10s->25s al attach y
+  waiting-stall 16->24 ticks (no descartar un item que aun carga).
+- `yt-playability` ahora loggea tambien el `reason`.
+- **Estado `dl:` ya no se pierde bloqueado**: `replayPending` incluye
+  `dl:`/`search:` (antes el terminal se evaluaba contra el WebContent
+  suspendido, se perdia, y el JS cancelaba su propia descarga buena).
+- Dock: `dockSelectTab` encola la pestana si aun no hay webview (flush
+  en didFinish), `dockEvalJS` + `__musForeground()` al re-anclar el web
+  a otro slot (§76), y `edgeHex` en el estado.
+
+**JS**
+- Watchdog streaming 20s->42s (pasaba por encima del presupuesto
+  Swift de 35s y mataba resoluciones validas).
+- El reset de `__streamErrSkips` de §75 se anulaba solo: Swift
+  reporta `playing=true` durante la resolucion (pos 0) y el tick lo
+  reseteaba cada 500ms -> el tope de 3 saltos nunca llegaba y el
+  fallback SDK era inalcanzable en shuffle/repeat. Ahora solo resetea
+  con progreso real (`nativePos > 1500`).
+- Fallback SDK de `handleStreamError` con `expectTrack` +
+  `activateSdk()` (si no arranca, el poll rescata en vez de silencio).
+- Piped JS: `scoreItem` extrae el videoId de `url=/watch?v=...`
+  (antes descartaba TODOS los items Piped). Letras con concurrencia
+  maxima 2 en `downloadAudioFor`. Deadlines de descarga 420s->720s y
+  rescate por disco tambien en `playYouTubeInstead`.
+
+**Color del album en el tiempo** (peticion del usuario): `#fill` del
+reproductor en degradado `--p1 -> --edge`, el tiempo actual (`#cur`)
+en `--edge`, `#homeFill` igual, y el progreso del mini-player nativo
+en el `--edge` que-syncDock manda al estado (`edgeHex` -> `edgeColor`).
+
+Verificado pre-compilacion: node --check OK (4 scripts), llaves CSS y
+Swift equilibradas (Downloads +6/+6 sobre §76).
+Pendiente en dispositivo: si aun asi falla, el anillo de debug ya
+discrimina (stream-resolve-timeout / stream-dur-* / yt-playability
+<cliente> <status> <reason> / dl-err / 'Sin descargar: working').
+Las instancias Piped/Invidious por defecto estan muertas hoy (sonda
+en vivo): el rescate real es ANDROID_VR/VISIONOS; Piped JS solo
+sirve con instancia propia (`sp_piped`).

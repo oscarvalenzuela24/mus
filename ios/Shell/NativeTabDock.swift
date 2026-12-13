@@ -58,6 +58,7 @@ final class LiquidGlassDockState: ObservableObject {
     @Published var isPlaying: Bool = false
     @Published var progress: Double = 0
     @Published var artwork: UIImage? = nil
+    @Published var edgeHex: String = ""   // color del album (--edge del JS) para el progreso (§77)
 
     var hasActiveTrack: Bool { showMiniPlayer && !trackTitle.isEmpty }
 
@@ -200,11 +201,19 @@ private struct MusMiniPlayerView: View {
         return GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color.primary.opacity(0.14))
-                Capsule().fill(Color.primary.opacity(0.7)).frame(width: max(0, geo.size.width * p))
+                Capsule().fill(edgeColor).frame(width: max(0, geo.size.width * p))
             }
         }
         .frame(height: 2)
         .animation(.linear(duration: 0.25), value: p)
+    }
+
+    private var edgeColor: Color {
+        var hex = state.edgeHex.trimmingCharacters(in: .whitespaces)
+        if hex.hasPrefix("#") { hex = String(hex.dropFirst()) }
+        if hex.count == 3 { hex = hex.map { "\($0)\($0)" }.joined() }
+        guard hex.count == 6, let v = UInt64(hex, radix: 16) else { return Color.primary.opacity(0.7) }
+        return Color(red: Double((v >> 16) & 0xFF) / 255.0, green: Double((v >> 8) & 0xFF) / 255.0, blue: Double(v & 0xFF) / 255.0)
     }
 
     @ViewBuilder private var playPauseIcon: some View {
@@ -396,6 +405,7 @@ final class MusTabBarController: UITabBarController, UITabBarControllerDelegate 
                 web.view.trailingAnchor.constraint(equalTo: slot.view.trailingAnchor),
             ])
             web.didMove(toParent: slot)
+            web.dockEvalJS("window.__musForeground && window.__musForeground()") /* rearmar polls tras re-anclar (§77) */
             slot.view.layoutIfNeeded()
         }
     }

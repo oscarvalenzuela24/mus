@@ -399,6 +399,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private let downloader = DownloadManager()
     /// Estado del Dock nativo (lo observa MusTabBarController).
     let dockState = LiquidGlassDockState()
+    private var pendingDockTab: String?
     private let lyricsService = LyricsService()
     private let dockArtCache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
@@ -756,7 +757,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     private func replayPending() {
-        for (k, v) in Array(pendingCache) { if k.hasPrefix("dl:") || k.hasPrefix("search:") { continue }; push(cacheKey: k, value: v, force: true) }
+        for (k, v) in Array(pendingCache) { push(cacheKey: k, value: v, force: true) } /* dl:/search: SI se replayan (§77): si no, el terminal se pierde bloqueado y el JS cancela su propia descarga */
     }
 
     private func reply(id: Int, value: String?, gen: Int) {
@@ -831,10 +832,16 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     /// Pestaña tocada en el tab bar nativo -> JS.
     @MainActor
     func dockSelectTab(_ tab: DockTab) {
+        if webView == nil { pendingDockTab = tab.rawValue; return } /* antes de viewDidLoad: se entrega en didFinish (§77) */
         webView?.evaluateJavaScript(
             "window.__musDockTab && window.__musDockTab(\(jsQuote(tab.rawValue)))",
             completionHandler: nil
         )
+    }
+
+    @MainActor
+    func dockEvalJS(_ js: String) {
+        webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     /// Acción del mini-player nativo -> JS: expand | playPause | next | prev.
@@ -860,6 +867,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         let playing = (d["playing"] as? Bool) ?? false
         let showMini = ((d["mini"] as? Bool) ?? false) && !title.isEmpty
         let progress = min(max((d["progress"] as? Double) ?? 0, 0), 1)
+        let edge = d["edge"] as? String ?? ""
         let cover = d["cover"] as? String ?? ""
 
         if dockState.isVisible != visible { dockState.isVisible = visible }
@@ -868,6 +876,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         if dockState.trackArtist != artist { dockState.trackArtist = artist }
         if dockState.isPlaying != playing { dockState.isPlaying = playing }
         if dockState.progress != progress { dockState.progress = progress }
+        if dockState.edgeHex != edge { dockState.edgeHex = edge }
 
         let inset = dockState.reservedBottomInsetPx
         if inset != lastDockInsetPx {
@@ -1291,6 +1300,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         // se repiten aquí (deviceModel, downloads, oauthCode, localState…).
         refreshDownloadsCache()
         replayPending() // ya incluye deviceModel/lowPower/downloads cacheados
+        if let pTab = pendingDockTab { pendingDockTab = nil; webView.evaluateJavaScript("window.__musDockTab && window.__musDockTab(\(jsQuote(pTab)))", completionHandler: nil) }
         recoverWorkItem?.cancel(); recoverWorkItem = nil; recoverScheduled = false
         if Date().timeIntervalSince(lastRecoverAt) > 20 { recoverAttempts = 0 }
         lastDidFinishAt = Date()

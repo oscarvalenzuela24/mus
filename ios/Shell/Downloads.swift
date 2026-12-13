@@ -293,6 +293,10 @@ enum Innertube {
             fields: ["deviceMake": "Apple", "deviceModel": "Apple Vision Pro", "osName": "visionOS", "osVersion": "2.0", "platform": "MOBILE"],
             nameV: "VISIONOS", versionV: "1.02",
             uaV: "com.google.ios.youtube/19.29.1 (iPhone16,2; U; CPU iOS 18_0 like Mac OS X;)", originV: nil),
+        Cfg(key: "ANDROID_VR", num: 28,
+            fields: ["deviceMake": "Oculus", "deviceModel": "Quest 3", "osName": "Android", "osVersion": "12L", "androidSdkVersion": "32"],
+            nameV: "ANDROID_VR", versionV: "1.65.10",
+            uaV: "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", originV: nil),
         Cfg(key: "TVHTML5-SAM", num: 7,
             fields: ["deviceMake": "Samsung", "deviceModel": "UKS9800", "platform": "TV"],
             nameV: "TVHTML5", versionV: "5.20220918",
@@ -396,6 +400,12 @@ enum Innertube {
                 let freshNow = vNow != nil && Date().timeIntervalSince(visitorDataAt) < 1800
                 visitorLock.unlock()
                 if freshNow, let vNow { return vNow }
+                // Si el holder fallo, libero el semaforo y ya no somos suyo:
+                // recursar (puede que ahora nos toque fetch a nosotros) (§77).
+                visitorLock.lock()
+                let semGone = visitorFetchSem !== semW
+                visitorLock.unlock()
+                if semGone { return try ensureVisitorData(timeoutSec: timeoutSec, deadlineSec: deadlineSec, shouldCancel: shouldCancel) }
             }
             visitorLock.lock()
             if let v = visitorDataCache, Date().timeIntervalSince(visitorDataAt) < 1800 {
@@ -820,7 +830,7 @@ enum Innertube {
         return false
     }
 
-    private static func probePlayable(_ track: AudioTrack, isHLS: Bool, shouldCancel: (() -> Bool)?, finishBy: Date? = nil) -> (ok: Bool, code: Int) {
+    private static func probePlayable(_ track: AudioTrack, isHLS: Bool, shouldCancel: (() -> Bool)?, finishBy: Date? = nil, headerRangeOnly: Bool = false) -> (ok: Bool, code: Int) {
         if isHLS {
             guard let url = URL(string: track.url) else { return (false, -1) }
             let (code, data) = syncProbeRequest(url, headers: track.headers, shouldCancel: shouldCancel, finishBy: finishBy, maxBytes: 512 * 1024)
@@ -837,19 +847,17 @@ enum Innertube {
         }
         guard let directURL = URL(string: track.url) else { return (false, -1) }
         let (code1, data1) = syncProbeRequest(directURL, headers: track.headers, rangeHeader: "bytes=0-1023", shouldCancel: shouldCancel, finishBy: finishBy)
-        if code1 == 200 || code1 == 206 {
-            if data1.count >= 4, looksAudioHead(data1) { return (true, code1) }
-            return (false, code1) // vacio/HTML/challenge: no es audio aunque el HTTP sea 200 (§75)
-        }
+        if code1 == 200 || code1 == 206, data1.count >= 4, looksAudioHead(data1) { return (true, code1) }
         if code1 == -2 { return (false, -2) }
-        if (code1 == 400 || code1 == 403 || code1 == -1), let qURL = urlWithQueryRange(track.url, start: 0, end: 1023) {
+        if headerRangeOnly { return (false, code1) } // streaming: AVPlayer pide Range por header, nunca ?range= (§77)
+        if (code1 == 400 || code1 == 403 || code1 == -1 || code1 == 200 || code1 == 206), let qURL = urlWithQueryRange(track.url, start: 0, end: 1023) {
             let (code2, data2) = syncProbeRequest(qURL, headers: track.headers, shouldCancel: shouldCancel, finishBy: finishBy)
             return ((code2 == 200 || code2 == 206) && data2.count >= 4 && looksAudioHead(data2), code2)
         }
         return (false, code1)
     }
 
-    static func resolveAudio(videoId: String, allowHLS: Bool = false, verifyDirectURL: Bool = false, timeoutSec: TimeInterval = 30, deadlineSec: TimeInterval = 105, shouldCancel: (() -> Bool)? = nil, deadlineDate: Date? = nil) throws -> AudioTrack {
+    static func resolveAudio(videoId: String, allowHLS: Bool = false, verifyDirectURL: Bool = false, timeoutSec: TimeInterval = 30, deadlineSec: TimeInterval = 105, shouldCancel: (() -> Bool)? = nil, deadlineDate: Date? = nil, headerRangeOnly: Bool = false) throws -> AudioTrack {
         var lastError: Error?
         let resolveStart = Date()
         let baseCap = Swift.max(90, deadlineSec * 3)
@@ -857,7 +865,16 @@ enum Innertube {
         var hlsFallbacksAll: [(key: String, track: AudioTrack)] = []
         for attempt in 0..<2 {
             if attempt > 0, Date().timeIntervalSince(resolveStart) > resolveCap { break }
-            let vd = try ensureVisitorData(timeoutSec: min(timeoutSec, 12), deadlineSec: min(deadlineSec, 20), shouldCancel: shouldCancel)
+            let vd: String
+            do {
+                vd = try ensureVisitorData(timeoutSec: min(timeoutSec, 12), deadlineSec: min(min(deadlineSec, 20), max(3, resolveCap - Date().timeIntervalSince(resolveStart))), shouldCancel: shouldCancel)
+            } catch {
+                // Sin visitorData no se aborta todo (§77): siguiente intento con vd fresco.
+                if shouldCancel?() == true { throw error }
+                lastError = error
+                invalidateVisitorData()
+                continue
+            }
             var hlsFallbacks: [(key: String, track: AudioTrack)] = []
 
             // Pasada 1: buscar audio directo mp4/m4a verificable en todos los clientes.
@@ -872,7 +889,7 @@ enum Innertube {
                         "racyCheckOk": true,
                         "contentCheckOk": true,
                     ]
-                    let resp = try httpPost("https://www.youtube.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false", body, headers(c, vd), timeoutSec: timeoutSec, deadlineSec: deadlineSec, shouldCancel: shouldCancel)
+                    let resp = try httpPost("https://www.youtube.com/youtubei/v1/player?key=\(apiKey)&prettyPrint=false", body, headers(c, vd), timeoutSec: timeoutSec, deadlineSec: min(deadlineSec, max(3, resolveCap - Date().timeIntervalSince(resolveStart))), shouldCancel: shouldCancel)
                     guard let data = resp.data(using: .utf8),
                           let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { continue }
                     let ps = d["playabilityStatus"] as? [String: Any]
@@ -880,7 +897,7 @@ enum Innertube {
                     if status != "OK" {
                         let reason = ps?["reason"] as? String ?? ""
                         lastError = err("\(c.key): \(status) \(reason)")
-                        debugLog?("yt-playability \(c.key) \(status)")
+                        debugLog?("yt-playability \(c.key) \(status) \(reason)")
                         if status == "LOGIN_REQUIRED" { markClientCooldown(c.key, seconds: 600) }
                         continue
                     }
@@ -923,7 +940,7 @@ enum Innertube {
                         for cand in rankedTracks.prefix(3) {
                             if shouldCancel?() == true { throw err("cancelled") }
                             if Date().timeIntervalSince(resolveStart) > resolveCap { break }
-                            let probe = probePlayable(cand, isHLS: false, shouldCancel: shouldCancel, finishBy: resolveStart.addingTimeInterval(resolveCap))
+                            let probe = probePlayable(cand, isHLS: false, shouldCancel: shouldCancel, finishBy: resolveStart.addingTimeInterval(resolveCap), headerRangeOnly: headerRangeOnly)
                             if probe.ok {
                                 clearClientCooldown(c.key)
                                 debugLog?("stream-ok \(c.key) direct")
@@ -1015,7 +1032,7 @@ enum Innertube {
             streamCacheLock.lock()
             if let hit = streamCache[key], hit.expiresAt > nowCheck {
                 let expOK = urlExpireDate(hit.track.url).map { $0.timeIntervalSince(nowCheck) > 120 } ?? true
-                let durOK = !(expectedMs > 0 && hit.track.lengthMs > 0 && abs(hit.track.lengthMs - expectedMs) > 25_000)
+                let durOK = !(expectedMs > 0 && hit.track.lengthMs > 0 && abs(hit.track.lengthMs - expectedMs) > 90_000)
                 if expOK && durOK {
                     streamCacheLock.unlock()
                     return hit.track
@@ -1068,7 +1085,7 @@ enum Innertube {
             return cacheAndReturn(AudioTrack(url: st.url.absoluteString, mime: mime, bitrate: st.bitrateKbps * 1000, headers: st.headers, lengthMs: 0))
         }
         if shouldCancel?() == true { throw err("cancelled") }
-        let json = try search(query, timeoutSec: 10, deadlineSec: 20, shouldCancel: shouldCancel)
+        let json = try search(query, timeoutSec: 10, deadlineSec: 12, shouldCancel: shouldCancel)
         if shouldCancel?() == true { throw err("cancelled") }
         guard let data = json.data(using: .utf8),
               let items = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]],
@@ -1096,15 +1113,17 @@ enum Innertube {
 
         var lastErr: Error?
         var looseFallback: (track: AudioTrack, diffMs: Double)?
+        var bestAny: (track: AudioTrack, diffMs: Double)?
         for item in ranked.prefix(5) {
             if shouldCancel?() == true { throw err("cancelled") }
             if Date() > overallDeadline { break }
             guard let vid = item["id"] as? String, !vid.isEmpty else { continue }
             do {
-                let track = try resolveAudio(videoId: vid, allowHLS: true, verifyDirectURL: true, timeoutSec: 10, deadlineSec: 22, shouldCancel: shouldCancel, deadlineDate: overallDeadline)
+                let track = try resolveAudio(videoId: vid, allowHLS: true, verifyDirectURL: true, timeoutSec: 10, deadlineSec: 22, shouldCancel: shouldCancel, deadlineDate: overallDeadline, headerRangeOnly: true)
                 if expectedMs > 0, track.lengthMs > 0 {
                     let diff = abs(track.lengthMs - expectedMs)
                     if diff > 25_000 {
+                        if bestAny == nil || diff < bestAny!.diffMs { bestAny = (track, diff) }
                         if diff <= 90_000, looseFallback == nil || diff < looseFallback!.diffMs {
                             looseFallback = (track, diff)
                         }
@@ -1121,6 +1140,11 @@ enum Innertube {
         if let fb = looseFallback {
             debugLog?("stream-dur-fallback diff=\(Int(fb.diffMs / 1000))s")
             return cacheAndReturn(fb.track)
+        }
+        if let bb = bestAny {
+            // Ultimo recurso (§77): reproducible aunque la version difiera >90 s.
+            debugLog?("stream-dur-last diff=\(Int(bb.diffMs / 1000))s")
+            return cacheAndReturn(bb.track)
         }
         throw lastErr ?? err("ningún candidato online reproducible")
     }

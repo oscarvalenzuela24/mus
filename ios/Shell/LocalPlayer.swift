@@ -760,7 +760,7 @@ final class LocalPlayer: NSObject {
                         self.onDebug?("rescate waiting (sesion?)")
                         self.claimAudioSession(force: true)
                         self.player.play()
-                    } else if self.waitingTicks >= 16, self.currentFile.hasPrefix("stream:"), self.currentStreamLocalFile == nil {
+                    } else if self.waitingTicks >= 24, self.currentFile.hasPrefix("stream:"), self.currentStreamLocalFile == nil {
                         self.waitingTicks = 0
                         let stalledFile = self.currentFile
                         if !self.retryCurrentStreamOnce(reason: "waiting-stall", failedFile: stalledFile) {
@@ -781,7 +781,7 @@ final class LocalPlayer: NSObject {
         }
         if !self.readyNotified, !self.failedNotified, self.currentFile.hasPrefix("stream:"),
            !self.isResolvingStream, self.userWantsPlaying, self.currentStreamLocalFile == nil,
-           let attachAt = self.streamAttachAt, Date().timeIntervalSince(attachAt) > 10.0 {
+           let attachAt = self.streamAttachAt, Date().timeIntervalSince(attachAt) > 25.0 {
             self.streamAttachAt = nil
             let stalledFile = self.currentFile
             if !self.retryCurrentStreamOnce(reason: "stall-10s", failedFile: stalledFile) {
