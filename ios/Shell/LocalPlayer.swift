@@ -156,6 +156,9 @@ final class LocalPlayer: NSObject {
     private var djFadeProgress: Double = 0
     private var djLastPushedProgress: Double = -1
     private var djPlayedFiles: Set<String> = []
+    private var djNormalize = true
+    private var djSkipIntro = true
+    private func djGain(for f: String) -> Float { djNormalize ? OfflineDJ.shared.gain(for: f) : 1.0 }
     private var djFadeOutGain: Float = 1.0
     private var djFadeInGain: Float = 1.0
     private var djTimeObserver: Any?
@@ -1343,8 +1346,8 @@ final class LocalPlayer: NSObject {
         mirrorIdxFile = tr.f
         djInMirrorPlay = true
         djPrerolledForFile = ""; djTriggerFiredForFile = ""; djPrerollReady = false
-        let djStartMs = djActive ? OfflineDJ.shared.introStartMs(for: tr.f, mode: djMode) : 0
-        djCurrentGain = djActive ? OfflineDJ.shared.gain(for: tr.f) : 1.0
+        let djStartMs = (djActive && djSkipIntro) ? OfflineDJ.shared.introStartMs(for: tr.f, mode: djMode) : 0
+        djCurrentGain = djActive ? djGain(for: tr.f) : 1.0
         if djActive { djPlayedFiles.insert(tr.f) }
         play(fileName: tr.f, startMs: djStartMs, durationMs: tr.d)
         djInMirrorPlay = false
@@ -2658,7 +2661,7 @@ final class LocalPlayer: NSObject {
         let thermal = ProcessInfo.processInfo.thermalState
         let maxAhead: Int
         if thermal == .serious || thermal == .critical || ProcessInfo.processInfo.isLowPowerModeEnabled {
-            maxAhead = 1
+            maxAhead = 0 /* §81: con calor serio no se precarga nada */
         } else if thermal == .fair {
             maxAhead = 2
         } else {
@@ -2678,7 +2681,7 @@ final class LocalPlayer: NSObject {
             covers.append(c)
             queuedAhead += 1
         }
-        if let prev = nativeHist.last {
+        if maxAhead > 0, let prev = nativeHist.last {
             let c = prev.c.isEmpty ? (prev.f as NSString).deletingPathExtension + ".jpg" : prev.c
             if !c.isEmpty {
                 let h = Self.stableHash(Self.canonicalCoverBase(c) ?? c)
@@ -2687,7 +2690,7 @@ final class LocalPlayer: NSObject {
                 }
             }
         }
-        if currentFile.hasPrefix("stream:") {
+        if maxAhead > 0, currentFile.hasPrefix("stream:") {
             for c in [lastOnlineNeighborCover, prevOnlineNeighborCover] where !c.isEmpty {
                 let h = Self.stableHash(Self.canonicalCoverBase(c) ?? c)
                 if !h.isEmpty, h != curHash, seen.insert(h).inserted, existingTallClip(hash: h) == nil || tallClipNeedsVision(h) {
@@ -2716,6 +2719,8 @@ final class LocalPlayer: NSObject {
             guard let self else { return }
             defer { DispatchQueue.main.async { [weak self] in self?.generatingHashes.remove(hash) } }
             guard !ArtworkComposer.isBackgrounded else { return }
+            if existingTallClip(hash: hash) != nil, !tallClipNeedsVision(hash),
+               FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_1x1v3.mp4").path) { return }
             let resolvedFB: Bool
             var provFB = false
             if let cg = ArtworkComposer.normalizedForDecision(image) {
@@ -3444,7 +3449,7 @@ final class LocalPlayer: NSObject {
                 let h = Self.stableHash(Self.canonicalCoverBase(u) ?? u)
                 if seen.insert(h).inserted {
                     urls.append(u)
-                    if urls.count >= 4 { break }
+                    if urls.count >= 2 { break } /* §81: cola Connect precarga como mucho 2 */
                 }
             }
             guard !urls.isEmpty else { return }
@@ -3460,15 +3465,17 @@ final class LocalPlayer: NSObject {
 
 extension LocalPlayer {
 
-    func startOfflineDJ(mode: OfflineDJMode, crossfadeSec: Double, completion: @escaping (String) -> Void) {
+    func startOfflineDJ(mode: OfflineDJMode, crossfadeSec: Double, normalize: Bool = true, skipIntro: Bool = true, completion: @escaping (String) -> Void) {
         let clampedFade = min(max(crossfadeSec, 0.0), 12.0)
         djSessionEpoch += 1
+        djNormalize = normalize
+        djSkipIntro = skipIntro
         OfflineDJ.shared.cancelPendingAnalysis()
         let myDjEpoch = djSessionEpoch
         OfflineDJ.shared.prepareSet(mode: mode, avoidFiles: [], keepFirst: nil) { [weak self] tracks, total in
             guard let self else { completion("{}"); return }
             guard self.djSessionEpoch == myDjEpoch else { completion("{}"); return } /* parado/rearrancado durante el análisis */
-            guard let first = tracks.first else {
+            guard tracks.count >= 2, let first = tracks.first else {
                 completion("{\"ok\":false,\"error\":\"Necesitas al menos 2 canciones descargadas\"}")
                 return
             }
@@ -3510,11 +3517,18 @@ extension LocalPlayer {
         }
     }
 
-    func updateOfflineDJ(mode: OfflineDJMode?, crossfadeSec: Double?, completion: @escaping (String) -> Void) {
+    func updateOfflineDJ(mode: OfflineDJMode?, crossfadeSec: Double?, normalize: Bool? = nil, skipIntro: Bool? = nil, completion: @escaping (String) -> Void) {
         if let f = crossfadeSec, f >= 0 {
             djCrossfadeSec = min(max(f, 0.0), 12.0)
         }
+        if let normalize { djNormalize = normalize }
+        if let skipIntro { djSkipIntro = skipIntro }
+        if normalize != nil, djActive, !djIsMixing {
+            djCurrentGain = djGain(for: currentFile)
+            player.volume = djCurrentGain * userVolume
+        }
         guard djActive else {
+            if let mode { djMode = mode }
             pushDJState()
             completion(djStateJSON())
             return
@@ -3522,7 +3536,7 @@ extension LocalPlayer {
         if let newMode = mode, newMode != djMode {
             djMode = newMode
             let cur = currentFile
-            let avoid = nativeHist.suffix(8).map(\.f) + (cur.isEmpty ? [] : [cur])
+            let avoid = Array(djPlayedFiles) + (cur.isEmpty ? [] : [cur]) /* §81: sin repetir sonados al cambiar de vibra */
             djSessionEpoch += 1
             let myDjEpoch = djSessionEpoch
             OfflineDJ.shared.prepareSet(mode: newMode, avoidFiles: avoid, keepFirst: nil) { [weak self] tracks, total in
@@ -3556,7 +3570,10 @@ extension LocalPlayer {
         djPrerolledForFile = ""
         djTriggerFiredForFile = ""
         djPrerollReady = false
-        if keepPlayback {
+        nextLocalList = []
+        djTotalCount = 0
+        djPlayedFiles.removeAll()
+        if keepPlayback, wasActive {
             player.volume = djCurrentGain * userVolume /* §79: sin salto de volumen al detener */
         }
         if wasActive {
@@ -3599,6 +3616,10 @@ extension LocalPlayer {
             "fadeSec": djCrossfadeSec,
             "mixing": djIsMixing,
             "mixProgress": djIsMixing ? djFadeProgress : 0,
+            "normalize": djNormalize,
+            "skipIntro": djSkipIntro,
+            "paused": djActive && !userWantsPlaying,
+            "next3": nextLocalList.prefix(3).map(\.t),
             "mixTitle": djIsMixing ? djMixNextTitle : "",
             "mixArtist": djIsMixing ? djMixNextArtist : "",
             "nextTitle": next?.t ?? "",
@@ -3639,7 +3660,7 @@ extension LocalPlayer {
 
         let elapsed = currentTime.seconds
         let itemDur = player.currentItem?.duration.seconds ?? 0
-        let refDur = durationSec > 0 ? durationSec : (itemDur.isFinite && itemDur > 0 ? itemDur : 0)
+        let refDur = (itemDur.isFinite && itemDur > 0) ? itemDur : durationSec /* §81: manda la duracion real del item */
         guard let triggerSec = OfflineDJ.shared.crossfadeTriggerSec(
             for: currentFile,
             durationSec: refDur,
@@ -3677,10 +3698,14 @@ extension LocalPlayer {
 
         let t = CMTime(seconds: targetSec, preferredTimescale: 600)
         deck.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak deck] finished in
-            guard let self, let deck, finished else { return }
+            guard let self, let deck else { return }
+            guard finished else { if self.djPrerolledForFile == fileName { self.djPrerolledForFile = "" }; return }
             DispatchQueue.main.async {
                 guard self.djFadeOutPlayer === deck, self.currentFile == fileName,
-                      deck.status == .readyToPlay, deck.currentItem?.status == .readyToPlay else { return }
+                      deck.status == .readyToPlay, deck.currentItem?.status == .readyToPlay else {
+                    if self.djPrerolledForFile == fileName { self.djPrerolledForFile = "" }
+                    return
+                }
                 deck.preroll(atRate: 1.0) { [weak self, weak deck] ok in
                     DispatchQueue.main.async {
                         guard let self, let deck, self.djFadeOutPlayer === deck, self.currentFile == fileName else { return }
@@ -3711,9 +3736,13 @@ extension LocalPlayer {
         djMixNextTitle = nextTrack.t
         djMixNextArtist = nextTrack.a
         djFadeOutGain = outgoingGain
-        djFadeInGain = OfflineDJ.shared.gain(for: nextTrack.f)
-        let deckRemain = (player.currentItem?.duration.seconds ?? 0) - currentTime.seconds
-        djFadeDuration = deckRemain > 0.5 ? min(max(1.5, djCrossfadeSec), max(0.5, deckRemain - 0.3)) : max(1.5, djCrossfadeSec)
+        djFadeInGain = djGain(for: nextTrack.f)
+        let deckDur = player.currentItem?.duration.seconds ?? 0
+        let deckRemain = deckDur - currentTime.seconds
+        let outProf = OfflineDJ.shared.profile(for: currentFile)
+        let clampedOutro = min(deckDur - 0.8, max(deckDur * 0.68, outProf?.outroSec ?? (deckDur - 1.2)))
+        let effFade = OfflineDJ.shared.effectiveCrossfadeSec(computedOutro: clampedOutro, realDur: deckDur, requested: djCrossfadeSec)
+        djFadeDuration = deckRemain > 0.5 ? min(max(1.5, effFade), max(0.5, deckRemain - 0.3)) : max(1.5, effFade)
         djFadeStartedAt = nil
         djFadePausedElapsed = 0
         djFadeHadStarted = false
@@ -3730,7 +3759,7 @@ extension LocalPlayer {
                 let tol = CMTime(seconds: 0.05, preferredTimescale: 600)
                 deck.seek(to: currentTime, toleranceBefore: tol, toleranceAfter: tol) { [weak self, weak deck] _ in
                     DispatchQueue.main.async {
-                        guard let self, let deck, self.djFadeOutPlayer === deck, self.djIsMixing else { return }
+                        guard let self, let deck, self.djFadeOutPlayer === deck, self.djIsMixing, self.userWantsPlaying else { return }
                         deck.play()
                     }
                 }

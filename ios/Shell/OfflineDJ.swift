@@ -91,7 +91,7 @@ final class OfflineDJ {
     func crossfadeTriggerSec(for fileName: String, durationSec: Double, crossfadeSec: Double) -> Double? {
         guard crossfadeSec >= 1.5 else { return nil }
         let prof = profile(for: fileName)
-        let realDur = max(durationSec, prof?.durationSec ?? 0)
+        let realDur = prof?.durationSec ?? durationSec /* §81: manda el perfil decodificado, no la meta que miente */
         // Pistas muy cortas (interludios < 22s) terminan natural sin cruzar
         guard realDur >= 22.0 else { return nil }
 
@@ -133,7 +133,7 @@ final class OfflineDJ {
                 lock.unlock()
                 if didPrune { saveCache() }
             }
-            let myEpoch = analysisEpoch
+            lock.lock(); let myEpoch = analysisEpoch; lock.unlock()
             // Analizar hasta 24 pistas sin caché antes de arrancar (~0.4s); el resto en 2º plano
             let missing = self.filesNeedingAnalysis(from: files)
             if !missing.isEmpty {
@@ -142,6 +142,7 @@ final class OfflineDJ {
                 if missing.count > 24, !ProcessInfo.processInfo.isLowPowerModeEnabled, ProcessInfo.processInfo.thermalState != .serious, ProcessInfo.processInfo.thermalState != .critical {
                     let rest = Array(missing.dropFirst(24))
                     let ep = myEpoch
+                    lock.lock(); analyzingFiles.formUnion(rest.map { $0.lastPathComponent }); lock.unlock()
                     self.restQueue.async { [weak self] in
                         self?.analyzeBatch(rest, epoch: ep)
                     }
@@ -211,7 +212,8 @@ final class OfflineDJ {
             DispatchQueue.global(qos: .utility).async {
                 sem.wait()
                 defer { sem.signal(); group.leave() }
-                if self.analysisEpoch != epoch { return }
+                self.lock.lock(); let epoNow = self.analysisEpoch; self.lock.unlock()
+                if epoNow != epoch { return }
                 if let prof = self.analyzeSingle(url: url) {
                     itemLock.lock()
                     newItems[prof.fileName] = prof
@@ -231,7 +233,9 @@ final class OfflineDJ {
             lock.unlock()
             saveCache()
         }
-        lock.lock(); analyzingFiles.subtract(urls.map { $0.lastPathComponent }); lock.unlock()
+        lock.lock()
+        if analysisEpoch == epoch { analyzingFiles.subtract(urls.map { $0.lastPathComponent }) }
+        lock.unlock()
     }
 
     private func analyzeSingle(url: URL) -> DJTrackProfile? {

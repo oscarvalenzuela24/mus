@@ -1,4 +1,5 @@
 import AuthenticationServices
+import CoreMotion
 import SwiftUI
 import WebKit
 
@@ -22,7 +23,7 @@ window.__musIOS = 1;
 if (!window.NativeBridge) {
   var __pending = {}, __seq = 0, __cache = {};
   window.__bridgeReply = function(id, v, gen){ if (typeof gen !== 'undefined' && typeof window.__bridgeGen !== 'undefined' && gen !== window.__bridgeGen) return; if (__pending[id]) { __pending[id](v); delete __pending[id]; } };
-  window.__bridgePush = function(k, v){ __cache[k] = v; if (k === 'bridgeGen') window.__bridgeGen = parseInt(v, 10) || 0; };
+  window.__bridgePush = function(k, v){ __cache[k] = v; if (k === 'bridgeGen') window.__bridgeGen = parseInt(v, 10) || 0; if (k === 'tilt') { try { window.dispatchEvent(new CustomEvent('mus-tilt', { detail: v })); } catch (e) {} } };
   function call(m, a, t) {
     return new Promise(function(res) {
       var id = ++__seq; __pending[id] = res;
@@ -94,9 +95,10 @@ if (!window.NativeBridge) {
     setMusicSources: function(j){ return call('setMusicSources', [j || '{}']); },
     audioTechInfo: function(){ return __cache.audioTech || '{}'; },
     setNativeVolume: function(v){ call('setNativeVolume', [v || 0]); },
+    setTilt: function(on){ call('setTilt', [on ? 1 : 0]); },
     djState: function(){ return __cache.djState || '{}'; },
-    startOfflineDJ: function(mode, fadeSec){ return call('startOfflineDJ', [mode || 'flow', fadeSec != null ? fadeSec : 6], 60000); },
-    updateOfflineDJ: function(mode, fadeSec){ return call('updateOfflineDJ', [mode || '', fadeSec != null ? fadeSec : -1], 45000); },
+    startOfflineDJ: function(mode, fadeSec, norm, skipI){ return call('startOfflineDJ', [mode || 'flow', fadeSec != null ? fadeSec : 6, norm != null ? norm : -1, skipI != null ? skipI : -1], 60000); },
+    updateOfflineDJ: function(mode, fadeSec, norm, skipI){ return call('updateOfflineDJ', [mode || '', fadeSec != null ? fadeSec : -1, norm != null ? norm : -1, skipI != null ? skipI : -1], 45000); },
     stopOfflineDJ: function(){ call('stopOfflineDJ', []); },
     djNext: function(){ call('djNext', []); },
     djSkipMix: function(){ call('djSkipMix', []); },
@@ -409,6 +411,13 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }()
     private var dockArtKey: String = ""
     private var dockArtFailedAt: Date? = nil
+    private let tiltMotion = CMMotionManager()
+    private var tiltOn = false
+    private var tiltBasePitch: Double? = nil
+    private var tiltBaseRoll: Double? = nil
+    private var lastTiltPushAt: Date = .distantPast
+    private var lastTiltRX: Double = 99
+    private var lastTiltRY: Double = 99
     private var dockArtTask: URLSessionDataTask?
     private var lastDockInsetPx: Int = -1
     private var authSession: ASWebAuthenticationSession?
@@ -878,6 +887,38 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     }
 
     @MainActor
+    func setTiltEnabled(_ on: Bool) {
+        guard tiltMotion.isDeviceMotionAvailable else { return }
+        if on {
+            guard !tiltOn else { return }
+            tiltOn = true
+            tiltBasePitch = nil; tiltBaseRoll = nil; lastTiltRX = 99; lastTiltRY = 99
+            tiltMotion.deviceMotionUpdateInterval = 0.05
+            tiltMotion.startDeviceMotionUpdates(to: .main) { [weak self] data, _ in
+                guard let self, let dm = data, self.tiltOn else { return }
+                if UIApplication.shared.applicationState != .active {
+                    self.tiltMotion.stopDeviceMotionUpdates()
+                    self.tiltOn = false
+                    return
+                }
+                let pitch = dm.attitude.pitch, roll = dm.attitude.roll
+                if self.tiltBasePitch == nil { self.tiltBasePitch = pitch; self.tiltBaseRoll = roll }
+                let baseP = self.tiltBasePitch ?? pitch, baseR = self.tiltBaseRoll ?? roll
+                let toDeg = 180.0 / Double.pi
+                let rx = max(-14.0, min(14.0, (pitch - baseP) * toDeg * 0.35))
+                let ry = max(-14.0, min(14.0, (roll - baseR) * toDeg * 0.35))
+                let now = Date()
+                if abs(rx - self.lastTiltRX) < 0.5 && abs(ry - self.lastTiltRY) < 0.5 && now.timeIntervalSince(self.lastTiltPushAt) < 0.25 { return }
+                self.lastTiltRX = rx; self.lastTiltRY = ry; self.lastTiltPushAt = now
+                self.push(cacheKey: "tilt", value: "\(ry),\(rx)")
+            }
+        } else if tiltOn {
+            tiltOn = false
+            tiltMotion.stopDeviceMotionUpdates()
+        }
+    }
+
+    @MainActor
     private func updateDockFromJS(_ json: String) {
         guard let data = json.data(using: .utf8),
               let d = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
@@ -1202,6 +1243,8 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                                      durationMs: n(4), startMs: n(5), token: s(6),
                                      coverBase: s(7).isEmpty ? nil : s(7), trackId: s(8))
             // Sin ficha inventada: la real llega por onStreamAudioTech al adjuntar el item.
+        case "setTilt":
+            setTiltEnabled(n(0) > 0)
         case "setNativeVolume":
             player.setUserVolume(Float(n(0)))
         case "prefetchOnlineStream":
@@ -1303,14 +1346,16 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             webView?.evaluateJavaScript("window.__exitConnectFromNative && window.__exitConnectFromNative()", completionHandler: nil)
             let mode = OfflineDJMode(rawValue: s(0)) ?? .flow
             let fade = n(1)
-            player.startOfflineDJ(mode: mode, crossfadeSec: fade) { [weak self] json in
+            let normArg = n(2), skipArg = n(3)
+            player.startOfflineDJ(mode: mode, crossfadeSec: fade, normalize: normArg >= 0 ? normArg > 0 : true, skipIntro: skipArg >= 0 ? skipArg > 0 : true) { [weak self] json in
                 self?.reply(id: id, value: json, gen: callGen)
             }
         case "updateOfflineDJ":
             let mode = s(0).isEmpty ? nil : OfflineDJMode(rawValue: s(0))
             let fadeArg = n(1)
             let fade: Double? = fadeArg >= 0 ? fadeArg : nil
-            player.updateOfflineDJ(mode: mode, crossfadeSec: fade) { [weak self] json in
+            let normArgU = n(2), skipArgU = n(3)
+            player.updateOfflineDJ(mode: mode, crossfadeSec: fade, normalize: normArgU >= 0 ? normArgU > 0 : nil, skipIntro: skipArgU >= 0 ? skipArgU > 0 : nil) { [weak self] json in
                 self?.reply(id: id, value: json, gen: callGen)
             }
         case "stopOfflineDJ":

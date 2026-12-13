@@ -311,7 +311,7 @@ final class MusTabBarController: UITabBarController, UITabBarControllerDelegate 
         delegate = self
         if #available(iOS 18.0, *) { mode = .tabBar } // en iPad, barra inferior, no barra lateral
         tabBar.tintColor = .white
-        if #available(iOS 26.0, *) { tabBarMinimizeBehavior = .never }
+        if #available(iOS 26.0, *) { tabBarMinimizeBehavior = .onScrollDown } /* §81: se minimiza al desplazar, como las capturas */
 
         configureTabs()
         buildMiniPlayer()

@@ -4313,3 +4313,110 @@ el backoff cubren el caso lento, no el corte).
 
 Verificado pre-compilacion: node --check OK (4 scripts), llaves
 CSS/Swift equilibradas.
+
+## §81 — Fuera el karaoke (letras normales sincronizadas) + DJ con opciones + inclinacion 3D + EQ de auriculares
+
+**Karaoke retirado (a peticion del usuario: gastaba recursos y se
+desfasaba).** Fase A segura: las dos fuentes de `words` dejan de
+producirlo (`buildLinesFromSynced` y `parseLRC` ponen `words: null`)
+asi que nunca se construyen spans .kw, nunca arranca el RAF de
+palabras y el nivel pasa a ser siempre `line`. La sincronia por
+linea queda intacta (mismos t/s, mismo setActive/place/click-seek).
+El `.lrc` descargado ahora se escribe solo con lineas `[mm:ss]`
+texto (sin tags por palabra), tambien en la ruta «had» (que tenia
+un bug preexistente: con cache v2 escribia el JSON crudo dentro del
+.lrc) y en el fallback LRCLIB (tags fuera). Los .lrc ya descargados
+con tags siguen valiendo: parseLRC limpia los tags del texto.
+Las funciones del karaoke quedan muertas pero inocuas (Fase B de
+borrado completo queda para cuando se verifique en dispositivo).
+Textos visibles renombrados: «Recargar letras (sincronizadas)».
+
+**DJ Offline: opciones seleccionables de verdad.**
+- BUG principal corregido: con el DJ apagado, tocar Vibra/Cruce no
+  seleccionaba nada (syncOfflineDJState revertia desde la cache
+  nativa y Swift perdia el modo en reposo). Ahora las prefs solo se
+  sobrescriben desde nativo con sesion activa, `updateOfflineDJ`
+  guarda modo/fade/opciones tambien en reposo, y la config siempre
+  llega al nativo.
+- Nuevas opciones en la tarjeta: **Nivelar volumen** (normaliza por
+  ganancia derivada SIN reanalizar; en No, volumen original 1.0;
+  se aplica al momento si no hay mezcla en curso) y **Saltar silencio
+  al empezar** (aplica al siguiente tema). Ambas persisten y viajan
+  como argumentos centinela en start/update; estado en djStateJSON.
+- Fade efectivo coherente: el trigger usa la duracion del PERFIL
+  decodificado (no la meta, que miente) y la duracion real del fade
+  es el efectivo por cancion (no el pedido a secas).
+- Sin saltos en vivo: un fichero corrupto en primer plano ya no mata
+  la sesion DJ (JS deriva a djNext en vez de parar y seguir con la
+  cola de descargas); el deck saliente no suena si el usuario pauso
+  justo al dispararse el cruce; el preroll fallido se puede
+  reintentar en el siguiente tick.
+- Sin repeticiones al cambiar de vibra en caliente (evita todo lo
+  sonado, no solo los ultimos 8) y al reponer cola; al detener se
+  limpia la cola/contador/sonados y el volumen solo se toca si
+  habia sesion.
+- Puerta >=2 sobre ficheros REALMENTE reproducibles en iOS (las
+  listas JS cuentan webm/ogg), tambien en Swift (tracks.count >= 2).
+- UX: siguientes 3 titulos en el subtitulo (tambien en vivo, sin
+  re-render), titulo/boton de la tarjeta se refrescan en vivo,
+  texto de pausa en pildora y tarjeta, la pildora en mezcla ya no
+  lleva artista (el % no se corta), tarjeta visible aunque queden
+  <2 descargadas si el DJ sigue activo, Terminar cruce se oculta al
+  instante al tocarlo, analisis con epoca leida bajo lock y marcas
+  en vuelo registradas al programar el lote del resto.
+Descartado a proposito: pausa entre canciones (exige maquina de
+estados nueva), cambiar el motor de orden (ya cubierto por vibra),
+enhebrar mas posicionales al puente.
+
+**Inclinacion 3D de la portada (estilo Seaglass/Onda, CoreMotion)**
+- Servicio nativo de movimiento (CMMotionManager 20Hz, baseline al
+  activar, topes +-14 grados, empuje solo si cambia >0.5 grados o
+  cada 250ms, se para solo sin la app activa) que publica `tilt`
+  por el puente; JS lo aplica a variables CSS del contenedor de la
+  portada (perspectiva + rotateX/Y) y al brillo que cruza la caratula.
+- Solo en vertical sin letras (solo), con toggle en Ajustes
+  (defecto ON, respeta prefers-reduced-motion). Se apaga al salir
+  de solo/oculto para no gastar bateria.
+
+**Dock nativo mas animado**: `tabBarMinimizeBehavior = .onScrollDown`
+(iOS 26) en vez de .never: la tab bar se minimiza al desplazar.
+
+**Ecualizador de auriculares (investigacion + perfiles)**
+- iOS no permite EQ por app sobre AVPlayer (sin reescribir el motor
+  de audio con AVAudioEngine, que rompe Lock/metadatos/primacia).
+  Lo que SI existe: Soundcore y QCY guardan el EQ EN los auriculares
+  desde su app y persiste entre dispositivos. Nueva vista en Ajustes
+  «Ecualizador de auriculares» con perfiles por modelo listos para
+  aplicar alli (copiar al tocar): QCY H3S con los valores de la
+  comunidad (32:-5 64:-4 125:-3 250:-2 500:-2 1k:-3 2k:+1 4k:+1
+  8k:+3 16k:+4) y Soundcore P20i/R50i (tus 20i) con un punto de
+  partida calido de graves + preset Bass Booster de su app.
+
+**Resto de auditorias (streaming/descargas/bateria)**
+- playOnlineStream pasa el trackId al handler (compartia cache con
+  el prefetch); el play ya no cancela el prefetch en curso.
+- Pausar durante la resolucion se respeta en Swift (retry/watchdog/
+  catch) y en JS (handleStreamError no salta); el error duplicado
+  stream:m.* se detecta ANTES de adoptar el token.
+- Subsonic primero de verdad en descargas cuando es la prioridad;
+  fallback Piped/Invidious por candidatos (prueba cada instancia
+  hasta descargar valida y el error visible es el del fallback);
+  deadline de descarga nativo deslizable con progreso + backoff
+  entre intentos; `working` no se emite con token muerto.
+- `timed()` cubre la lectura del cuerpo (sin cuelgues eternos);
+  el rescate YT encolado no se pierde por cambio de token; hydrate
+  marca los 404 como comprobados; dedupe de caratulas por sesion;
+  `ensureLyricsCached` single-flight en todas las plataformas.
+- Costes con bibliotecas grandes: firma del indice hit reusada,
+  metas por nombre en el indice (localQueueNames sin re-parsear) y
+  mapa unico de metas en renderDownloads.
+- Bateria extra: maxAhead=0 con calor serio/critico/low-power
+  (tampoco previas), cola Connect precarga max 2, existencia de
+  clips comprobada antes de la decision Vision en el detached.
+- Diferido: mirrors de LyricsPlus en paralelo, boost de ganancia
+  >1 (AVPlayer no pasa de 1), fixes nativos Android (executor/
+  ytCancel, chunk 206, allowlist .lrc/.json, .part en listados,
+  sanitize) — los fixes JS compartidos si les aplican.
+
+Verificado pre-compilacion: node --check OK (4 scripts), llaves
+CSS/Swift equilibradas.
