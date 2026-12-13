@@ -425,7 +425,7 @@ enum ArtworkHybridV12 {
             return Decision(
                 useCrop: false, offX: centered.offX, offY: centered.offY,
                 anchorX: 0.5, anchorY: 0.5, zoom: 1,
-                confidence: 0, reason: "background-vision-skipped"
+                confidence: 0, reason: "background-vision-skipped", provisional: true
             )
         }
 
@@ -473,7 +473,7 @@ enum ArtworkHybridV12 {
         }
         func store(_ d: Decision) -> Decision {
             decisionCache.setObject(DecisionBox(d), forKey: cacheKey as NSString, cost: 128)
-            DecisionStore.shared.set(cacheKey, d)
+            if !d.provisional { DecisionStore.shared.set(cacheKey, d) } // provisional NUNCA se persiste como final (§67)
             return d
         }
 
@@ -563,7 +563,8 @@ enum ArtworkHybridV12 {
         }
 
         lap("vision")
-        var importance = buildImportanceMap(raster, saliency: vision.saliency)
+        let baseImportance = buildImportanceMap(raster, saliency: vision.saliency)
+        var importance = baseImportance /* copia: addRegionPriors muta importance, base queda intacto */
         addRegionPriors(vision.regions, to: &importance, width: mapWidth, height: mapHeight)
         importance = smooth(importance, width: mapWidth, height: mapHeight)
 
@@ -592,11 +593,10 @@ enum ArtworkHybridV12 {
             winWidth: winWidth, winHeight: winHeight,
             slackX: slackX, slackY: slackY
         )
-        let baseImportance = buildImportanceMap(raster, saliency: vision.saliency)
         var regions = vision.regions
         let guardVeto = structure?.guardVetoes(mapWidth: mapWidth, mapHeight: mapHeight)
 
-        func rejected(_ reason: String, _ regs: [Region]) -> Decision {
+        func rejected(_ reason: String, _ regs: [Region], provisional: Bool = false) -> Decision {
             // Margen superior libre de regiones críticas (coordenadas Vision: y=1 arriba).
             let criticalTopMaxY = regs
                 .filter { ($0.kind.isCritical || $0.kind == .minorText) && $0.rect.maxY > 0.62 }
@@ -620,6 +620,7 @@ enum ArtworkHybridV12 {
                 reason: reason,
                 topSafeFadeFrac: topSafeFadeFrac,
                 hasTopTextOrFace: hasTopTextOrFace,
+                provisional: provisional,
                 stats: timing
             ))
         }
@@ -631,10 +632,10 @@ enum ArtworkHybridV12 {
             addRegionPriors(regions, to: &map, width: mapWidth, height: mapHeight)
             map = smooth(map, width: mapWidth, height: mapHeight)
             guard let outcome = searchWindow(map, regions: regions, visionConfidence: vision.confidence, guardVeto: guardVeto, dominantFace: vision.dominantFaceRect, grid: grid) else {
-                return rejected("no-window", regions)
+                return rejected("no-window", regions, provisional: process.thermalState == .fair)
             }
             lap("search")
-            guard outcome.accepted else { return rejected(outcome.reason, regions) }
+            guard outcome.accepted else { return rejected(outcome.reason, regions, provisional: process.thermalState == .fair) }
             let chosen = outcome.chosen
             if shouldCancel?() == true { return cancelled() }
 
@@ -642,12 +643,14 @@ enum ArtworkHybridV12 {
             // (las caras se siguen verificando: son baratas).
             let cx0 = Float(chosen.x) / Float(mapWidth), cy0 = Float(chosen.y) / Float(mapHeight)
             let winFracH = Float(winHeight) / Float(mapHeight)
-            let skipText = process.thermalState == .fair || (structure?.isQuiet(
+            let thermalSkipText = process.thermalState == .fair // degradación real
+            let quietSkipText = structure?.isQuiet(
                 x0: cx0, x1: cx0 + Float(winWidth) / Float(mapWidth),
                 y0: 1 - (cy0 + winFracH), y1: 1 - cy0,
                 guardX: slackX > 0 ? 0.03 : 0, guardY: slackY > 0 ? 0.03 : 0,
                 relaxed: true
-            ) ?? false)
+            ) ?? false
+            let skipText = thermalSkipText || quietSkipText
             let extra = verifyCutStrips(
                 image, chosen: chosen, grid: grid,
                 includeText: !skipText, dominantFaceArea: vision.dominantFaceBoxArea, shouldCancel: shouldCancel
@@ -666,7 +669,7 @@ enum ArtworkHybridV12 {
             )
             let localX = (focus.x - CGFloat(chosen.x)) / CGFloat(winWidth)
             let localY = (focus.y - CGFloat(chosen.y)) / CGFloat(winHeight)
-            return store(Decision(
+            let finalDec = Decision(
                 useCrop: true,
                 offX: CGFloat(chosen.x) / CGFloat(mapWidth) * sourceWidth,
                 offY: CGFloat(chosen.y) / CGFloat(mapHeight) * sourceHeight,
@@ -677,9 +680,21 @@ enum ArtworkHybridV12 {
                 confidence: min(1, max(0, vision.confidence * chosen.coverage * (1 - chosen.loss))),
                 reason: "safe-joint-window",
                 stats: timing
-            ))
+            )
+            if thermalSkipText { // provisional SOLO por térmica; quieta limpia con térmica nominal sí persiste (§69)
+                // OCR omitido por térmica: recorte no verificado -> provisional, NO persistir como final (§66).
+                let provDec = Decision(
+                    useCrop: finalDec.useCrop, offX: finalDec.offX, offY: finalDec.offY,
+                    anchorX: finalDec.anchorX, anchorY: finalDec.anchorY, zoom: finalDec.zoom,
+                    confidence: finalDec.confidence, reason: finalDec.reason,
+                    topSafeFadeFrac: finalDec.topSafeFadeFrac, hasTopTextOrFace: finalDec.hasTopTextOrFace,
+                    provisional: true, stats: finalDec.stats)
+                decisionCache.setObject(DecisionBox(provDec), forKey: cacheKey as NSString, cost: 128)
+                return provDec
+            }
+            return store(finalDec)
         }
-        return rejected("verify-cut", regions)
+        return rejected("verify-cut", regions, provisional: process.thermalState == .fair)
     }
 
     // MARK: - Ventana conjunta
@@ -1069,11 +1084,22 @@ enum ArtworkHybridV12 {
             )
             let hi = ArtworkHybridV12.morph(luma, width: w, height: h, radius: 2, takeMax: true)
             let lo = ArtworkHybridV12.morph(luma, width: w, height: h, radius: 2, takeMax: false)
+            let sat = ras.saturation
+            let satOpened = ArtworkHybridV12.morph(
+                ArtworkHybridV12.morph(sat, width: w, height: h, radius: r, takeMax: false),
+                width: w, height: h, radius: r, takeMax: true
+            )
+            let satClosed = ArtworkHybridV12.morph(
+                ArtworkHybridV12.morph(sat, width: w, height: h, radius: r, takeMax: true),
+                width: w, height: h, radius: r, takeMax: false
+            )
+            let satHi = ArtworkHybridV12.morph(sat, width: w, height: h, radius: 2, takeMax: true)
+            let satLo = ArtworkHybridV12.morph(sat, width: w, height: h, radius: 2, takeMax: false)
             var thin = [Float](repeating: 0, count: luma.count)
             var range = [Float](repeating: 0, count: luma.count)
             for i in 0..<luma.count {
-                thin[i] = max(luma[i] - opened[i], closed[i] - luma[i])
-                range[i] = hi[i] - lo[i]
+                thin[i] = max(luma[i] - opened[i], closed[i] - luma[i], (sat[i] - satOpened[i]) * 0.7, (satClosed[i] - sat[i]) * 0.7)
+                range[i] = max(hi[i] - lo[i], satHi[i] - satLo[i])
             }
             return StructureMap(width: w, height: h, thin: thin, range: range)
         }

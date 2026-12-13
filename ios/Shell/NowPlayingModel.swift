@@ -43,6 +43,9 @@ final class NowPlayingModel: MediaSessionRepresentable {
         return c
     }()
 
+    /// Purga las previews compuestas (regenerar portadas las invalida todas).
+    nonisolated static func purgePreviewCache() { previewCache.removeAllObjects() }
+
     nonisolated private static func fileSig(_ u: URL?) -> String {
         guard let u, let a = try? FileManager.default.attributesOfItem(atPath: u.path) else { return "0" }
         let sz = (a[.size] as? NSNumber)?.int64Value ?? 0
@@ -50,7 +53,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
         return "\(sz)-\(Int(mt))"
     }
 
-    nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String, fullBleed: Bool = false, tallJpegURL: URL? = nil) -> Data {
+    nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String, fullBleed: Bool = false, tallJpegURL: URL? = nil) -> Data throws {
         let key = artID + (tall ? "|tall" : "|square") + (tall && tallJpegURL != nil ? "|\(fileSig(tallJpegURL))" : "")
         if let hit = previewCache.object(forKey: key as NSString) { return hit as Data }
         if tall, let u = tallJpegURL, let data = try? Data(contentsOf: u), !data.isEmpty {
@@ -63,11 +66,11 @@ final class NowPlayingModel: MediaSessionRepresentable {
             // animado): fillPreview garantiza el ratio destino. Sin cachear.
             let fbImg = tall ? ArtworkComposer.fillPreview(img, size: size) : img
             if let d = fbImg.jpegData(compressionQuality: 0.85) { return d }
-            return transparentPNG
+            throw NSError(domain: "musArtwork", code: -1, userInfo: [NSLocalizedDescriptionKey: "preview no disponible"])
         }
-        guard img.size.width > 0, img.size.height > 0 else { return transparentPNG }
+        guard img.size.width > 0, img.size.height > 0 else { throw NSError(domain: "musArtwork", code: -1, userInfo: [NSLocalizedDescriptionKey: "preview no disponible"]) }
         // soft: false: en el primer fotograma la segunda variante no se ve.
-        if let L = ArtworkComposer.layers(for: img, size: size, soft: false, fullBleed: fullBleed),
+        if let L = ArtworkComposer.memoizedLayers(for: img, size: size, soft: false, fullBleed: fullBleed, hash: artID),
            let f = ArtworkComposer.firstFrame(L, size: size, mode: tall ? .tall : .square),
            let d = f.jpegData(compressionQuality: 0.90) {
             previewCache.setObject(d as NSData, forKey: key as NSString, cost: d.count)
@@ -80,7 +83,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
             if !tall { previewCache.setObject(d as NSData, forKey: key as NSString, cost: d.count) }
             return d
         }
-        return transparentPNG
+        throw NSError(domain: "musArtwork", code: -1, userInfo: [NSLocalizedDescriptionKey: "preview no disponible"])
     }
 
     var content: (any MediaContentRepresentable)? {
@@ -103,7 +106,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
             albumName: "",
             type: .audio,
             duration: .finite(max(0, durationSec)),
-            artwork: Artwork(id: hasTallStatic ? "\(artID)-ts" : artID) { _ in
+            artwork: Artwork(id: hasTallStatic ? "\(artID)-ts-\(Self.fileSig(tj))" : artID) { _ in
                 if hasTallStatic, let tj {
                     let tallKey = "\(artID)|tallstatic|\(Self.fileSig(tj))" as NSString
                     if let hit = Self.previewCache.object(forKey: tallKey) {
@@ -158,7 +161,10 @@ final class NowPlayingModel: MediaSessionRepresentable {
             .pause { [weak self] in self?.onCommand?("pause") },
             .next { [weak self] in self?.onCommand?("next") },
             .previous { [weak self] in self?.onCommand?("prev") },
-            .seekToPosition { [weak self] t in self?.onCommand?("seek:\(Int(t * 1000))") },
+            .seekToPosition { [weak self] t in
+                guard t.isFinite else { return }
+                self?.onCommand?("seek:\(Int(max(0, t) * 1000))")
+            },
         ]
     }
 }

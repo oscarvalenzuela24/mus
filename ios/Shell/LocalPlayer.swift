@@ -19,6 +19,8 @@ final class LocalPlayer: NSObject {
     var onLocalState: ((String) -> Void)?
     var onDebug: ((String) -> Void)?
     var onStreamAudioTech: ((Innertube.AudioTrack) -> Void)?
+    var userVolume: Float = 1.0
+    var onLocalAudioTech: ((String) -> Void)?
     var onEnded: ((String) -> Void)?
     var onError: ((String, String) -> Void)?
     var onTallReady: ((String) -> Void)?
@@ -147,6 +149,7 @@ final class LocalPlayer: NSObject {
     private var djFadeTimer: Timer?
     private var djFadeStartedAt: Date?
     private var djFadePausedElapsed: Double = 0
+    private var djFadeHadStarted = false
     private var djFadePausedAt: Date?
     private var djFadeWaitSince: Date?
     private var djFadeDuration: Double = 0
@@ -160,6 +163,10 @@ final class LocalPlayer: NSObject {
     private var djCurrentGain: Float = 1.0
     private var djInMirrorPlay = false
     private var djRefilling = false
+    private var djPendingNextAtEmpty = false
+    private var djSessionEpoch = 0
+    private var artFailAt: [String: Date] = [:]
+    private var connectPendingCmd: (path: String, method: String, preferDeviceId: Bool)?
     private var nativeHist: [MirrorTrack] = []
     private var pendingStartMs: Double = 0 // seek inicial: se aplica al quedar .readyToPlay, no antes
     private var resolvedCache: (hash: String, pref: Bool, value: Bool)?
@@ -223,6 +230,11 @@ final class LocalPlayer: NSObject {
             }
         }
         generatingHashes.removeAll(); tallJpegHashes.removeAll(); animCache.removeAll(); resolvedCache = nil
+        lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil; lastGoodFullBleed = false; lastWebClassicSig = ""
+        NowPlayingModel.purgePreviewCache()
+        Self.previewCache.removeAllObjects()
+        artworkFailedHash = ""
+        if artworkImage == nil && !coverRef.isEmpty { loadArtwork(cover: coverRef) }
         if artworkImage != nil { ensureTallJpeg(); ensureAnimatedClips() }
         publish()
     }
@@ -320,7 +332,7 @@ final class LocalPlayer: NSObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let m = NowPlayingModel()
-                m.onCommand = { [weak self] cmd in self?.handleRemoteCommand(cmd) }
+                m.onCommand = { [weak self] cmd in DispatchQueue.main.async { self?.handleRemoteCommand(cmd) } }
                 self.npModel = m
                 let sess = MediaSession(m)
                 self.npSession = sess
@@ -490,9 +502,10 @@ final class LocalPlayer: NSObject {
                     self.interruptionActive = true
                     self.userWantsPlaying = false // interrupcion: no reanudar al desbloquear por nuestra cuenta
                 }
-                if !self.currentFile.isEmpty && self.isPlayingNow { self.player.pause(); self.markPlaying(false) }
+                if !self.currentFile.isEmpty && self.isPlayingNow { self.pauseDJCrossfadeIfNeeded(); self.player.pause(); self.markPlaying(false) }
                 else if self.currentFile.isEmpty && self.webPlaying { self.markPlaying(false) }
             } else if type == .ended {
+                let wasBeforeInterruption = self.wasPlayingBeforeInterruption
                 let optsRaw = info[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
                 let opts = AVAudioSession.InterruptionOptions(rawValue: optsRaw)
                 if opts.contains(.shouldResume), self.wasPlayingBeforeInterruption {
@@ -505,11 +518,11 @@ final class LocalPlayer: NSObject {
                         self.resume()
                     }
                 }
-                if self.wasPlayingBeforeInterruption {
+                if wasBeforeInterruption {
                     self.requestPrimary27(force: true)
                     if self.currentFile.isEmpty {
                         if opts.contains(.shouldResume) { self.setKeepAlive(true) }
-                        else { self.markPlaying(false); self.setKeepAlive(false) }
+                        else { self.onMediaCommand?("pause"); self.markPlaying(false); self.setKeepAlive(false) }
                     }
                 }
                 self.wasPlayingBeforeInterruption = false
@@ -546,6 +559,7 @@ final class LocalPlayer: NSObject {
                 self.keepAlivePlayer = nil; self.keepAliveLooper = nil
                 self.ensureKeepAlivePlayer()
                 self.setKeepAlive(true)
+                self.keepAlivePlayer?.play()
             }
         }
         observe(AVAudioSession.mediaServicesWereResetNotification) { [weak self] _ in
@@ -588,7 +602,12 @@ final class LocalPlayer: NSObject {
                     self.registerLocalItemObservers(newItem)
                     self.observeItemStatus(newItem)
                     self.claimAudioSession(force: true)
+                    if self.djIsMixing { self.cancelDJCrossfade() } else { self.player.volume = (self.djActive ? self.djCurrentGain : 1.0) * self.userVolume }
                     if wasPlaying { self.player.play() }
+                    if wasPlaying { self.markPlaying(true) }
+                    self.streamAttachAt = Date()
+                    self.publish()
+                    self.requestPrimary27(force: true)
                 } else if self.currentFile.hasPrefix("stream:"), !self.currentStreamQuery.isEmpty {
                     self.playOnlineStream(query: self.currentStreamQuery, title: self.title, artist: self.artist,
                                           cover: self.coverRef, durationMs: self.durationSec * 1000,
@@ -600,6 +619,7 @@ final class LocalPlayer: NSObject {
             self.keepAlivePlayer = nil; self.keepAliveLooper = nil
             self.ensureKeepAlivePlayer()
             self.setKeepAlive(true)
+            self.keepAlivePlayer?.play()
         }
     }
 
@@ -614,11 +634,18 @@ final class LocalPlayer: NSObject {
         keepAliveOff?.cancel()
         connectPollWork?.cancel()
         connectPausedTimer?.cancel()
+        streamResolveWatchdog?.cancel()
+        streamBgTimeout?.cancel()
+        prefetchDebounceWork?.cancel()
         stateWatchTimer?.invalidate(); stateWatchTimer = nil
         itemStatusObs?.invalidate(); itemStatusObs = nil
         remoteReassertWork?.cancel()
         publishTimer?.invalidate()
         if let timeObserver { player.removeTimeObserver(timeObserver) }
+        djFadeTimer?.invalidate(); djFadeTimer = nil
+        if let djTimeObserver { player.removeTimeObserver(djTimeObserver) }
+        let bgId = streamBgTask
+        if bgId != .invalid { DispatchQueue.main.async { UIApplication.shared.endBackgroundTask(bgId) } }
     }
 
     // MARK: Sesión de audio
@@ -659,7 +686,7 @@ final class LocalPlayer: NSObject {
                         self.currentFile = ""
                         self.readyNotified = false
                         self.player.replaceCurrentItem(with: nil)
-                        self.advanceNativeIfNeeded(endedFile: failedFile)
+                        self.advanceNativeIfNeeded(endedFile: failedFile, fromError: true)
                         advanced = !self.currentFile.isEmpty
                     }
                 }
@@ -675,7 +702,7 @@ final class LocalPlayer: NSObject {
                 if self.pendingStartMs > 0 {
                     let seekMs = self.pendingStartMs
                     self.pendingStartMs = 0
-                    self.seek(milliseconds: seekMs)
+                    self.seek(milliseconds: seekMs, cancelDJMix: false)
                 }
                 let d = self.durationSec
                 self.onLocalState?("\(self.isPlayingNow)|\(Int(self.elapsedNow() * 1000))|\(Int(d * 1000))|\(self.currentFile)")
@@ -740,7 +767,13 @@ final class LocalPlayer: NSObject {
                             self.failedNotified = true
                             self.markPlaying(false)
                             self.endStreamTransition(stopKeepAlive: true)
-                            self.onError?("stream detenido en buffering", stalledFile)
+                            if UIApplication.shared.applicationState != .active, !self.nextLocalList.isEmpty, self.errStreak < 3 {
+                                self.errStreak += 1
+                                self.nativeNext()
+                            } else {
+                                self.player.pause(); self.player.replaceCurrentItem(with: nil)
+                                self.onError?("stream detenido en buffering", stalledFile)
+                            }
                         }
                     }
                 }
@@ -755,7 +788,13 @@ final class LocalPlayer: NSObject {
                 self.failedNotified = true
                 self.markPlaying(false)
                 self.endStreamTransition(stopKeepAlive: true)
-                self.onError?("stream colgado al iniciar", stalledFile)
+                if UIApplication.shared.applicationState != .active, !self.nextLocalList.isEmpty, self.errStreak < 3 {
+                    self.errStreak += 1
+                    self.nativeNext()
+                } else {
+                    self.player.pause(); self.player.replaceCurrentItem(with: nil)
+                    self.onError?("stream colgado al iniciar", stalledFile)
+                }
             }
         }
         self.pushLocalState()
@@ -801,13 +840,13 @@ final class LocalPlayer: NSObject {
         // sigue reproduciendo la pista previa.
         let url = MusSchemeHandler.musDir.appendingPathComponent(fileName)
         guard FileManager.default.fileExists(atPath: url.path) else {
-            onError?("no se encontro el archivo", fileName)
+            if !failedNotified { onError?("no se encontro el archivo", fileName) } /* sin doble onError si el que llama ya notificó */
             return
         }
         if connectActive { exitConnectMode(clearCard: false, stopKeepAlive: false) }
         if !djInMirrorPlay {
             if djActive { stopOfflineDJMode(keepPlayback: true) }
-            else { cancelDJCrossfade(); player.volume = 1.0 }
+            else { cancelDJCrossfade(); player.volume = userVolume }
         }
         wasPlayingBeforeInterruption = false
         interruptionActive = false
@@ -847,7 +886,7 @@ final class LocalPlayer: NSObject {
         if djActive && djIsMixing {
             player.volume = 0.0
         } else {
-            player.volume = djActive ? djCurrentGain : 1.0
+            player.volume = (djActive ? djCurrentGain : 1.0) * userVolume
         }
         player.play()
         markPlaying(true)
@@ -924,7 +963,15 @@ final class LocalPlayer: NSObject {
             self.isResolvingStream = false
             self.streamRequestID += 1 // invalida el cancelCheck de la operación en curso
             self.onDebug?("stream-resolve-timeout tok=\(token)")
-            self.onError?("timeout de resolucion online", token)
+            self.failedNotified = true
+            self.markPlaying(false)
+            self.endStreamTransition(stopKeepAlive: true)
+            if UIApplication.shared.applicationState != .active, !self.nextLocalList.isEmpty, self.errStreak < 3 {
+                self.errStreak += 1
+                self.nativeNext()
+            } else {
+                self.onError?("timeout de resolucion online", token)
+            }
         }
         streamResolveWatchdog = wdStream
         DispatchQueue.main.asyncAfter(deadline: .now() + 35, execute: wdStream)
@@ -941,6 +988,14 @@ final class LocalPlayer: NSObject {
             currentStreamQuery = realQuery
             currentStreamLocalFile = safe
             onDebug?("stream-local tok=\(token) lf=\(safe) lista=\(nextLocalList.count) hist=\(nativeHist.count) bg=\(UIApplication.shared.applicationState != .active)")
+            let localTechURL = MusSchemeHandler.musDir.appendingPathComponent(safe)
+            Task.detached(priority: .utility) { [weak self] in
+                let tech = await AudioTechInspector.inspectLocalFile(at: localTechURL, source: "Descarga local")
+                await MainActor.run { [weak self] in
+                    guard let self, self.currentFile == token else { return }
+                    self.onLocalAudioTech?(tech)
+                }
+            }
 
             if !self.coverRef.isEmpty, self.coverRef != cover { prevOnlineNeighborCover = self.coverRef }
             deferPublish = true
@@ -1044,6 +1099,7 @@ final class LocalPlayer: NSObject {
         // al pasar a .playing el timeObserver la reafirma una sola vez sin ruido intermedio).
         preheatNeighborsInForeground()
 
+        streamQueue.cancelAllOperations() // los encolados superados nunca arrancan (§67)
         streamQueue.addOperation { [weak self] in
             guard let self else { return }
             let cancelCheck: () -> Bool = { [weak self] in
@@ -1145,13 +1201,17 @@ final class LocalPlayer: NSObject {
         let hist: [MirrorTrack]?
     }
     func setNextLocal(file: String, repeatTrack: Bool) {
-        if UIApplication.shared.applicationState != .active, !currentFile.isEmpty { return } // JS dormido: Swift manda en 2º plano (§43)
         if djActive { return } // En DJ Offline, Swift gobierna la cola inteligente
         guard let data = file.data(using: .utf8),
               let m = try? JSONDecoder().decode(QueueMirror.self, from: data) else {
+            if UIApplication.shared.applicationState != .active, !currentFile.isEmpty { return } // no borrar el espejo vivo por un JSON roto en 2º plano
             nextLocalRepeatTrack = false; nextLocalList = []; nextLocalCtx = false; nativeHist = []; mirrorIdxFile = ""
             return
         }
+        // JS dormido (§43): solo se descarta un espejo con cursor rancio (de otra
+        // pista); uno fresco (cur = lo que suena o su espejo) se acepta tambien
+        // bloqueado: publicarlo tras el race de pausa/hidratación es lo normal.
+        if UIApplication.shared.applicationState != .active, !currentFile.isEmpty, m.cur != currentFile, m.cur != mirrorIdxFile { return }
         if let h = m.hist {
             nativeHist = h
         } else if m.cur != currentFile, !m.cur.isEmpty {
@@ -1213,6 +1273,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func playMirror(_ tr: MirrorTrack) {
+        djPendingNextAtEmpty = false
         // Pista de playlist online (con copia local o streaming HTTPS): SIEMPRE
         // conserva el token stream: y el espejo de la playlist online.
         if tr.f.hasPrefix("stream:") {
@@ -1271,29 +1332,34 @@ final class LocalPlayer: NSObject {
         preheatNeighborsInForeground()
     }
 
-    private func advanceNativeIfNeeded(endedFile: String) {
+    private func advanceNativeIfNeeded(endedFile: String, fromError: Bool = false) {
         if endedFile.hasPrefix("stream:") {
-            let shouldRepeatStream = nextLocalRepeatTrack || (nextLocalCtx && nextLocalList.first?.f == endedFile)
+            let shouldRepeatStream = !fromError && (nextLocalRepeatTrack || (nextLocalCtx && nextLocalList.first?.f == endedFile))
             if UIApplication.shared.applicationState != .active, shouldRepeatStream {
                 var qRep = currentStreamQuery
                 if let lf = currentStreamLocalFile, !lf.isEmpty { qRep = "__local__:\(lf)\n\(qRep)" }
                 if !qRep.isEmpty {
                     playOnlineStream(query: qRep, title: title, artist: artist, cover: coverRef,
-                                     durationMs: durationSec * 1000, startMs: 0, token: endedFile, coverBase: coverBase)
+                                     durationMs: durationSec * 1000, startMs: 0, token: endedFile, coverBase: coverBase, trackId: currentTrackId)
                     return
                 }
             }
             // Bloqueado y con espejo: Swift avanza solo (el observer suprime el
             // onEnded a JS si avanzo). En foreground o sin espejo: manda JS.
-            guard UIApplication.shared.applicationState != .active, !nextLocalRepeatTrack,
+            guard UIApplication.shared.applicationState != .active, (!nextLocalRepeatTrack || fromError),
                   let firstStream = nextLocalList.first, firstStream.f != endedFile else { return }
         }
-        if nextLocalRepeatTrack, !endedFile.isEmpty {
+        if !fromError, nextLocalRepeatTrack, !endedFile.isEmpty {
             let dKeepMs = durationSec * 1000
             play(fileName: endedFile, durationMs: dKeepMs) // repite sin tocar el espejo (sigue siendo el mismo)
             return
         }
         guard let first = nextLocalList.first else {
+            if djActive {
+                djPendingNextAtEmpty = true
+                replenishDJQueueIfNeeded()
+                return
+            }
             // Sin lista: con repeat-context no hay espejo que recargar (JS
             // reconcilia al despertar); sin el, fin de cola limpio. El
             // fallback por directorio SOLO si nunca hubo espejo.
@@ -1318,6 +1384,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func nativeNext() {
+        djPendingNextAtEmpty = false
         if djIsMixing { cancelDJCrossfade() }
         // Next MANUAL siempre salta (repeat-track solo aplica al fin natural).
         guard let first = nextLocalList.first else { return }
@@ -1330,6 +1397,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func nativePrev() {
+        djPendingNextAtEmpty = false
         if djIsMixing { cancelDJCrossfade() }
         // Reinicio solo con reloj fiable (duracion conocida y item listo);
         // con duracion 0 el extrapolado miente y reiniciaria de mas.
@@ -1400,13 +1468,13 @@ final class LocalPlayer: NSObject {
             DispatchQueue.main.async { self?.checkPlayerTick(fromWallTimer: false) }
         }
         player.isMuted = false
-        player.volume = 1.0
+        if !djIsMixing { player.volume = (djActive ? djCurrentGain : 1.0) * userVolume }
     }
 
     private func registerLocalItemObservers(_ item: AVPlayerItem) {
         // Fin de pista -> el JS avanza a la siguiente (advanceAfterLocalEnded).
         let endedToken = NotificationCenter.default.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            guard let self else { return }
+            guard let self, self.player.currentItem === item else { return } // identidad: un bloque encolado del item viejo no debe vaciar el nuevo
             self.markPlaying(false)
             self.baseElapsed = 0
             let endedFile = self.currentFile
@@ -1453,9 +1521,9 @@ final class LocalPlayer: NSObject {
                 self.currentFile = ""
                 self.readyNotified = false
                 self.player.replaceCurrentItem(with: nil)
-                self.advanceNativeIfNeeded(endedFile: failedFile)
+                self.advanceNativeIfNeeded(endedFile: failedFile, fromError: true)
                 advanced = !self.currentFile.isEmpty
-                if self.currentFile.isEmpty { self.setKeepAlive(false) }
+                if self.currentFile.isEmpty { self.endStreamTransition(stopKeepAlive: true) }
             }
             if !advanced { self.onError?(msg, failedFile) }
         }
@@ -1463,6 +1531,7 @@ final class LocalPlayer: NSObject {
     }
 
     func pause() {
+        djPendingNextAtEmpty = false
         wasPlayingBeforeInterruption = false
         interruptionActive = false
         userWantsPlaying = false
@@ -1520,17 +1589,19 @@ final class LocalPlayer: NSObject {
         lastRemoteCmdAt = now
         let isPlayPause = (cmd == "pause" || cmd == "play" || cmd == "togglePlayPause")
         if isPlayPause {
-            if now.timeIntervalSince(lastPlayPauseAt) < 0.35 {
+            let lastPP = lastPlayPauseAtByCmd[cmd] ?? .distantPast
+            if now.timeIntervalSince(lastPP) < 0.35 {
                 onDebug?("cmd-dedupe \(cmd)")
                 return
             }
-            lastPlayPauseAt = now
+            lastPlayPauseAtByCmd[cmd] = now
         }
         onDebug?("cmd=\(cmd) file=\(!currentFile.isEmpty) res=\(isResolvingStream) lista=\(nextLocalList.count) hist=\(nativeHist.count)")
         scheduleRemoteReassert()
         // Traducir el toggle DESPUES del dedupe: si la 2ª entrega lo resolviera
         // antes, leeria isPlayingNow ya volteado y rebotaria pause->play (§42).
         let effectiveCmd = (cmd == "togglePlayPause") ? (isPlayingNow ? "pause" : "play") : cmd
+        if effectiveCmd == "pause", interruptionActive { wasPlayingBeforeInterruption = false }
         if connectActive {
             handleConnectRemoteCommand(effectiveCmd, rawCmd: cmd)
             return
@@ -1566,17 +1637,27 @@ final class LocalPlayer: NSObject {
         }
         if cmd == "next", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty) {
             if !nextLocalList.isEmpty { nativeNext() }
+            else if djActive { djNext() }
             else if mirrorIdxFile.isEmpty { fallbackNextByDir() }
+            else { onMediaCommand?(cmd) } // espejo agotado: que JS avance con la cola real
             return
         }
         if cmd == "prev", (!currentFile.isEmpty || !mirrorCurrentFile.isEmpty) {
+            let reliableP = durationSec > 0 && player.currentItem?.status == .readyToPlay
+            if reliableP, elapsedNow() > 3 { seek(milliseconds: 0); return }
+            if nativeHist.isEmpty {
+                if djActive { djPrev() }
+                else if mirrorIdxFile.isEmpty { fallbackPrevByDir() }
+                else { onMediaCommand?(cmd) }
+                return
+            }
             nativePrev(); return
         }
         if cmd.hasPrefix("seek:"), !currentFile.isEmpty { seek(milliseconds: Double(cmd.dropFirst(5)) ?? 0); return }
         onMediaCommand?(cmd)
     }
     func resume() {
-        if currentFile.hasPrefix("stream:"), !readyNotified, streamAttachAt == nil, currentStreamLocalFile == nil, player.currentItem != nil {
+        if currentFile.hasPrefix("stream:"), !readyNotified, currentStreamLocalFile == nil, player.currentItem != nil {
             streamAttachAt = Date()
         }
         interruptionActive = false
@@ -1624,13 +1705,28 @@ final class LocalPlayer: NSObject {
         resumeDJCrossfadeIfNeeded()
     }
 
-    func seek(milliseconds: Double) {
-        if djIsMixing { cancelDJCrossfade() }
-        djPrerolledForFile = ""; djTriggerFiredForFile = ""; djPrerollReady = false
+    func setUserVolume(_ v: Float) {
+        userVolume = min(1, max(0, v))
+        if !djIsMixing {
+            player.volume = (djActive ? djCurrentGain : 1.0) * userVolume
+        }
+    }
+
+    func seek(milliseconds: Double, cancelDJMix: Bool = true) {
+        if cancelDJMix {
+            if djIsMixing { cancelDJCrossfade() }
+            djPrerolledForFile = ""; djTriggerFiredForFile = ""; djPrerollReady = false
+        }
+        djPendingNextAtEmpty = false
         pausedTicks = 0; waitingTicks = 0
         let durMs = durationSec > 0 ? durationSec * 1000 : 0 // sin meta.dur no se recorta contra el item.duration inflado
         let clamped = min(max(0, milliseconds), durMs > 0 ? durMs : max(0, milliseconds))
         let t = CMTime(seconds: clamped / 1000, preferredTimescale: 600)
+        if player.currentItem == nil || !readyNotified {
+            pendingStartMs = clamped // scrub durante la resolución: se aplica al quedar listo
+            baseElapsed = clamped / 1000
+            return
+        }
         player.seek(to: t) { [weak self] finished in
             guard let self, finished else { return }
             DispatchQueue.main.async { [weak self] in
@@ -1651,12 +1747,28 @@ final class LocalPlayer: NSObject {
             UIApplication.shared.endBackgroundTask(streamBgTask)
             streamBgTask = .invalid
         }
-        streamBgTask = UIApplication.shared.beginBackgroundTask(withName: "mus.stream.resolve") { [weak self] in
-            DispatchQueue.main.async { self?.endStreamBackgroundTask() }
+        var taskId: UIBackgroundTaskIdentifier = .invalid
+        taskId = UIApplication.shared.beginBackgroundTask(withName: "mus.stream.resolve") { [weak self] in
+            if taskId != .invalid {
+                UIApplication.shared.endBackgroundTask(taskId) // síncrono en el handler (requisito de la API)
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if self.streamBgTask == taskId {
+                    self.streamBgTask = .invalid
+                    self.streamBgTimeout?.cancel(); self.streamBgTimeout = nil
+                }
+                if self.isResolvingStream { self.beginStreamBackgroundTask() }
+            }
         }
-        let work = DispatchWorkItem { [weak self] in self?.endStreamBackgroundTask() }
+        streamBgTask = taskId
+        guard taskId != .invalid else { return }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.streamBgTask == taskId else { return }
+            if self.isResolvingStream { self.beginStreamBackgroundTask() } else { self.endStreamBackgroundTask() }
+        }
         streamBgTimeout = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 40, execute: work)
     }
 
     private func endStreamBackgroundTask() {
@@ -1706,6 +1818,7 @@ final class LocalPlayer: NSObject {
         stopOfflineDJMode(keepPlayback: false)
         endStreamBackgroundTask()
         isResolvingStream = false; streamRequestID += 1
+        streamResolveWatchdog?.cancel(); streamResolveWatchdog = nil
         prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil; prefetchRequestID += 1; currentStreamLocalFile = nil; streamTransitionActive = false
         pausedAt = nil; primaryPromotedFile = ""; animPromotedHash = ""; gateSince = nil; gateHash = ""
         remoteReassertWork?.cancel(); remoteReassertWork = nil
@@ -1921,7 +2034,7 @@ final class LocalPlayer: NSObject {
         setKeepAlive(false)
         #if canImport(NowPlaying)
         if #available(iOS 27.0, *), let m = npModel as? NowPlayingModel {
-            Task { @MainActor in
+            onMainActorSync {
                 m.title = ""; m.artist = ""; m.isPlaying = false; m.artworkImage = nil
                 m.artworkID = "mus-art"; m.clipSquareURL = nil; m.clipTallURL = nil; m.animatedArtworkID = ""; m.durationSec = 0; m.elapsedSec = 0
             }
@@ -2006,6 +2119,14 @@ final class LocalPlayer: NSObject {
         return FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v15a.nv").path)
     }
 
+    private func onMainActorSync(_ body: @MainActor @escaping () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(body)
+        } else {
+            Task { @MainActor in body() }
+        }
+    }
+
     #if canImport(NowPlaying)
     @available(iOS 27.0, *)
     private func syncModel27(_ m: NowPlayingModel) {
@@ -2064,7 +2185,7 @@ final class LocalPlayer: NSObject {
             if let imgNow { lastGoodArtwork = imgNow }
             lastGoodSqURL = sq; lastGoodTallURL = tall; lastGoodAnimID = animID; lastGoodTjURL = tjURL; lastGoodFullBleed = fb
         }
-        Task { @MainActor in
+        onMainActorSync {
             m.title = t; m.artist = a; m.durationSec = dur; m.elapsedSec = el; m.timestamp = tsNow
             m.isPlaying = playing; m.artworkImage = img; m.artworkID = pubArtID; m.artFullBleed = pubFB; m.tallJpegURL = pubTjURL
             m.clipSquareURL = pubSq; m.clipTallURL = pubTall; m.animatedArtworkID = pubAnimID
@@ -2086,9 +2207,10 @@ final class LocalPlayer: NSObject {
         ]
         // Sin gate en clasico: en el hueco de carga se publica la ULTIMA foto
         // buena (si la hay) con sus clips animados en vez de quitar el arte.
-        let classicImg = artworkImage ?? lastGoodArtwork
+        let useLastGoodC = artworkImage == nil && !lastGoodHash.isEmpty && artworkFailedHash != artHash()
+        let classicImg = artworkImage ?? (useLastGoodC ? lastGoodArtwork : nil)
         if let classicImg {
-            let hash = (artworkImage == nil && !lastGoodHash.isEmpty) ? lastGoodHash : artHash()
+            let hash = useLastGoodC ? lastGoodHash : artHash()
             var hasAnim = false
             if #available(iOS 26.0, *) {
                 let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
@@ -2106,7 +2228,7 @@ final class LocalPlayer: NSObject {
             var staticImg = classicImg
             // Si bloqueado falta el .mp4, usar el _tall15 estático ya presente en disco.
             if !hasAnim, (ArtworkComposer.isBackgrounded || UIApplication.shared.applicationState != .active) {
-                let usingLastGood = (artworkImage == nil && !lastGoodHash.isEmpty)
+                let usingLastGood = useLastGoodC
                 let tjPath = MusSchemeHandler.musDir.appendingPathComponent(tallJpegName(hash, fullBleed: usingLastGood ? lastGoodFullBleed : nil)).path
                 if let tjImg = UIImage(contentsOfFile: tjPath) { staticImg = tjImg }
             }
@@ -2126,7 +2248,7 @@ final class LocalPlayer: NSObject {
                 // Fuente web: el modelo framework SIEMPRE limpio (sin comparar
                 // títulos: si la pista web coincide en título con la local
                 // anterior, el modelo conservaría arte/clips locales viejos).
-                Task { @MainActor in
+                onMainActorSync {
                     m.title = ""; m.artist = ""; m.isPlaying = false; m.artworkImage = nil; m.clipSquareURL = nil; m.clipTallURL = nil; m.animatedArtworkID = ""; m.durationSec = 0; m.elapsedSec = 0; m.artworkID = "mus-art"; m.artFullBleed = false; m.tallJpegURL = nil
                 }
             }
@@ -2181,7 +2303,7 @@ final class LocalPlayer: NSObject {
     }
 
     private func refreshElapsed() {
-        if #available(iOS 27.0, *), npModel != nil, !ownsNowPlaying27 { return }
+        if #available(iOS 27.0, *), npModel != nil, ownsNowPlaying27 { return } // el modelo lleva su reloj; en web los centros clásicos sí se refrescan
         guard !title.isEmpty, let session else { return }
         for center in [session.nowPlayingInfoCenter, MPNowPlayingInfoCenter.default()] {
             guard var info = center.nowPlayingInfo else { continue }
@@ -2258,13 +2380,14 @@ final class LocalPlayer: NSObject {
                let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(name).path) {
                 artworkImage = img; let startedAsync = resolveFullBleedAsync(image: img, hash: artHash()); publish(); if !startedAsync { ensureAnimatedClips() }; return
             }
+            artworkFailedHash = artHash()
             publish(); return
         }
         if let name = MusSchemeHandler.safeName(cover),
            let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(name).path) {
             artworkImage = img; let startedAsync = resolveFullBleedAsync(image: img, hash: artHash()); publish(); if !startedAsync { ensureAnimatedClips() }; return
         }
-        guard let url = URL(string: cover) else { publish(); return }
+        guard let url = URL(string: cover) else { artworkFailedHash = artHash(); publish(); return }
         let hash = Self.stableHash(Self.canonicalCoverBase(cover) ?? cover) // por identidad de imagen (online = offline)
         let dest = MusSchemeHandler.musDir.appendingPathComponent("art-" + hash + ".jpg")
         if let img = UIImage(contentsOfFile: dest.path) {
@@ -2335,7 +2458,7 @@ final class LocalPlayer: NSObject {
         let dirP = MusSchemeHandler.musDir
         let bJpegP = dirP.appendingPathComponent("art-\(hash)_tall15b.jpg")
         let bNvP = dirP.appendingPathComponent("art-\(hash)_tall15b.nv")
-        if FileManager.default.fileExists(atPath: dirP.appendingPathComponent("art-\(hash)_3x4v15b.mp4").path)
+        if (FileManager.default.fileExists(atPath: dirP.appendingPathComponent("art-\(hash)_3x4v15b.mp4").path) && FileManager.default.fileExists(atPath: bJpegP.path))
             || (FileManager.default.fileExists(atPath: bJpegP.path) && !FileManager.default.fileExists(atPath: bNvP.path))
             || (FileManager.default.fileExists(atPath: dirP.appendingPathComponent("art-\(hash)_tall15a.jpg").path) && !tallClipNeedsVision(hash)) {
             tallJpegHashes.remove(fk)
@@ -2344,22 +2467,23 @@ final class LocalPlayer: NSObject {
         Task.detached(priority: .medium) { [weak self] in
             let resolvedFB: Bool
             var provFB = false
+            var decJStore: ArtworkHybridV12.Decision? = nil
             if let cg = ArtworkComposer.normalizedForDecision(img) {
                 let decJ = ArtworkComposer.resolvedDecision(cg: cg, preferFull: false)
+                decJStore = decJ
                 resolvedFB = decJ.useCrop
                 provFB = decJ.provisional
             } else { resolvedFB = false }
             guard let self else { return }
             let dest = MusSchemeHandler.musDir.appendingPathComponent(self.tallJpegName(hash, fullBleed: resolvedFB))
-            let nvMarker = resolvedFB ? dest.deletingPathExtension().appendingPathExtension("nv")
-                : MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_3x4v15a.nv")
+            let nvMarker = dest.deletingPathExtension().appendingPathExtension("nv")
             if FileManager.default.fileExists(atPath: dest.path), !FileManager.default.fileExists(atPath: nvMarker.path) {
                 await MainActor.run { self.tallJpegHashes.remove(fk) }
                 return
             }
             let bgStart = ArtworkComposer.isBackgrounded
             var wrote = false
-            if let L = ArtworkComposer.memoizedLayers(for: img, size: CGSize(width: 720, height: 960), soft: false, fullBleed: resolvedFB, hash: hash),
+            if let L = ArtworkComposer.memoizedLayers(for: img, size: CGSize(width: 720, height: 960), soft: false, fullBleed: resolvedFB, hash: hash, decision: decJStore),
                let frame = ArtworkComposer.firstFrame(L, size: CGSize(width: 720, height: 960), mode: .tall),
                let data = frame.jpegData(compressionQuality: 0.90) {
                 wrote = (try? data.write(to: dest, options: .atomic)) != nil
@@ -2403,6 +2527,7 @@ final class LocalPlayer: NSObject {
             return
         }
         let gkey = hash
+        if let fa = artFailAt[hash], Date().timeIntervalSince(fa) < 60 { return }
         guard !generatingHashes.contains(gkey) else { return }
         generatingHashes.insert(gkey)
         let fb = artFullBleed
@@ -2411,6 +2536,11 @@ final class LocalPlayer: NSObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.generatingHashes.remove(gkey)
+                    if !FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_1x1v3.mp4").path) || self.existingTallClip(hash: hash) == nil {
+                        self.artFailAt[hash] = Date()
+                    } else {
+                        self.artFailAt.removeValue(forKey: hash)
+                    }
                     if self.artHash() == hash { self.publish() }
                 }
             }
@@ -2433,7 +2563,11 @@ final class LocalPlayer: NSObject {
         let hash = Self.stableHash(Self.canonicalCoverBase(urlString) ?? urlString)
         let dest = MusSchemeHandler.musDir.appendingPathComponent("art-\(hash).jpg")
         if FileManager.default.fileExists(atPath: dest.path) {
-            if let img = UIImage(contentsOfFile: dest.path) { prevPrefetchHash = lastPrefetchHash; lastPrefetchHash = hash; generateClipsDetached(image: img, hash: hash) }
+            let destURL = dest
+            enqueueArt(priority: .low, qos: .utility) { [weak self] in
+                guard let self, let img = UIImage(contentsOfFile: destURL.path) else { return }
+                DispatchQueue.main.async { self.prevPrefetchHash = self.lastPrefetchHash; self.lastPrefetchHash = hash; self.generateClipsDetached(image: img, hash: hash) }
+            }
             return
         }
         guard !prefetching.contains(hash) else { return }
@@ -2465,9 +2599,13 @@ final class LocalPlayer: NSObject {
         if let u = URL(string: cover), u.path.hasPrefix("/local/") {
             name = String(u.path.dropFirst("/local/".count))
         }
-        guard let safe = MusSchemeHandler.safeName(name),
-              let img = UIImage(contentsOfFile: MusSchemeHandler.musDir.appendingPathComponent(safe).path) else { return }
-        generateClipsDetached(image: img, hash: Self.stableHash(Self.canonicalCoverBase(name) ?? name))
+        guard let safe = MusSchemeHandler.safeName(name) else { return }
+        let fpath = MusSchemeHandler.musDir.appendingPathComponent(safe).path
+        let chash = Self.stableHash(Self.canonicalCoverBase(name) ?? name)
+        enqueueArt(priority: .low, qos: .utility) { [weak self] in
+            guard let self, let img = UIImage(contentsOfFile: fpath) else { return }
+            DispatchQueue.main.async { self.generateClipsDetached(image: img, hash: chash) }
+        }
     }
 
     /// Precalienta en foreground (_3x4v15 + _1x1v3 + _tall15) de N+1 y N-1
@@ -2493,7 +2631,7 @@ final class LocalPlayer: NSObject {
             if c.isEmpty { continue }
             let h = Self.stableHash(Self.canonicalCoverBase(c) ?? c)
             if h.isEmpty || h == curHash || !seen.insert(h).inserted { continue }
-            if existingTallClip(hash: h) != nil { continue }
+            if existingTallClip(hash: h) != nil && !tallClipNeedsVision(h), FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(h)_1x1v3.mp4").path) { continue }
             covers.append(c)
             queuedAhead += 1
         }
@@ -2501,7 +2639,7 @@ final class LocalPlayer: NSObject {
             let c = prev.c.isEmpty ? (prev.f as NSString).deletingPathExtension + ".jpg" : prev.c
             if !c.isEmpty {
                 let h = Self.stableHash(Self.canonicalCoverBase(c) ?? c)
-                if !h.isEmpty, h != curHash, seen.insert(h).inserted, existingTallClip(hash: h) == nil {
+                if !h.isEmpty, h != curHash, seen.insert(h).inserted, existingTallClip(hash: h) == nil || tallClipNeedsVision(h) {
                     covers.append(c)
                 }
             }
@@ -2509,7 +2647,7 @@ final class LocalPlayer: NSObject {
         if currentFile.hasPrefix("stream:") {
             for c in [lastOnlineNeighborCover, prevOnlineNeighborCover] where !c.isEmpty {
                 let h = Self.stableHash(Self.canonicalCoverBase(c) ?? c)
-                if !h.isEmpty, h != curHash, seen.insert(h).inserted, existingTallClip(hash: h) == nil {
+                if !h.isEmpty, h != curHash, seen.insert(h).inserted, existingTallClip(hash: h) == nil || tallClipNeedsVision(h) {
                     covers.append(c)
                 }
             }
@@ -2536,18 +2674,21 @@ final class LocalPlayer: NSObject {
             defer { DispatchQueue.main.async { [weak self] in self?.generatingHashes.remove(hash) } }
             guard !ArtworkComposer.isBackgrounded else { return }
             let resolvedFB: Bool
+            var provFB = false
             if let cg = ArtworkComposer.normalizedForDecision(image) {
-                resolvedFB = ArtworkComposer.resolvedFullBleed(cg: cg, preferFull: false)
+                let decG = ArtworkComposer.resolvedDecision(cg: cg, preferFull: false)
+                resolvedFB = decG.useCrop
+                provFB = decG.provisional
             } else { resolvedFB = false }
             let dir = MusSchemeHandler.musDir
             let sq = dir.appendingPathComponent("art-\(hash)_1x1v3.mp4")
             let tall = dir.appendingPathComponent(self.tallClipName(hash, fullBleed: resolvedFB))
-            if !(FileManager.default.fileExists(atPath: sq.path) && FileManager.default.fileExists(atPath: tall.path)) {
+            if !(FileManager.default.fileExists(atPath: sq.path) && FileManager.default.fileExists(atPath: tall.path) && !provFB && !self.tallClipNeedsVision(hash)) {
                 ArtworkVideoMaker.makeClips(image: image, hash: hash, dir: dir, fullBleed: resolvedFB)
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                if self.artHash() == hash {
+                if self.artHash() == hash && !provFB {
                     self.resolvedCache = (hash, false, resolvedFB)
                     self.lastWebClassicSig = ""
                     self.publish()
@@ -2612,7 +2753,7 @@ final class LocalPlayer: NSObject {
     private var sharedCommandsRegistered = false
     private var lastRemoteCmd = ""
     private var lastRemoteCmdAt: Date = .distantPast
-    private var lastPlayPauseAt: Date = .distantPast
+    private var lastPlayPauseAtByCmd: [String: Date] = [:]
     private var streamResolveWatchdog: DispatchWorkItem?
     private var streamRequestID: Int = 0 { didSet { streamStateLock.lock(); _streamGen = streamRequestID; streamStateLock.unlock() } }
     private var isResolvingStream = false
@@ -2641,6 +2782,11 @@ final class LocalPlayer: NSObject {
         else { registerCommands(MPRemoteCommandCenter.shared()) }
     }
 
+    private func dispatchRemoteCommand(_ cmd: String) {
+        if Thread.isMainThread { handleRemoteCommand(cmd) }
+        else { DispatchQueue.main.async { [weak self] in self?.handleRemoteCommand(cmd) } }
+    }
+
     private func registerCommands(_ center: MPRemoteCommandCenter) {
         center.togglePlayPauseCommand.isEnabled = true
         center.playCommand.isEnabled = true
@@ -2651,28 +2797,32 @@ final class LocalPlayer: NSObject {
 
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
             guard let self else { return .success }
-            if self.currentFile.isEmpty, !self.isPlayingNow, !self.title.isEmpty,
-               self.keepAlivePlayer?.timeControlStatus != .playing {
-                self.ensureKeepAlivePlayer(); self.keepAlivePlayer?.play() // SDK aun pausado: reintegro seguro
+            let run = {
+                if self.currentFile.isEmpty, !self.isPlayingNow, !self.title.isEmpty,
+                   self.keepAlivePlayer?.timeControlStatus != .playing {
+                    self.ensureKeepAlivePlayer(); self.keepAlivePlayer?.play() // SDK aun pausado: reintegro seguro
+                }
+                self.handleRemoteCommand("togglePlayPause")
             }
-            self.handleRemoteCommand("togglePlayPause")
+            if Thread.isMainThread { run() } else { DispatchQueue.main.async(execute: run) }
             return .success
         }
         center.playCommand.addTarget { [weak self] _ in
-            self?.handleRemoteCommand("play"); return .success
+            self?.dispatchRemoteCommand("play"); return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
-            self?.handleRemoteCommand("pause"); return .success
+            self?.dispatchRemoteCommand("pause"); return .success
         }
         center.nextTrackCommand.addTarget { [weak self] _ in
-            self?.handleRemoteCommand("next"); return .success
+            self?.dispatchRemoteCommand("next"); return .success
         }
         center.previousTrackCommand.addTarget { [weak self] _ in
-            self?.handleRemoteCommand("prev"); return .success
+            self?.dispatchRemoteCommand("prev"); return .success
         }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
-            if let e = event as? MPChangePlaybackPositionCommandEvent {
-                self?.handleRemoteCommand("seek:\(Int(e.positionTime * 1000))")
+            if let e = event as? MPChangePlaybackPositionCommandEvent, e.positionTime.isFinite {
+                let ms = Int(max(0, e.positionTime) * 1000)
+                self?.dispatchRemoteCommand("seek:\(ms)")
             }
             return .success
         }
@@ -2694,6 +2844,14 @@ final class LocalPlayer: NSObject {
             connectBackoffUntil = .distantPast
             scheduleConnectPoll(delay: 0.25)
         }
+        if changed, connectActive, let pend = connectPendingCmd {
+            connectPendingCmd = nil
+            let preTrackFlush = connectTrackId
+            let prePlayFlush = isPlayingNow
+            sendConnectAPI(path: pend.path, method: pend.method, preferDeviceId: pend.preferDeviceId) { [weak self] in
+                self?.startConnectBurst([0.55, 1.3, 2.6], preTrackId: preTrackFlush, prePlaying: prePlayFlush)
+            }
+        }
     }
 
     func enterConnectMode(deviceId: String, deviceName: String,
@@ -2702,6 +2860,7 @@ final class LocalPlayer: NSObject {
                           trackId: String, coverBase: String?, localSdkDeviceId: String) {
         let wasActive = connectActive
         let devChanged = !deviceId.isEmpty && deviceId != connectDeviceId
+        if djActive { stopOfflineDJMode(keepPlayback: false) } else { cancelDJCrossfade() }
         if !localSdkDeviceId.isEmpty { connectLocalSdkDeviceId = localSdkDeviceId }
         if !deviceId.isEmpty { connectDeviceId = deviceId }
         if !deviceName.isEmpty { connectDeviceName = deviceName }
@@ -2712,6 +2871,7 @@ final class LocalPlayer: NSObject {
             connectEpoch += 1
             connectPausedSince = nil
             streamRequestID += 1
+            streamResolveWatchdog?.cancel(); streamResolveWatchdog = nil
             isResolvingStream = false
             endStreamTransition(stopKeepAlive: false)
             for t in localItemTokens { NotificationCenter.default.removeObserver(t) }
@@ -2771,6 +2931,7 @@ final class LocalPlayer: NSObject {
         connectBurstRemaining = []
         connectPollInFlight = false
         connectCommandSeq += 1
+        connectPendingCmd = nil
         connectEmptyPolls = 0
         connectNullItemRetries = 0
         onDebug?("connect-exit clear=\(clearCard)")
@@ -2922,6 +3083,7 @@ final class LocalPlayer: NSObject {
         let prePlay = isPlayingNow
 
         if effectiveCmd == "play" {
+            baseElapsed = elapsedNow()
             isPlayingNow = true
             startedAt = Date()
             ensureConnectKeepAlive(playing: true)
@@ -2986,7 +3148,8 @@ final class LocalPlayer: NSObject {
         let epoch = connectEpoch
         requestFreshSpotifyTokenIfNeeded()
         guard !connectAccessToken.isEmpty else {
-            onNeedSpotifyToken?()
+            connectPendingCmd = (path, method, preferDeviceId)
+            requestFreshSpotifyTokenIfNeeded(force: true)
             completion()
             return
         }
@@ -3008,6 +3171,7 @@ final class LocalPlayer: NSObject {
                 guard let self, epoch == self.connectEpoch else { return }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
                 if code == 401 {
+                    self.connectPendingCmd = (path, method, preferDeviceId)
                     self.requestFreshSpotifyTokenIfNeeded(force: true)
                 } else if code == 429, let raStr = (resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After"), let ra = Double(raStr) {
                     self.connectBackoffUntil = Date().addingTimeInterval(min(60, max(3, ra)))
@@ -3099,6 +3263,10 @@ final class LocalPlayer: NSObject {
                     return
                 }
 
+                if reqSeq != self.connectCommandSeq {
+                    self.scheduleConnectPoll(delay: 0.45)
+                    return
+                }
                 self.connectEmptyPolls = 0
                 let dev = obj["device"] as? [String: Any]
                 let devId = dev?["id"] as? String ?? ""
@@ -3113,11 +3281,6 @@ final class LocalPlayer: NSObject {
                 if !devId.isEmpty { self.connectDeviceId = devId }
                 if !devName.isEmpty { self.connectDeviceName = devName }
 
-                if reqSeq != self.connectCommandSeq {
-                    self.scheduleConnectPoll(delay: 0.45)
-                    return
-                }
-
                 let playing = (obj["is_playing"] as? Bool) ?? false
                 let progressMs = (obj["progress_ms"] as? NSNumber)?.doubleValue ?? 0
                 let item = obj["item"] as? [String: Any]
@@ -3128,8 +3291,19 @@ final class LocalPlayer: NSObject {
                 // Alexa suele devolver item:null durante 1-3 s al cambiar pista o en grupos Echo: NO vaciar la app
                 if name.isEmpty {
                     self.connectNullItemRetries += 1
-                    let d: TimeInterval = self.connectNullItemRetries <= 3 ? 1.4 : 4.5
-                    self.scheduleConnectPoll(delay: d)
+                    if self.connectNullItemRetries <= 6 {
+                        let d: TimeInterval = self.connectNullItemRetries <= 3 ? 1.4 : 4.5
+                        self.scheduleConnectPoll(delay: d)
+                        return
+                    }
+                    self.connectEmptyPolls += 1
+                    self.connectNullItemRetries = 0
+                    if self.connectEmptyPolls >= 12 {
+                        self.onConnectState?("{\"ended\":true}")
+                        self.exitConnectMode(clearCard: true)
+                        return
+                    }
+                    self.scheduleConnectPoll(delay: 5.0)
                     return
                 }
                 self.connectNullItemRetries = 0
@@ -3201,7 +3375,10 @@ final class LocalPlayer: NSObject {
         let now = Date()
         guard now >= connectBackoffUntil else { return }
         if !connectTrackId.isEmpty, connectTrackId == connectLastQueueTrackId, now.timeIntervalSince(connectLastQueueAt) < 15 { return }
-        guard now.timeIntervalSince(connectLastQueueAt) > 6 else { return }
+        guard now.timeIntervalSince(connectLastQueueAt) > 6 else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.5) { [weak self] in self?.fetchConnectQueue() }
+            return
+        }
         connectLastQueueTrackId = connectTrackId
         connectLastQueueAt = now
         guard let url = URL(string: "https://api.spotify.com/v1/me/player/queue") else { return }
@@ -3211,7 +3388,8 @@ final class LocalPlayer: NSObject {
         connectSession.dataTask(with: req) { [weak self] data, resp, _ in
             guard let self, epoch == self.connectEpoch, (resp as? HTTPURLResponse)?.statusCode == 200, let data,
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  let q = obj["queue"] as? [[String: Any]] else { return }
+                  let qAny = obj["queue"] as? [Any] else { return }
+            let q = qAny.compactMap { $0 as? [String: Any] }
             var urls: [String] = []
             var seen = Set<String>()
             for it in q.prefix(8) {
@@ -3240,14 +3418,18 @@ extension LocalPlayer {
 
     func startOfflineDJ(mode: OfflineDJMode, crossfadeSec: Double, completion: @escaping (String) -> Void) {
         let clampedFade = min(max(crossfadeSec, 0.0), 12.0)
+        djSessionEpoch += 1
+        let myDjEpoch = djSessionEpoch
         OfflineDJ.shared.prepareSet(mode: mode, avoidFiles: [], keepFirst: nil) { [weak self] tracks, total in
             guard let self else { completion("{}"); return }
+            guard self.djSessionEpoch == myDjEpoch else { completion("{}"); return } /* parado/rearrancado durante el análisis */
             guard let first = tracks.first else {
                 completion("{\"ok\":false,\"error\":\"Necesitas al menos 2 canciones descargadas\"}")
                 return
             }
             self.cancelDJCrossfade()
             self.djActive = true
+            self.djPendingNextAtEmpty = false
             self.djMode = mode
             self.djCrossfadeSec = clampedFade
             self.djTotalCount = total
@@ -3295,10 +3477,12 @@ extension LocalPlayer {
             djMode = newMode
             let cur = currentFile
             let avoid = nativeHist.suffix(8).map(\.f) + (cur.isEmpty ? [] : [cur])
+            djSessionEpoch += 1
+            let myDjEpoch = djSessionEpoch
             OfflineDJ.shared.prepareSet(mode: newMode, avoidFiles: avoid, keepFirst: nil) { [weak self] tracks, total in
-                guard let self, self.djActive else { completion("{}"); return }
+                guard let self, self.djActive, self.djSessionEpoch == myDjEpoch else { completion("{}"); return }
                 self.djTotalCount = total
-                self.nextLocalList = tracks.filter { $0.f != cur }
+                self.nextLocalList = tracks.filter { $0.f != self.currentFile } /* el actual al completar, no el capturado */
                 self.djPrerolledForFile = ""
                 self.djPrerollReady = false
                 self.pushDJState()
@@ -3313,10 +3497,12 @@ extension LocalPlayer {
     }
 
     func stopOfflineDJMode(keepPlayback: Bool) {
+        djSessionEpoch += 1
         let wasActive = djActive
         cancelDJCrossfade()
         removeDJTimeObserver()
         djActive = false
+        djPendingNextAtEmpty = false
         djIsMixing = false
         djMixNextTitle = ""
         djMixNextArtist = ""
@@ -3324,7 +3510,7 @@ extension LocalPlayer {
         djTriggerFiredForFile = ""
         djPrerollReady = false
         if keepPlayback {
-            player.volume = 1.0
+            player.volume = userVolume
         }
         if wasActive {
             pushDJState()
@@ -3333,7 +3519,17 @@ extension LocalPlayer {
 
     func djNext() {
         guard djActive else { return }
-        if nextLocalList.isEmpty { replenishDJQueueIfNeeded() }
+        if nextLocalList.isEmpty {
+            djPendingNextAtEmpty = true
+            userWantsPlaying = true // next explícito: debe saltar aunque la pista actual siga sonando
+            replenishDJQueueIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                guard let self, self.djActive, self.djPendingNextAtEmpty, self.nextLocalList.first != nil else { return }
+                self.djPendingNextAtEmpty = false
+                if self.userWantsPlaying { self.nativeNext() }
+            }
+            return
+        }
         nativeNext()
     }
 
@@ -3409,12 +3605,16 @@ extension LocalPlayer {
     }
 
     private func prepareDJFadeOutDeck(for fileName: String, targetSec: Double) {
+        let url = MusSchemeHandler.musDir.appendingPathComponent(fileName)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            djFadeOutPlayer?.pause(); djFadeOutPlayer?.replaceCurrentItem(with: nil); djFadeOutPlayer = nil
+            djPrerolledForFile = fileName
+            djPrerollReady = false
+            return
+        }
         djPrerolledForFile = fileName
         djPrerollTargetSec = targetSec
         djPrerollReady = false
-
-        let url = MusSchemeHandler.musDir.appendingPathComponent(fileName)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
 
         djFadeOutPlayer?.pause()
         let deck = AVPlayer(url: url)
@@ -3424,11 +3624,15 @@ extension LocalPlayer {
 
         let t = CMTime(seconds: targetSec, preferredTimescale: 600)
         deck.seek(to: t, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak deck] finished in
-            guard let self, let deck, finished, self.djFadeOutPlayer === deck, self.currentFile == fileName else { return }
-            deck.preroll(atRate: 1.0) { [weak self, weak deck] ok in
-                DispatchQueue.main.async {
-                    guard let self, let deck, self.djFadeOutPlayer === deck, self.currentFile == fileName else { return }
-                    self.djPrerollReady = ok
+            guard let self, let deck, finished else { return }
+            DispatchQueue.main.async {
+                guard self.djFadeOutPlayer === deck, self.currentFile == fileName,
+                      deck.status == .readyToPlay, deck.currentItem?.status == .readyToPlay else { return }
+                deck.preroll(atRate: 1.0) { [weak self, weak deck] ok in
+                    DispatchQueue.main.async {
+                        guard let self, let deck, self.djFadeOutPlayer === deck, self.currentFile == fileName else { return }
+                        self.djPrerollReady = ok
+                    }
                 }
             }
         }
@@ -3450,20 +3654,6 @@ extension LocalPlayer {
         if nativeHist.count > 100 { nativeHist.removeFirst() }
         nextLocalList.removeFirst()
 
-        // Arrancar deck saliente exactamente en el tiempo actual de player
-        if let deck = djFadeOutPlayer {
-            deck.volume = outgoingGain
-            if djPrerollReady && abs(currentTime.seconds - djPrerollTargetSec) <= 0.35 {
-                let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
-                deck.setRate(1.0, time: currentTime, atHostTime: hostNow)
-            } else {
-                let tol = CMTime(seconds: 0.05, preferredTimescale: 600)
-                deck.seek(to: currentTime, toleranceBefore: tol, toleranceAfter: tol) { [weak deck] _ in
-                    deck?.play()
-                }
-            }
-        }
-
         djIsMixing = true
         djMixNextTitle = nextTrack.t
         djMixNextArtist = nextTrack.a
@@ -3472,8 +3662,26 @@ extension LocalPlayer {
         djFadeDuration = max(1.5, djCrossfadeSec)
         djFadeStartedAt = nil
         djFadePausedElapsed = 0
+        djFadeHadStarted = false
         djFadePausedAt = nil
         djFadeWaitSince = Date()
+
+        // Arrancar deck saliente exactamente en el tiempo actual de player
+        if let deck = djFadeOutPlayer {
+            deck.volume = outgoingGain * userVolume
+            if djPrerollReady && abs(currentTime.seconds - djPrerollTargetSec) <= 0.35 {
+                let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
+                deck.setRate(1.0, time: currentTime, atHostTime: hostNow)
+            } else {
+                let tol = CMTime(seconds: 0.05, preferredTimescale: 600)
+                deck.seek(to: currentTime, toleranceBefore: tol, toleranceAfter: tol) { [weak self, weak deck] _ in
+                    DispatchQueue.main.async {
+                        guard let self, let deck, self.djFadeOutPlayer === deck, self.djIsMixing else { return }
+                        deck.play()
+                    }
+                }
+            }
+        }
 
         onDebug?("dj crossfade -> \(nextTrack.t) (\(String(format: "%.1f", djFadeDuration))s)")
 
@@ -3509,8 +3717,8 @@ extension LocalPlayer {
 
         // Curva de potencia constante (coseno saliente / seno entrante)
         let angle = p * (.pi * 0.5)
-        djFadeOutPlayer?.volume = djFadeOutGain * Float(cos(angle))
-        player.volume = djFadeInGain * Float(sin(angle))
+        djFadeOutPlayer?.volume = djFadeOutGain * Float(cos(angle)) * userVolume
+        player.volume = djFadeInGain * Float(sin(angle)) * userVolume
 
         if p >= 1.0 {
             finishDJCrossfade()
@@ -3525,13 +3733,14 @@ extension LocalPlayer {
         djFadeOutPlayer = nil
         djFadeStartedAt = nil
         djFadePausedElapsed = 0
+        djFadeHadStarted = false
         djFadePausedAt = nil
         djFadeWaitSince = nil
         djPrerollReady = false
         djIsMixing = false
         djMixNextTitle = ""
         djMixNextArtist = ""
-        player.volume = djActive ? djCurrentGain : 1.0
+        player.volume = (djActive ? djCurrentGain : 1.0) * userVolume
         pushDJState()
     }
 
@@ -3544,20 +3753,22 @@ extension LocalPlayer {
         djFadeOutPlayer = nil
         djFadeStartedAt = nil
         djFadePausedElapsed = 0
+        djFadeHadStarted = false
         djFadePausedAt = nil
         djFadeWaitSince = nil
         djPrerollReady = false
         djIsMixing = false
         djMixNextTitle = ""
         djMixNextArtist = ""
-        player.volume = djActive ? djCurrentGain : 1.0
+        player.volume = (djActive ? djCurrentGain : 1.0) * userVolume
         if wasMixing { pushDJState() }
     }
 
     func pauseDJCrossfadeIfNeeded() {
-        guard djIsMixing else { return }
+        guard djIsMixing, djFadePausedAt == nil else { return } /* idempotente: una 2ª pausa no recalcula el elapsed */
         if let started = djFadeStartedAt {
             djFadePausedElapsed = max(0, Date().timeIntervalSince(started))
+            djFadeHadStarted = true
         }
         djFadePausedAt = Date()
         djFadeTimer?.invalidate()
@@ -3572,7 +3783,7 @@ extension LocalPlayer {
             return
         }
         djFadePausedAt = nil
-        djFadeStartedAt = Date().addingTimeInterval(-djFadePausedElapsed)
+        if djFadeHadStarted { djFadeStartedAt = Date().addingTimeInterval(-djFadePausedElapsed) } else { djFadeWaitSince = Date() }
         djFadeOutPlayer?.play()
         startDJFadeTimer()
     }
@@ -3581,20 +3792,23 @@ extension LocalPlayer {
         guard djActive, !djRefilling, nextLocalList.count <= 2 else { return }
         djRefilling = true
         let mode = djMode
+        let myDjEpoch = djSessionEpoch
         let avoid = nativeHist.suffix(12).map(\.f) + [currentFile] + nextLocalList.map(\.f)
         OfflineDJ.shared.prepareSet(mode: mode, avoidFiles: avoid, keepFirst: nil) { [weak self] tracks, total in
             guard let self else { return }
             self.djRefilling = false
-            guard self.djActive else { return }
+            guard self.djActive, self.djSessionEpoch == myDjEpoch else { return }
             self.djTotalCount = total
             let existing = Set(self.nextLocalList.map(\.f) + [self.currentFile])
             let add = tracks.filter { !existing.contains($0.f) }
             if !add.isEmpty {
                 self.nextLocalList.append(contentsOf: add)
-            } else if !tracks.isEmpty {
-                self.nextLocalList.append(contentsOf: tracks.filter { $0.f != self.currentFile })
             }
             self.pushDJState()
+            if self.djPendingNextAtEmpty, self.djActive, !self.nextLocalList.isEmpty {
+                self.djPendingNextAtEmpty = false
+                if self.userWantsPlaying { self.nativeNext() }
+            }
         }
     }
 }

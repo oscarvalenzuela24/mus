@@ -54,17 +54,17 @@ enum ArtworkComposer {
         return c
     }()
     private static let layersLock = NSLock()
-    static func memoizedLayers(for image: UIImage, size: CGSize, soft: Bool, fullBleed: Bool, hash: String) -> Layers? {
-        let key = "\(hash)|\(Int(size.width))x\(Int(size.height))|\(soft ? "s" : "h")|\(fullBleed ? "b" : "a")"
+    static func memoizedLayers(for image: UIImage, size: CGSize, soft: Bool, fullBleed: Bool, hash: String, decision: ArtworkHybridV12.Decision? = nil) -> Layers? {
+        let key = "\(hash)|\(Int(size.width))x\(Int(size.height))|\(soft ? "s" : "h")|\(fullBleed ? "b" : "a")|\(decision?.useCrop == true ? "C" : (decision == nil ? "-" : "A"))|\(Int(((decision?.offX ?? 0) / 16).rounded()))x\(Int(((decision?.offY ?? 0) / 16).rounded()))"
         if let hit = layersCache.object(forKey: key as NSString) as? _LayersBox { return hit.v }
         let wasBg = isBackgrounded
-        guard let L = layers(for: image, size: size, soft: soft, fullBleed: fullBleed) else { return nil }
+        guard let L = layers(for: image, size: size, soft: soft, fullBleed: fullBleed, givenDecision: decision) else { return nil }
         // Sin Vision (background al entrar O al salir): NO memoizar — la
         // entrada envenenaria la regeneracion en primer plano (recorte .nv
         // rehecho devolveria el recorte pobre cacheado). Solo layersCache
         // (NSCache con countLimit): nada de retener capas 720x960 a mano.
-        let degraded = ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical || ProcessInfo.processInfo.isLowPowerModeEnabled
-        if !wasBg && !isBackgrounded && !degraded {
+        let degraded = ProcessInfo.processInfo.thermalState != .nominal || ProcessInfo.processInfo.isLowPowerModeEnabled
+        if !wasBg && !isBackgrounded && !degraded && decision?.provisional != true {
             layersLock.lock()
             let cost = max(1, L.ext.bytesPerRow * L.ext.height + L.cover.bytesPerRow * L.cover.height)
             layersCache.setObject(_LayersBox(L), forKey: key as NSString, cost: cost)
@@ -115,7 +115,9 @@ enum ArtworkComposer {
     static func normalizedForDecision(_ image: UIImage) -> CGImage? { normalized(image) }
 
     private static func normalized(_ image: UIImage) -> CGImage? {
-        let f = UIGraphicsImageRendererFormat.default(); f.scale = 1; f.opaque = true
+        let f = UIGraphicsImageRendererFormat.default(); f.scale = 1
+        let srcAI = image.cgImage?.alphaInfo
+        f.opaque = !(srcAI == .premultipliedLast || srcAI == .premultipliedFirst || srcAI == .last || srcAI == .first) // con alfa: no componer sobre negro
         var size = image.size
         let longest = max(size.width, size.height)
         if longest > 2048 {
@@ -143,7 +145,7 @@ enum ArtworkComposer {
         return d.useCrop
     }
 
-    static func layers(for image: UIImage, size: CGSize, soft: Bool = true, fullBleed: Bool = false) -> Layers? {
+    static func layers(for image: UIImage, size: CGSize, soft: Bool = true, fullBleed: Bool = false, givenDecision: ArtworkHybridV12.Decision? = nil) -> Layers? {
         // Cuadrado: portada a pantalla completa con zoom suave.
         // Vertical (Lock): composicion extendida horneada una sola vez (dos
         // variantes de suavidad para el respiro lento); el album no se mueve.
@@ -152,7 +154,7 @@ enum ArtworkComposer {
         if size.height > size.width {
             // Una sola decisión para este lienzo (antes: resolvedFullBleed + smartCrop
             // analizaban dos veces). Sin crop seguro -> canvas ambiental íntegro.
-            let decision = ArtworkHybridV12.analyze(cg, targetAspect: size.width / size.height, allowVision: !isBackgrounded)
+            let decision = givenDecision ?? ArtworkHybridV12.analyze(cg, targetAspect: size.width / size.height, allowVision: !isBackgrounded)
             if fullBleed && isBackgrounded && !decision.useCrop { return nil } // no corromper el _12b con ambiental
             if decision.useCrop, let fb = aspectFill(cg, size: size, offX: decision.offX, offY: decision.offY) {
                 return Layers(cover: fb, ext: fb, extSoft: nil, fullBleed: true, anchorX: decision.anchorX, anchorY: decision.anchorY, zoomFactor: decision.zoom)
@@ -217,7 +219,7 @@ enum ArtworkComposer {
             }
         }
         let hasTopDetailA = topEdgeFrac > 0.025 || topDetail > 12.0
-        let fhEff = hasTopDetailA ? 12 : fh
+        let fhEff = min(coverH, hasTopDetailA ? 12 : fh)
         let seamRowsEff = hasTopDetailA ? max(1, Int(Double(coverH) * 0.015)) : max(1, Int(Double(coverH) * 0.04))
         guard let ctx = CGContext(data: nil, width: W, height: H, bitsPerComponent: 8, bytesPerRow: 0, space: srgb, bitmapInfo: bitmapInfo) else { return nil }
         let ciCtx = isBackgrounded ? ciSoft : ci
@@ -430,7 +432,7 @@ enum ArtworkComposer {
             let r = max(1, Int(s.rounded()))
             levels.append((0..<3).map { boxBlurRow(seed[$0], radius: r) })
         }
-        let farRadius = max(24, Int(Double(W) * 0.14))
+        let farRadius = max(12, Int(Double(W) * 0.14 * (hasTopDetail ? Double(max(CGFloat(0.35), 1 - topSafeFadeFrac)) : 1.0))) // detalle medido manda (§67)
         let far: [[Float]] = (0..<3).map { boxBlurRow(seedAvg[$0], radius: farRadius) }
         let cornerSpan = max(4, W / 8)
         var corner = [Float](repeating: 0, count: 3)
@@ -702,6 +704,7 @@ enum ArtworkVideoMaker {
     static func makeClips(image: UIImage, hash: String, dir: URL, fullBleed: Bool = false, allowBackground: Bool = false, onTallDone: (() -> Void)? = nil) {
         let bgEntry = ArtworkComposer.isBackgrounded
         if bgEntry && !allowBackground { return }
+        if bgEntry, FileManager.default.fileExists(atPath: dir.appendingPathComponent("art-\(hash)_3x4v15b.mp4").path) { return } // _b final: no escribir un _a provisional al lado
         // El nombre lo decide la imagen QUE SE GENERA (resuelta), no la preferencia del llamador.
         let dec: ArtworkHybridV12.Decision?
         if let cg0 = ArtworkComposer.normalizedForDecision(image) {
@@ -712,7 +715,7 @@ enum ArtworkVideoMaker {
         let tallURL = dir.appendingPathComponent("art-\(hash)_3x4v15\(resolved ? "b" : "a").mp4")
         let tallJpegURL = dir.appendingPathComponent("art-\(hash)_tall15\(resolved ? "b" : "a").jpg")
         let tallOk = render(image: image, size: CGSize(width: 720, height: 960), mode: .tall, fullBleed: resolved,
-                            allowBackground: allowBackground, out: tallURL, jpegOut: tallJpegURL)
+                            allowBackground: allowBackground, out: tallURL, jpegOut: tallJpegURL, decision: dec)
         if tallOk {
             let nvMarker = dir.appendingPathComponent("art-\(hash)_3x4v15a.nv")
             if !resolved && (bgEntry || ArtworkComposer.isBackgrounded || provisionalDec) {
@@ -721,6 +724,7 @@ enum ArtworkVideoMaker {
                 try? FileManager.default.removeItem(at: nvMarker)
                 if resolved {
                     try? FileManager.default.removeItem(at: dir.appendingPathComponent("art-\(hash)_3x4v15a.mp4"))
+                    try? FileManager.default.removeItem(at: dir.appendingPathComponent("art-\(hash)_tall15a.jpg"))
                 }
             }
             onTallDone?()
@@ -732,11 +736,20 @@ enum ArtworkVideoMaker {
 
     @discardableResult
     private static func render(image: UIImage, size: CGSize, mode: ArtworkMode, fullBleed: Bool = false,
-                               allowBackground: Bool = false, out: URL, jpegOut: URL? = nil) -> Bool {
+                               allowBackground: Bool = false, out: URL, jpegOut: URL? = nil, decision: ArtworkHybridV12.Decision? = nil) -> Bool {
         if ArtworkComposer.isBackgrounded && !allowBackground { return false }
         let fm = FileManager.default
-        if fm.fileExists(atPath: out.path) { return true }
-        guard let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall, fullBleed: fullBleed) else { return false }
+        if fm.fileExists(atPath: out.path) {
+            if mode != .tall || jpegOut == nil || fm.fileExists(atPath: jpegOut!.path) { return true }
+            // mp4 sí, jpeg no: regenerar solo el JPEG y salir (antes quedaba perdido para siempre)
+            if let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall, fullBleed: fullBleed, givenDecision: decision),
+               let jpegOut, let frame = ArtworkComposer.firstFrame(L, size: size, mode: .tall),
+               let data = frame.jpegData(compressionQuality: 0.90) {
+                try? data.write(to: jpegOut, options: .atomic)
+            }
+            return true
+        }
+        guard let L = ArtworkComposer.layers(for: image, size: size, soft: mode == .tall, fullBleed: fullBleed, givenDecision: decision) else { return false }
         if mode == .tall, let jpegOut, !fm.fileExists(atPath: jpegOut.path),
            let frame = ArtworkComposer.firstFrame(L, size: size, mode: .tall),
            let data = frame.jpegData(compressionQuality: 0.90) {

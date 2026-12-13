@@ -120,13 +120,14 @@ final class MusicSources {
         if let piped = dict["pipedInstances"] as? [String] {
             let clean = piped.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
                 .filter { $0.hasPrefix("https://") }
-            if !clean.isEmpty { next.pipedInstances = clean }
+            next.pipedInstances = Array(clean.prefix(6))
         }
         if let inv = dict["invidiousInstances"] as? [String] {
             let clean = inv.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")) }
                 .filter { $0.hasPrefix("https://") }
-            if !clean.isEmpty { next.invidiousInstances = clean }
+            next.invidiousInstances = Array(clean.prefix(6))
         }
+        if next.priority == .subsonicFirst && !next.hasSubsonic { next.priority = .innertubeWithFallback }
         _config = next
         if let encoded = try? JSONEncoder().encode(next) {
             UserDefaults.standard.set(encoded, forKey: defaultsKey)
@@ -171,7 +172,8 @@ final class MusicSources {
             let suffix = (song["suffix"] as? String ?? "").lowercased()
             // Formatos decodificados nativamente por AVPlayer en iOS (incluye FLAC y ALAC)
             return ["flac", "m4a", "alac", "mp3", "aac", "wav", "aiff"].contains(suffix)
-        } ?? songs[0]
+        }
+        guard let chosen else { return nil }
 
         guard let songId = chosen["id"] as? String, !songId.isEmpty else { return nil }
         guard var stComps = URLComponents(string: cfg.subsonicUrl + "/rest/stream.view") else { return nil }
@@ -193,7 +195,7 @@ final class MusicSources {
     }
 
     /// Versión síncrona para resolveBestOnlineAudio (cola de operaciones en background).
-    func resolveSubsonicSync(query: String, expectedMs: Double) -> ResolvedExternalStream? {
+    func resolveSubsonicSync(query: String, expectedMs: Double, shouldCancel: (() -> Bool)? = nil) -> ResolvedExternalStream? {
         let sem = DispatchSemaphore(value: 0)
         let lock = NSLock()
         var out: ResolvedExternalStream?
@@ -202,7 +204,11 @@ final class MusicSources {
             lock.lock(); out = r; lock.unlock()
             sem.signal()
         }
-        guard sem.wait(timeout: .now() + 12.0) != .timedOut else { return nil }
+        let waitDeadline = Date().addingTimeInterval(12)
+        while sem.wait(timeout: .now() + 0.25) == .timedOut {
+            if shouldCancel?() == true { return nil }
+            if Date() > waitDeadline { return nil }
+        }
         lock.lock(); defer { lock.unlock() }
         return out
     }
@@ -277,7 +283,7 @@ final class MusicSources {
     }
 
     /// Versión síncrona para DownloadManager (OperationQueue en background).
-    func resolveFallbackByVideoIdSync(_ videoId: String) -> ResolvedExternalStream? {
+    func resolveFallbackByVideoIdSync(_ videoId: String, shouldCancel: (() -> Bool)? = nil) -> ResolvedExternalStream? {
         // La cascada Piped x3 + Invidious x2 a 5 s/instancia puede tardar ~25 s:
         // esperar 30 s y leer bajo lock (sin leer tras timeout: escritura en carrera).
         let sem = DispatchSemaphore(value: 0)
@@ -288,7 +294,11 @@ final class MusicSources {
             lock.lock(); out = r; lock.unlock()
             sem.signal()
         }
-        guard sem.wait(timeout: .now() + 30.0) != .timedOut else { return nil }
+        let waitDeadline = Date().addingTimeInterval(30)
+        while sem.wait(timeout: .now() + 0.25) == .timedOut {
+            if shouldCancel?() == true { return nil }
+            if Date() > waitDeadline { return nil }
+        }
         lock.lock(); defer { lock.unlock() }
         return out
     }
@@ -300,6 +310,7 @@ final class MusicSources {
 
         let sem = DispatchSemaphore(value: 0)
         var tmpURL: URL?
+        defer { if let t = tmpURL { try? FileManager.default.removeItem(at: t) } } // sin huérfanos en errores/cancel
         var httpCode = 0
         var netErr: Error?
         let task = URLSession.shared.downloadTask(with: req) { u, resp, err in
@@ -315,7 +326,7 @@ final class MusicSources {
             sem.signal()
         }
         task.resume()
-        let dlDeadline = Date().addingTimeInterval(45)
+        let dlDeadline = Date().addingTimeInterval(300)
         while sem.wait(timeout: .now() + 0.25) == .timedOut {
             if shouldCancel?() == true {
                 task.cancel()
@@ -329,6 +340,29 @@ final class MusicSources {
         if let netErr { throw netErr }
         guard (200..<300).contains(httpCode), let tmp = tmpURL else {
             throw NSError(domain: "mus", code: httpCode, userInfo: [NSLocalizedDescriptionKey: "HTTP \(httpCode) (\(stream.sourceName))"])
+        }
+        // Validación de contenido FAIL-CLOSED: una página HTML/challenge guardada como .m4a envenena la caché para siempre.
+        let headData: Data? = {
+            guard let fh = try? FileHandle(forReadingFrom: tmp) else { return nil }
+            defer { try? fh.close() }
+            return try? fh.read(upToCount: 32)
+        }()
+        guard let head = headData, head.count >= 4 else {
+            throw NSError(domain: "mus", code: -3, userInfo: [NSLocalizedDescriptionKey: "contenido no es audio (\(stream.sourceName))"])
+        }
+        let b = [UInt8](head)
+        var isAudioHead = false
+        if b.count >= 8 {
+            for i in 0...(b.count - 4) where b[i] == 0x66 && b[i + 1] == 0x74 && b[i + 2] == 0x79 && b[i + 3] == 0x70 { isAudioHead = true; break }
+        }
+        if b[0] == 0x49, b[1] == 0x44, b[2] == 0x33 { isAudioHead = true }
+        if b[0] == 0x66, b[1] == 0x4C, b[2] == 0x61, b[3] == 0x43 { isAudioHead = true }
+        if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46 { isAudioHead = true }
+        if b[0] == 0x4F, b[1] == 0x67, b[2] == 0x67, b[3] == 0x53 { isAudioHead = true }
+        if b[0] == 0x41, b[1] == 0x44, b[2] == 0x49, b[3] == 0x46 { isAudioHead = true }
+        if b[0] == 0xFF, (b[1] & 0xE0) == 0xE0 { isAudioHead = true }
+        guard isAudioHead else {
+            throw NSError(domain: "mus", code: -3, userInfo: [NSLocalizedDescriptionKey: "contenido no es audio (\(stream.sourceName))"])
         }
         if FileManager.default.fileExists(atPath: dest.path) {
             try? FileManager.default.removeItem(at: dest)

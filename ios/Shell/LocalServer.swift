@@ -11,12 +11,24 @@ final class LocalServer {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "mus.localserver")
     private let ctl = DispatchQueue(label: "mus.localserver.ctl")
-    private(set) var running = false
+    private let runningLock = NSLock()
+    private var _running = false
+    private(set) var running: Bool {
+        get { runningLock.lock(); defer { runningLock.unlock() }; return _running }
+        set { runningLock.lock(); _running = newValue; runningLock.unlock() }
+    }
 
     func start() -> Bool {
         // Estado (running/listener) solo en ctl: antes viewDidLoad (main) y
         // ensureRunning/listenerDied (ctl) lo tocaban en paralelo.
         return ctl.sync { startLocked() }
+    }
+
+    private let boundPortLock = NSLock()
+    private var _boundPort: UInt16 = Self.port
+    private(set) var boundPort: UInt16 {
+        get { boundPortLock.lock(); defer { boundPortLock.unlock() }; return _boundPort }
+        set { boundPortLock.lock(); _boundPort = newValue; boundPortLock.unlock() }
     }
 
     private func startLocked() -> Bool {
@@ -56,59 +68,77 @@ final class LocalServer {
         } else {
             params.requiredInterfaceType = .loopback
         }
-        guard let l = try? NWListener(using: params) else { return false }
-        l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
-        let sem = DispatchSemaphore(value: 0)
-        let stateLock = NSLock()
-        var ok = false
-        var signaled = false
-        l.stateUpdateHandler = { [weak self, weak l] st in
-            switch st {
-            case .ready:
-                stateLock.lock()
-                let first = !signaled
-                if first { signaled = true; ok = true }
-                stateLock.unlock()
-                if first { sem.signal() }
-            case .failed, .cancelled:
-                stateLock.lock()
-                let first = !signaled
-                if first { signaled = true }
-                stateLock.unlock()
-                if first { sem.signal() }
-                else { self?.listenerDied(l) }
-            default: break
+        func attemptBind(_ l: NWListener) -> Bool {
+            l.newConnectionHandler = { [weak self] conn in self?.handle(conn) }
+            let sem = DispatchSemaphore(value: 0)
+            let stateLock = NSLock()
+            var ok = false
+            var signaled = false
+            l.stateUpdateHandler = { [weak self, weak l] st in
+                switch st {
+                case .ready:
+                    stateLock.lock()
+                    let first = !signaled
+                    if first {
+                        signaled = true; ok = true
+                        if let self, let p = l?.port?.rawValue, p != self.boundPort {
+                            self.boundPort = p
+                            NotificationCenter.default.post(name: Notification.Name("musLocalServerPortChanged"), object: nil)
+                        }
+                    }
+                    stateLock.unlock()
+                    if first { sem.signal() }
+                case .failed, .cancelled:
+                    stateLock.lock()
+                    let first = !signaled
+                    if first { signaled = true }
+                    stateLock.unlock()
+                    if first { sem.signal() }
+                    else { self?.listenerDied(l) }
+                default: break
+                }
             }
+            l.start(queue: queue)
+            _ = sem.wait(timeout: .now() + 3)
+            stateLock.lock()
+            let bound = ok
+            signaled = true
+            stateLock.unlock()
+            if bound { listener = l; running = true } else { l.cancel() }
+            return bound
         }
-        l.start(queue: queue)
-        _ = sem.wait(timeout: .now() + 3)
-        stateLock.lock()
-        let bound = ok
-        signaled = true
-        stateLock.unlock()
-        if bound { listener = l; running = true } else { l.cancel() }
-        return bound
+        if requiredEndpoint {
+            guard let l = try? NWListener(using: params) else { return false }
+            return attemptBind(l)
+        }
+        // Sin endpoint requerido: primero el puerto fijo 8787 (misma params loopback);
+        // solo si falla, efímero — cambiar de puerto cambia el origen y borra localStorage (§68).
+        if let l = try? NWListener(using: params, on: nwPort), attemptBind(l) { return true }
+        guard let l2 = try? NWListener(using: params) else { return false }
+        return attemptBind(l2)
     }
 
     private func handle(_ conn: NWConnection) {
         conn.start(queue: queue)
-        // Conexion idle (slow-loris local): cancelar a los 30 s sin respuesta completa.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { conn.cancel() }
-        readRequest(conn, buffer: Data())
+        // Timeout solo para lectura de cabeceras (cancelable; sin retener conn en main).
+        let headerTimeout = DispatchWorkItem { conn.cancel() }
+        queue.asyncAfter(deadline: .now() + 20, execute: headerTimeout)
+        readRequest(conn, buffer: Data(), timeout: headerTimeout)
     }
 
-    private func readRequest(_ conn: NWConnection, buffer: Data) {
+    private func readRequest(_ conn: NWConnection, buffer: Data, timeout: DispatchWorkItem) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { [weak self] data, _, isComplete, error in
-            guard let self else { conn.cancel(); return }
+            guard let self else { timeout.cancel(); conn.cancel(); return }
             var buf = buffer
             if let data { buf.append(data) }
             if let headEnd = buf.range(of: Data("\r\n\r\n".utf8)) {
+                timeout.cancel()
                 let head = String(decoding: buf[buf.startIndex..<headEnd.lowerBound], as: UTF8.self)
                 self.respond(conn, head: head)
                 return
             }
-            if error != nil || isComplete || buf.count > 256 * 1024 { conn.cancel(); return }
-            self.readRequest(conn, buffer: buf)
+            if error != nil || isComplete || buf.count > 256 * 1024 { timeout.cancel(); conn.cancel(); return }
+            self.readRequest(conn, buffer: buf, timeout: timeout)
         }
     }
 
@@ -127,8 +157,14 @@ final class LocalServer {
         }
         // Anti DNS-rebinding: solo atender el Host propio (otras webs en Safari no deben leer ficheros locales).
         guard let host = headers["host"]?.lowercased(),
-              host == "127.0.0.1:\(Self.port)" || host == "localhost:\(Self.port)" || host == "127.0.0.1" || host == "localhost" else {
+              host == "127.0.0.1:\(Self.port)" || host == "localhost:\(Self.port)" || host == "127.0.0.1:\(boundPort)" || host == "localhost:\(boundPort)" || host == "127.0.0.1" || host == "localhost" else {
             send(conn, status: "403 Forbidden", headers: ["Content-Type": "text/plain"], body: Data()); return
+        }
+        if method == "OPTIONS" {
+            send(conn, status: "204 No Content", headers: ["Allow": "GET, HEAD", "Content-Length": "0"], body: Data()); return
+        }
+        guard method == "GET" || method == "HEAD" else {
+            send(conn, status: "405 Method Not Allowed", headers: ["Allow": "GET, HEAD", "Content-Type": "text/plain"], body: Data()); return
         }
         if path.hasSuffix("/favicon.ico") {
             send(conn, status: "204 No Content", headers: ["Content-Type": "image/x-icon"], body: Data()); return
@@ -162,7 +198,7 @@ final class LocalServer {
                     for (k, v) in h416 { out += "\(k): \(v)\r\n" }
                     out += "\r\n"
                     try? file.close()
-                    conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                    conn.send(content: Data(out.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
                     return
                 }
             }
@@ -174,7 +210,7 @@ final class LocalServer {
                 h["Cache-Control"] = "no-cache" // un _tall15 regenerado no debe quedar congelado en WebKit (§44)
                 if let attrs = try? FileManager.default.attributesOfItem(atPath: MusSchemeHandler.musDir.appendingPathComponent(name).path),
                    let mt = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 {
-                    h["ETag"] = "\"\(total)-\(Int(mt))\""
+                    h["ETag"] = "\"\(total)-\(Int(mt * 1000))\""
                 }
                 if let et = h["ETag"],
                    let inm = headers["if-none-match"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -194,7 +230,7 @@ final class LocalServer {
                 // HEAD: cerrar SOLO tras enviar las cabeceras (antes el
                 // cancel inmediato cortaba la respuesta en vuelo).
                 try? file.close()
-                conn.send(content: Data(out.utf8), completion: .contentProcessed { _ in conn.cancel() })
+                conn.send(content: Data(out.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
                 return
             }
             // Chunks encadenados al envío de cabeceras: si el cliente ya cerró, no se lee disco.
@@ -216,18 +252,27 @@ final class LocalServer {
         out += "\r\n"
         var payload = Data(out.utf8)
         payload.append(body)
-        conn.send(content: payload, completion: .contentProcessed { _ in conn.cancel() })
+        conn.send(content: payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
     }
 
     private func sendFileChunks(_ conn: NWConnection, handle: FileHandle, remaining: UInt64) {
         var left = remaining
         func step() {
-            if left == 0 { try? handle.close(); conn.cancel(); return }
+            if left == 0 {
+                try? handle.close()
+                conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+                return
+            }
             let n = Int(min(left, 256 * 1024))
-            guard let chunk = (try? handle.read(upToCount: n)) ?? nil, !chunk.isEmpty else { try? handle.close(); conn.cancel(); return }
+            guard let chunk = (try? handle.read(upToCount: n)) ?? nil, !chunk.isEmpty else {
+                try? handle.close()
+                conn.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in conn.cancel() })
+                return
+            }
             left -= UInt64(chunk.count)
-            conn.send(content: chunk, completion: .contentProcessed { err in
-                if err != nil { try? handle.close(); conn.cancel() } else { step() }
+            let isLast = (left == 0)
+            conn.send(content: chunk, contentContext: isLast ? .finalMessage : .defaultMessage, isComplete: isLast, completion: .contentProcessed { err in
+                if err != nil || isLast { try? handle.close(); conn.cancel() } else { step() }
             })
         }
         step()

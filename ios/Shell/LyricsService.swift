@@ -71,16 +71,20 @@ final class LyricsService {
     ) {
         let cleanTitle = Self.stripTrackNoise(title)
         let primaryArtist = Self.primaryArtist(artist)
-        let cacheURL = Self.cacheFileURL(artist: primaryArtist, title: cleanTitle)
+        let cacheURL = Self.cacheFileURL(artist: primaryArtist, title: cleanTitle, durationMs: Int(durationMs))
 
         Task.detached(priority: .userInitiated) {
-            if !forceRefresh, let cached = Self.readCache(at: cacheURL) {
-                await MainActor.run { completion(id, cached) }
-                return
+            var cachedBest: SyncedLyrics? = nil
+            if let cachedL = Self.cachedLyrics(at: cacheURL) {
+                if !forceRefresh, cachedL.syncLevel >= .word, let txt = Self.readCache(at: cacheURL) {
+                    await MainActor.run { completion(id, txt) }
+                    return
+                }
+                cachedBest = cachedL /* respaldo: nunca bajar de nivel al reescribir (§66) */
             }
 
             let durSec = durationMs > 0 ? Int((durationMs / 1000.0).rounded()) : 0
-            var best: SyncedLyrics?
+            var best: SyncedLyrics? = cachedBest
 
             func consider(_ candidate: SyncedLyrics?) {
                 guard let c = candidate, !c.lines.isEmpty else { return }
@@ -95,9 +99,13 @@ final class LyricsService {
             if let lp = await Self.fetchLyricsPlus(title: cleanTitle, artist: primaryArtist, album: album, durationSec: durSec) {
                 consider(lp)
                 if lp.syncLevel >= .word {
-                    Self.debugLog?("lyr ok \(lp.source) level=\(lp.syncLevel.rawValue)")
-                    let json = Self.encodeAndCache(lp, to: cacheURL)
-                    await MainActor.run { completion(id, json) }
+                    if let cb = cachedBest, cb.syncLevel > lp.syncLevel, let txt = Self.readCache(at: cacheURL) {
+                        await MainActor.run { completion(id, txt) }
+                    } else {
+                        Self.debugLog?("lyr ok \(lp.source) level=\(lp.syncLevel.rawValue)")
+                        let json = Self.encodeAndCache(lp, to: cacheURL)
+                        await MainActor.run { completion(id, json) }
+                    }
                     return
                 }
             }
@@ -106,24 +114,32 @@ final class LyricsService {
             if let kg = await Self.fetchKuGou(title: cleanTitle, artist: primaryArtist, durationMs: Int(durationMs)) {
                 consider(kg)
                 if kg.syncLevel >= .word {
-                    Self.debugLog?("lyr ok \(kg.source) level=\(kg.syncLevel.rawValue)")
-                    let json = Self.encodeAndCache(kg, to: cacheURL)
-                    await MainActor.run { completion(id, json) }
+                    if let cb = cachedBest, cb.syncLevel > kg.syncLevel, let txt = Self.readCache(at: cacheURL) {
+                        await MainActor.run { completion(id, txt) }
+                    } else {
+                        Self.debugLog?("lyr ok \(kg.source) level=\(kg.syncLevel.rawValue)")
+                        let json = Self.encodeAndCache(kg, to: cacheURL)
+                        await MainActor.run { completion(id, json) }
+                    }
                     return
                 }
             }
 
             // 3. LRCLIB (catálogo amplio por línea + texto plano)
-            if best == nil || best!.syncLevel < .line {
+            if best == nil || best!.syncLevel < .word {
                 if let lrc = await Self.fetchLRCLIB(title: cleanTitle, artist: primaryArtist, album: album, durationSec: durSec) {
                     consider(lrc)
                 }
             }
 
             if let finalLyrics = best {
-                Self.debugLog?("lyr ok \(finalLyrics.source) level=\(finalLyrics.syncLevel.rawValue)")
-                let json = Self.encodeAndCache(finalLyrics, to: cacheURL)
-                await MainActor.run { completion(id, json) }
+                if let cb = cachedBest, cb.syncLevel > finalLyrics.syncLevel, let txt = Self.readCache(at: cacheURL) {
+                    await MainActor.run { completion(id, txt) }
+                } else {
+                    Self.debugLog?("lyr ok \(finalLyrics.source) level=\(finalLyrics.syncLevel.rawValue)")
+                    let json = Self.encodeAndCache(finalLyrics, to: cacheURL)
+                    await MainActor.run { completion(id, json) }
+                }
             } else {
                 Self.debugLog?("lyr miss \(primaryArtist) - \(cleanTitle)")
                 await MainActor.run { completion(id, "{}") }
@@ -133,8 +149,8 @@ final class LyricsService {
 
     // MARK: - Caché en disco
 
-    private static func cacheFileURL(artist: String, title: String) -> URL? {
-        let raw = "lyr-\(artist) - \(title)"
+    private static func cacheFileURL(artist: String, title: String, durationMs: Int = 0) -> URL? {
+        let raw = "lyr-\(artist) - \(title)" + (durationMs > 0 ? "-d\(Int((Double(durationMs) / 1000.0).rounded()))" : "")
         let bad = CharacterSet(charactersIn: "/\\:?*\"<>|")
         let cleaned = String(raw.unicodeScalars.map { bad.contains($0) ? "-" : Character($0) })
             .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
@@ -143,6 +159,13 @@ final class LyricsService {
         let fname = base + ".json"
         guard let safe = MusSchemeHandler.safeName(fname) else { return nil }
         return MusSchemeHandler.musDir.appendingPathComponent(safe)
+    }
+
+    private static func cachedLyrics(at url: URL?) -> SyncedLyrics? {
+        guard let url, let data = try? Data(contentsOf: url), !data.isEmpty,
+              let decoded = try? JSONDecoder().decode(SyncedLyrics.self, from: data),
+              !decoded.lines.isEmpty else { return nil }
+        return decoded
     }
 
     private static func readCache(at url: URL?) -> String? {
@@ -154,6 +177,7 @@ final class LyricsService {
     }
 
     private static func encodeAndCache(_ lyrics: SyncedLyrics, to url: URL?) -> String {
+        if let existing = cachedLyrics(at: url), existing.syncLevel > lyrics.syncLevel, let txt = readCache(at: url) { return txt }
         guard let data = try? JSONEncoder().encode(lyrics),
               let json = String(data: data, encoding: .utf8) else { return "{}" }
         if let url { try? data.write(to: url, options: .atomic) }
@@ -163,6 +187,7 @@ final class LyricsService {
     // MARK: - Proveedor 1: LyricsPlus (multi-mirror)
 
     private static func fetchLyricsPlus(title: String, artist: String, album: String, durationSec: Int) async -> SyncedLyrics? {
+        var bestPlus: SyncedLyrics?
         for base in lyricsPlusMirrors {
             guard var comps = URLComponents(string: base + "/v2/lyrics/get") else { continue }
             var items = [
@@ -185,6 +210,7 @@ final class LyricsService {
             let metaSource = ((root["metadata"] as? [String: Any])?["source"] as? String) ?? "lyricsplus"
             let rawType = (root["type"] as? String ?? "").lowercased()
             var hasWords = false
+        var syllableLines = 0, wordLines = 0
             var isSyllable = rawType.contains("syllable")
             var lines: [LyricLine] = []
 
@@ -198,6 +224,7 @@ final class LyricsService {
                 let text = (item["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
                 var words: [LyricWord]? = nil
+                var lineSyl = false
                 if let syls = item["syllabus"] as? [[String: Any]], !syls.isEmpty {
                     var parsedWords: [LyricWord] = []
                     for (si, s) in syls.enumerated() {
@@ -210,11 +237,19 @@ final class LyricsService {
                             : endMs
                         let wEnd = wDur > 0 ? (wStart + wDur) : max(wStart + 120, nextWStart)
                         let bg = s["isBackground"] as? Bool
-                        if !wText.hasSuffix(" ") && si + 1 < syls.count { isSyllable = true }
+                        if !wText.hasSuffix(" ") && si + 1 < syls.count { lineSyl = true }
                         parsedWords.append(LyricWord(text: wText, startMs: wStart, endMs: wEnd, isBg: bg == true ? true : nil))
                     }
                     if !parsedWords.isEmpty {
                         hasWords = true
+                        if lineSyl { syllableLines += 1 } else { wordLines += 1 }
+                        if !lineSyl {
+                            // Nivel palabra: espacios entre spans para que el renderer no pegue palabras.
+                            for wi2 in parsedWords.indices where wi2 + 1 < parsedWords.count && !parsedWords[wi2].text.hasSuffix(" ") {
+                                let w0 = parsedWords[wi2]
+                                parsedWords[wi2] = LyricWord(text: w0.text + " ", startMs: w0.startMs, endMs: w0.endMs, isBg: w0.isBg)
+                            }
+                        }
                         words = parsedWords
                     }
                 }
@@ -232,11 +267,13 @@ final class LyricsService {
             }
 
             if !lines.isEmpty {
-                let level: LyricSyncLevel = hasWords ? (isSyllable ? .syllable : .word) : .line
-                return SyncedLyrics(syncLevel: level, source: "lyricsplus:\(metaSource)", lines: lines)
+                let level: LyricSyncLevel = hasWords ? ((syllableLines > wordLines) ? .syllable : .word) : .line
+                let candPlus = SyncedLyrics(syncLevel: level, source: "lyricsplus:\(metaSource)", lines: lines)
+                if level >= .word { return candPlus }
+                if bestPlus == nil || level > bestPlus!.syncLevel { bestPlus = candPlus }
             }
         }
-        return nil
+        return bestPlus
     }
 
     // MARK: - Proveedor 2: KuGou (KRC palabra por palabra + respaldo LRC)
@@ -261,9 +298,11 @@ final class LyricsService {
               let candidates = root["candidates"] as? [[String: Any]], !candidates.isEmpty else { return nil }
 
         let chosen = candidates.first { cand in
-            guard durationMs > 0, let cd = intMs(cand["duration"]), cd > 0 else { return true }
+            guard durationMs > 0 else { return true }
+            guard let cd = intMs(cand["duration"]), cd > 0 else { return false }
             return abs(cd - durationMs) <= 15_000
-        } ?? candidates[0]
+        }
+        guard let chosen else { return nil }
 
         guard let cid = chosen["id"] as? String ?? (chosen["id"] as? NSNumber)?.stringValue,
               let key = chosen["accesskey"] as? String, !cid.isEmpty, !key.isEmpty else { return nil }
@@ -371,7 +410,8 @@ final class LyricsService {
             ))
         }
         guard !lines.isEmpty else { return nil }
-        return SyncedLyrics(syncLevel: .word, source: "kugou:krc", lines: lines)
+        let anyWords = lines.contains { $0.words != nil && !($0.words!.isEmpty) }
+        return SyncedLyrics(syncLevel: anyWords ? .word : .line, source: "kugou:krc", lines: lines)
     }
 
     // MARK: - Proveedor 3: LRCLIB

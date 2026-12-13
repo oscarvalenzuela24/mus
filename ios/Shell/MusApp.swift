@@ -17,8 +17,14 @@ struct MusApp: App {
             if !UserDefaults.standard.bool(forKey: "artClipsV22") {
                 let dir = MusSchemeHandler.musDir
                 if let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) {
+                    let namesSet = Set(names)
                     let keepSuffixes = ["_1x1v3.mp4", "_3x4v15a.mp4", "_3x4v15b.mp4", "_tall15a.jpg", "_tall15b.jpg"]
                     for n in names where n.hasPrefix("art-") {
+                        if n.contains(".tmp-") { continue }
+                        if n.hasSuffix(".nv") {
+                            let stemNv = String(n.dropLast(3))
+                            if namesSet.contains(stemNv + ".mp4") || namesSet.contains(stemNv + ".jpg") { continue } // provisional conservado con su par
+                        }
                         let isBaseCover = n.hasSuffix(".jpg") && !n.contains("_")
                         let isCurrent = isBaseCover || keepSuffixes.contains(where: { n.hasSuffix($0) })
                         if !isCurrent {
@@ -49,6 +55,7 @@ struct MusApp: App {
             WebShellView()
                 .ignoresSafeArea()
                 .onOpenURL { url in
+                    guard url.scheme == "mus" else { return }
                     if let shared = WKWebViewController.shared {
                         shared.handleOAuth(url)
                     } else {

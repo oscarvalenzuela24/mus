@@ -37,7 +37,12 @@ final class OfflineDJ {
     private let lock = NSLock()
     private let cacheURL = MusSchemeHandler.musDir.appendingPathComponent("dj-profiles-v1.json")
     private var profiles: [String: DJTrackProfile] = [:]
+    private var failedKeys: Set<String> = []
+    private var saveGen = 0
+    private var lastWrittenGen = 0
+    private let saveQueue = DispatchQueue(label: "mus.offline.dj.save", qos: .utility)
     private let workQueue = DispatchQueue(label: "mus.offline.dj", qos: .utility)
+    private let restQueue = DispatchQueue(label: "mus.offline.dj.rest", qos: .background)
 
     private static let playableExts: Set<String> = ["m4a", "mp3", "aac", "flac", "wav", "alac", "aiff"]
 
@@ -100,7 +105,7 @@ final class OfflineDJ {
                 self.analyzeBatch(immediate)
                 if missing.count > 24 {
                     let rest = Array(missing.dropFirst(24))
-                    self.workQueue.async { [weak self] in
+                    self.restQueue.async { [weak self] in
                         self?.analyzeBatch(rest)
                     }
                 }
@@ -144,6 +149,9 @@ final class OfflineDJ {
             let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
             let sz = Int64(vals?.fileSize ?? 0)
             let mt = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
+            let fkey = "\(url.lastPathComponent)|\(sz)|\(Int(mt))"
+            lock.lock(); let isFailed = failedKeys.contains(fkey); lock.unlock()
+            if isFailed { return false }
             guard let existing = snap[url.lastPathComponent] else { return true }
             return existing.fileSize != sz || abs(existing.mtime - mt) > 1.0
         }
@@ -167,6 +175,10 @@ final class OfflineDJ {
                     itemLock.lock()
                     newItems[prof.fileName] = prof
                     itemLock.unlock()
+                } else {
+                    let v2 = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                    let fk2 = "\(url.lastPathComponent)|\(Int64(v2?.fileSize ?? 0))|\(Int(v2?.contentModificationDate?.timeIntervalSince1970 ?? 0))"
+                    self.lock.lock(); self.failedKeys.insert(fk2); self.lock.unlock()
                 }
             }
         }
@@ -282,7 +294,7 @@ final class OfflineDJ {
         // Detección de outro / caída de energía al final (-14 dB respecto a la media de la canción)
         let outroThresh = max(pow(10.0, -34.0 / 20.0), meanRMS * 0.22)
         var outroFrame = frameRMS.count - 1
-        let minOutroFrame = Int(Double(frameRMS.count) * 0.70)
+        let minOutroFrame = Int(Double(frameRMS.count) * 0.50)
         var i = frameRMS.count - 1
         while i >= minOutroFrame {
             if frameRMS[i] >= outroThresh { outroFrame = i; break }
@@ -290,6 +302,8 @@ final class OfflineDJ {
         }
         let rawOutro = Double(outroFrame + 1) * 0.5
         let outroSec = min(durationSec - 0.8, max(durationSec - min(22.0, durationSec * 0.20), rawOutro))
+
+        guard rmsDb.isFinite, energy.isFinite, introSec.isFinite, outroSec.isFinite, gain.isFinite else { return nil }
 
         return DJTrackProfile(
             fileName: url.lastPathComponent,
@@ -319,6 +333,7 @@ final class OfflineDJ {
             let track: LocalPlayer.MirrorTrack
             let energy: Double
             let artistKey: String
+            let jitter: Double
         }
 
         let avoidSet = Set(avoidFiles)
@@ -327,7 +342,7 @@ final class OfflineDJ {
             let tr = buildMirrorTrack(for: fn, profile: snap[fn])
             let en = snap[fn]?.energy ?? 0.5
             let aKey = tr.a.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-            return Candidate(track: tr, energy: en, artistKey: aKey)
+            return Candidate(track: tr, energy: en, artistKey: aKey, jitter: Double.random(in: -0.14...0.14))
         }
 
         // Si tenemos suficientes pistas, dejar al final las recién escuchadas
@@ -346,7 +361,7 @@ final class OfflineDJ {
             pool.shuffle()
             while !pool.isEmpty {
                 let lastArt = result.last?.artistKey ?? ""
-                if let idx = pool.firstIndex(where: { $0.artistKey.isEmpty || $0.artistKey != lastArt }) {
+                if let idx = pool.firstIndex(where: { $0.artistKey != lastArt }) {
                     result.append(pool.remove(at: idx))
                 } else {
                     result.append(pool.removeFirst())
@@ -355,9 +370,9 @@ final class OfflineDJ {
 
         case .party:
             // Alta energía primero con variación aleatoria dentro de bandas
-            pool.sort { ($0.energy + Double.random(in: -0.14...0.14)) > ($1.energy + Double.random(in: -0.14...0.14)) }
+            pool.sort { ($0.energy + $0.jitter) > ($1.energy + $1.jitter) }
             while !pool.isEmpty {
-                let recentArts = Set(result.suffix(2).map(\.artistKey).filter { !$0.isEmpty })
+                let recentArts = Set(result.suffix(2).map(\.artistKey))
                 if let idx = pool.firstIndex(where: { !recentArts.contains($0.artistKey) }) {
                     result.append(pool.remove(at: idx))
                 } else {
@@ -367,9 +382,9 @@ final class OfflineDJ {
 
         case .chill:
             // Menor energía primero con variación orgánica
-            pool.sort { ($0.energy + Double.random(in: -0.14...0.14)) < ($1.energy + Double.random(in: -0.14...0.14)) }
+            pool.sort { ($0.energy + $0.jitter) < ($1.energy + $1.jitter) }
             while !pool.isEmpty {
-                let recentArts = Set(result.suffix(2).map(\.artistKey).filter { !$0.isEmpty })
+                let recentArts = Set(result.suffix(2).map(\.artistKey))
                 if let idx = pool.firstIndex(where: { !recentArts.contains($0.artistKey) }) {
                     result.append(pool.remove(at: idx))
                 } else {
@@ -391,13 +406,13 @@ final class OfflineDJ {
                 // Onda sinusoidal suave de periodo ~10 canciones
                 let waveBias = sin(Double(step) * 0.62) * 0.14
                 let target = min(0.95, max(0.15, prevEnergy + waveBias))
-                let recentArts = Set(result.suffix(3).map(\.artistKey).filter { !$0.isEmpty })
+                let recentArts = Set(result.suffix(3).map(\.artistKey))
 
                 var bestIdx = 0
                 var bestScore = Double.greatestFiniteMagnitude
                 for (i, c) in pool.enumerated() {
                     var sc = abs(c.energy - target) + Double.random(in: 0...0.06)
-                    if !c.artistKey.isEmpty && recentArts.contains(c.artistKey) { sc += 0.65 }
+                    if recentArts.contains(c.artistKey) { sc += 0.65 }
                     if sc < bestScore { bestScore = sc; bestIdx = i }
                 }
                 result.append(pool.remove(at: bestIdx))
@@ -449,9 +464,18 @@ final class OfflineDJ {
 
     private func saveCache() {
         lock.lock()
+        saveGen += 1
+        let gen = saveGen
         let copy = profiles
         lock.unlock()
-        guard let data = try? JSONEncoder().encode(copy) else { return }
-        try? data.write(to: cacheURL, options: .atomic)
+        saveQueue.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            if gen < self.lastWrittenGen { self.lock.unlock(); return }
+            self.lastWrittenGen = gen
+            self.lock.unlock()
+            guard let data = try? JSONEncoder().encode(copy) else { return }
+            try? data.write(to: self.cacheURL, options: .atomic)
+        }
     }
 }

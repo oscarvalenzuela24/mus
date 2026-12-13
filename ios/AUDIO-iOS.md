@@ -3346,3 +3346,426 @@ playlists que no descargan por «login». Hallazgos verificados y corregidos:
   al adjuntar el item) y el Dock se trae al frente sobre el webview.
 - Omitido a propósito: limpiar `__musDJ` «pegajoso» por tap (rompería el
   aislamiento del DJ de Spotify, que nunca debe caer a streaming).
+
+## §65 — Auditoría completa avance/aleatorio/DJ (3 agentes; SIN compilar, a la orden)
+
+Síntomas: al acabar una canción no arranca la siguiente (hay que pulsar
+siguiente), el aleatorio reproduce y luego «repite todo», y el DJ de
+Spotify online no funciona bien. Fixes aplicados (verificados con
+`node --check` en los 3 scripts y balance de llaves Swift; **sin
+sync-web ni compilación todavía** — las copias `ios/web` y Android siguen
+en §64 hasta la orden):
+
+- **Avance fin de tema**: el `ended`/`error` de una pista ya avanzada por
+  Swift con el espejo agotado se adopta desde la cola real
+  (`adoptEndedFile`/`streamMirrorIndex`) en vez de descartarse por la
+  guarda de identidad; eliminada la guarda de 15 s que tragaba el único
+  aviso de fin en stream fg; la entrega bg de stream en WebShell registra
+  el pendiente ANTES de evaluar + watchdog de 2 s (si el callback nunca
+  llega, queda para foreground); `setNextLocal` ya no descarta espejos
+  frescos bloqueado (solo cursor rancio); callbacks de hidratación con
+  guarda token/gen (ni doble salto ni matar el next manual); el fin de
+  cola de una interceptación local salta al siguiente tema en Spotify en
+  vez de reanudar el mismo; observer de fin con guarda de identidad del
+  item; `__localEndFired` se resetea antes de la guarda de puente en
+  `enterStreamMode`, el espejo se publica síncrono y el flag de resume se
+  limpia tras la guarda de generación; el tick limpia `__localLaunching`
+  cuando Swift ya avanzó a otra pista (`__localLaunchingPrev`).
+- **Aleatorio/repetir**: UNA bolsa de shuffle manda — el espejo de Swift
+  sale de `ensureStreamBag()` (antes se re-barajaba en cada publicación);
+  la adopción tras avance bloqueado consume el prefijo publicado en bolsa
+  e historial (stream y local), así que al desbloquear ya no se repite lo
+  sonado dormido; la bolsa solo se rellena con repeat=context (con
+  repeat-off el shuffle termina; antes reciclaba siempre — stream y
+  local); la semilla nueva excluye el historial; tokens de espejo por
+  posición `stream:m.<idx>.<id>` (los duplicados ya no colisionan);
+  repeat-context con 1 pista repite (JS y espejo); preferencia
+  stream de shuffle/repeat persistida (`sp_streamshuffle/sp_streamrepeat`)
+  en vez de heredarse del SDK en cada cola.
+- **DJ de Spotify online**: `__musDJ` síncrono al arrancar (sin ventana de
+  secuestro) con re-chequeo de generación dentro del PUT; tap con DJ
+  pausado reanuda en vez de no-op; latch de sesión (un ctx ajeno transitorio
+  ya no baja el flag; solo acciones no-DJ explícitas o 2 polls externos
+  confirmados); `recoverLocal` re-emite el contexto DJ aunque el segmento
+  no traiga ctx; watchdog de segmento congelado en poll (resume → next →
+  reinicio); sin dead-end en `playback_error` sin `localDeviceId`;
+  `activateSdkRace()` en resume/autoplay/toggles (antes podían colgar sin
+  timeout); arranque en frío con `waitReady(10000)`, re-chequeo de
+  dispositivo y reintento del PUT ante 403/404; desde local/stream se
+  detiene lo local y el DJ Offline antes del PUT; el desvío a DJ Offline
+  solo es por falta de red (sin sesión va al login).
+- **DJ Offline**: `djNext` con lista vacía ya no se pierde (marca pendiente
+  y avanza al rellenar la cola); el botón next del Lock con espejo agotado
+  ya no se traga: delega en JS.
+
+## §66 — Auditoría completa de 4 frentes (SIN compilar, a la orden)
+
+~50 defectos verificados y corregidos sobre el árbol §65 (sin sync-web:
+las copias siguen en §64). Verificado sin compilar: `node --check` en los
+3 scripts (cazó y se corrigió una llave de más + una regex mal escapada) y
+balance de llaves en los 11 Swift tocados (Downloads -2 preexistente).
+
+- **UI/paneles/foco**: Enter del buscador del panel ya envía (data-nav en
+  input/botón); data-nav en tarjetas, héroes, chips y tarjeta DJ (D-pad
+  alcanza todo); cover del Dock desde `M.coverUrl` (mini-player por fin
+  con portada); `homeLoading` no se fuga en re-login forzado y `ok` de
+  Home no se inventa sin intentos; `__lastViewTracks` = lo mostrado
+  (Home recientes, slice de búsqueda, limpieza en errores); timers de
+  Devices/Queue guardados por pestaña; `fetchPaged` serializado (el
+  `fetchStatus` global ya no se contamina entre llamadas); píldora DJ
+  refrescada en `setHub`/`stopLocalAudio`; Back conserva el filtro;
+  `goBackInPanel` unificado vía `renderLibView`; EME saltado en iOS;
+  badge ACTIVO solo del último dispositivo; error visible en Artista;
+  caché de búsqueda invalidada al cambiar de cuenta; recientes solo tras
+  éxito; pestaña Buscar del Dock con guarda de login.
+- **Transporte/Lock**: fuera los reintentos pre-programados §65 (duplicaba
+  entregas de fin/error) + dedupe JS por token consumido (~30 s, con
+  limpieza en repeat legítimo); interrupción `.began` pausa el crossfade;
+  pausa del Lock durante interrupción ya no es pisada al terminar y el
+  `!shouldResume` web avisa a JS; prev local sin historial delega en JS
+  y el espejo local ahora publica `hist`; watchdog DJ con `resume()` +
+  `devParam` + gates `localActive && !isExt && !localMode` y stage que no
+  se reinicia con polls intermedios; `activateSdkRace` con resume tardío
+  si la activación llega tras el timeout (y migrado el resume por
+  interrupción; fuera el doble activate en spotifyControl); volumen
+  nativo con puente `setNativeVolume` (multiplica ganancia/fades DJ,
+  persistido `sp_vol`); seek durante resolución queda pendiente y se
+  aplica al estar listo; tarea de fondo de stream renovable (40 s);
+  dedupe play/pause por comando; reintento PUT del DJ con re-chequeo de
+  generación.
+- **DJ Offline**: `djNext` con cola vacía consume como next explícito
+  aunque suene la última pista (y marca `userWantsPlaying`); el seek de
+  intro de la entrante ya no cancela el crossfade (`seek(cancelDJMix:)`);
+  el seek de respaldo del deck saliente no resucita tras cancelar/pausar;
+  el resume del fade ya no inventa inicio si no había empezado; la cola
+  de análisis «resto» va a una cola `.background` propia (no estrangula
+  `prepareSet` interactivo).
+- **Shell/red/Fuentes**: generación de página del puente (los replies
+  tardíos ya no resuelven promesas de la página nueva); timeouts del shim
+  a 60 s (letras/DJ) y 45 s (update DJ); LocalServer usa el puerto
+  realmente enlazado (`boundPort`, origen y allowlist); la migración de
+  origen reintenta `migrate.html` en vez de descartar la sesión a los 4 s;
+  Subsonic sin `songs[0]` sin filtrar; `downloadResolved` con deadline de
+  300 s y validación de contenido (magic bytes) antes de aceptar; probe
+  por `streamTask` (ya no descarga el fichero entero); single-flight de
+  visitorData y de `resolveBestOnlineAudio` por query; cap del fallback
+  laxo restaurado a 90 s; `sanitizeFileBase` JS con tope de 180 bytes
+  UTF-8 como Swift; lock reentrante en el scheme handler; comandos del
+  modelo siempre en main; token Connect vacío por el throttle común.
+- **Artwork/letras**: las cadenas RAF del karaoke ya no se multiplican por
+  línea ni corren en modo solo; la caché bare `{s}` ya no bloquea subir a
+  palabra (se consulta el nativo y el v2 se persiste); persistencia de
+  letras también desde la clave sin-id; `parseLRC` parsea tags `<...>`
+  a palabras (ya no se muestran crudos); cascada Swift por mejor nivel
+  (mirrors LyricsPlus sin retorno temprano, LRCLIB también tras `.line`,
+  caché `< word` no corta ni se degrada al refrescar, KuGou sin tolerancia
+  → nil); «Regenerar portadas» limpia `lastGood*` y purga previews;
+  fallback clásico con el mismo gate que el modelo iOS 27 (+`failedHash`
+  en misses locales); falta el `_tall15b.jpg` con mp4 presente →
+  se regenera; análisis Smart Crop único compartido por nombre y
+  composición (`givenDecision`, clave de memo con la decisión, provisionales
+  no memoizados); recorte sin OCR por térmica → provisional sin persistir;
+  `topSafeFadeFrac` consumido en el fade; bg no escribe `_a` provisional
+  junto a un `_b` final (y borra el `_tall15a.jpg` huérfano); el barrido
+  de migración conserva los `.nv` con su par; preheat solo salta clips
+  finales completos; `refreshElapsed` actualiza centros clásicos en web;
+  ficha técnica HLS correcta y también en streams con copia local.
+  `refreshLocalBadges` se releyó y quedó como estaba (la lógica de
+  restauración era correcta). Sin tocar a propósito: el barrido de
+  single-flight cubre visitorData+stream; el resto de la cola de análisis
+  DJ sigue sin chunking (solo cola separada).
+
+## §67 — Auditoría completa de 4 frentes (SIN compilar, a la orden)
+
+~90 defectos nuevos/verificados sobre el árbol §65+§66, corregidos sin
+compilar ni sincronizar (copias en §64). Verificado: `node --check` en los
+3 scripts y balance de llaves en los 11 Swift (Downloads -2 preexistente).
+
+- **Núcleo JS (26)**: watchdog DJ por tiempo (≥5 s entre muestras, stage
+  se reinicia al avanzar, ciego si el SDK está fresco); el 204 desarma el
+  latch DJ; `sdkWatch`/`player_state_changed` con guarda Connect/externo;
+  `getOAuthToken` espaciado 1/3/7 s más allá del cooldown; `recoverLocal`
+  comparte su promesa (`__recoverP`), snapshot de `transportGen` + guarda
+  DJ simétrica; `playDJ` distingue cancelado (null) de fallo (false) con
+  re-chequeos de generación en resume/waitReady/fallback; adopción
+  post-play de `playBody` con generación; `expectTrack` se limpia con
+  estado SDK coincidente y el rescate del poll se salta con SDK fresco;
+  toggle SDK como absoluto con `activateSdkRace`; slots de interceptores
+  liberados al abortar/parar (y webm no marca slot); `__localInterceptId`
+  no se borra en toggle/advance de la misma cola; `streamMirrorIndex`
+  estricto con el id; late-resume solo si este equipo sigue siendo el
+  destino; duración nativa adoptada sin meta o estable 2 ticks;
+  detector de-salto con confirmación en 2º poll; gate de 5 s al poll en
+  modo local; marca de agua Connect separada del fallback; `findExternalDevice`
+  no borra en fallos; `__pendingSkip` limpiado en toggle/stop; seek
+  central saneado (finito + clamp); `on404Retry` devuelve el resultado;
+  `not_ready` siempre limpia el registro; sello `__spAuthPushAt` solo al
+  empujar; volumen sin puente en local ya no toca dispositivos ajenos y
+  el fallback web sí mueve `localAudio.volume`; `bootHomeDone` solo con
+  item; `account_error` throttled.
+- **WebShell/puente (16)**: generación por CAPTURA en cada reply
+  (`reply(id:value:gen:)`, descarte en Swift si la época no coincide —
+  el diccionario §66 colisionaba por reuso de ids) y el JS acepta
+  mientras `__bridgeGen` no se sembró; OAuth entregado solo tras éxito
+  confirmado y también en foreground + `state` en el arranque + error
+  notificado; `boundPort` thread-safe con aviso (origen se actualiza y
+  recarga); replay sin `dl:`/`search:` efímeros; recuperación cancelable
+  e intentos que solo se reinician tras 20 s estables; Dock oculto al
+  cargar hasta el primer sync; barridos de MusApp sin tocar `.tmp-` en
+  vuelo, chunks en el bloque síncrono, pares `.nv` correctos
+  (mp4 o tall15a.jpg) y flag solo con listado OK; `clearCookies` en el
+  shim; `hideKeyboard` con blur real; artwork del Dock se limpia y
+  reintenta tras fallo; LocalServer con método (OPTIONS 204 / resto 405),
+  cancelación a 120 s y ETag sub-segundo; scheme: `stop()` solo para
+  tareas activas y `Cache-Control: no-cache` en el pump para `art-`;
+  migración: el fallback final ya no marca migrado sin datos.
+- **LocalPlayer (19)**: el deck saliente del crossfade respeta
+  `userVolume`; `djFadeHadStarted` se reinicia por ciclo y la pausa es
+  idempotente; época de sesión DJ en start/stop/update/replenish (sin
+  resurrecciones ni clobbers) y update filtra por el fichero actual al
+  completar; comando Connect pendiente si falta token/401 (flush en
+  `setSpotifyAuth`); `startOfflineDJ` sale de Connect también en JS;
+  watchdog de resolución con estado terminal consistente; looper
+  recreado tras reset se reproduce; replenish sin duplicados;
+  `item:null` de Connect acotado (6 reintentos → polls vacíos → ended) y
+  guarda de seq antes de mutar estado; reset de mediaServices con
+  volumen/ganancia DJ correctos y crossfade cancelado si estaba en curso;
+  `cancelAllOperations` del streamQueue al llegar uno nuevo; backoff de
+  60 s tras fallo de clips; play de Connect congela `baseElapsed`;
+  cola Connect tolerante a nulls con reintento tras throttle; snapshot
+  de interrupción para la primacía tras resume; `streamAttachAt` se
+  refresca al reanudar; preroll sin fichero no deja deck viejo; preheat
+  con predicado final en prev/online; regenerar recarga imagen si faltaba.
+- **Motores (25)**: deadlock del single-flight de visitorData corregido
+  (suelta la marca antes de reintentar; el waiter honra cancelación);
+  `contentLength` parseado y usado como total inicial (un 200 con slice
+  ya no se toma por completo); la decisión provisional por térmica ya no
+  se persiste como `_b` final (captura de `skipText`, `rejected()`
+  provisional, `store()` nunca persiste provisionales, `analyze` sin
+  Vision → provisional); HLS tras los intentos con visitor fresco;
+  deadline absoluto en `search()` y propagado a probes (watchdog que
+  cancela el streamTask), cap de `resolveAudio` contra el presupuesto del
+  llamante; HLS con lectura a 512 KB, decode lossy y exigencia `#EXTM3U`
+  en la hija; probe directo rechaza HTML (`<` inicial); validación de
+  contenido también en la ruta Innertube y en el fallback (magic bytes
+  con scan de cajas, fail-closed, ADIF) + limpieza del tmp huérfano;
+  cancelaciones con generación en nombres `.part`, gates de estado,
+  re-check tras `downloadResolved`, y Subsonic con cancelación e
+  intentado primero en descargas si `subsonicFirst`; en streaming,
+  Subsonic va ANTES de la búsqueda de YouTube con deadline global
+  compartido; letras: guardas anti-degradación también en early-returns,
+  re-lectura de nivel dentro de `encodeAndCache`, clave con bucket de
+  duración, nivel por mayoría de líneas (syllable vs word) con espacios
+  normalizados, KuGou solo `.word` si hay palabras; DJ Offline: outro
+  desde el 50 %, jitter preasignado por candidata, anti-racha también
+  con artistas vacíos, caché negativa en sesión, `isFinite` antes de
+  perfilar y guardas de generación en `saveCache`; artwork: alfa
+  conservada en `normalized`, `fhEff` clampeado, clave de memo con
+  offsets, `.fair` cuenta como degradado para memoizar, `farRadius`
+  guiado por el detalle MEDIDO; `isQuiet` con canal de saturación.
+  Verificado sin defecto tras relectura: los `defer` dentro del bucle de
+  chunks de `download()` sí son por iteración en Swift (el ítem 14 del
+  frente D no aplica); `refreshLocalBadges` ya restauraba bien.
+
+## §68 — Tanda 1 de auditoría externa (sin compilar): LocalPlayer/WebShell/LocalServer/NowPlayingModel
+
+22 fixes verificados contra el árbol §67 y aplicados con cuidado (sin
+compilar ni sincronizar; balance de llaves OK en los 5 Swift tocados):
+
+- **LocalPlayer**: el completion del seek del deck DJ corre en main y
+  exige `readyToPlay` antes de `preroll` (crash ObjC); el crossfade arma
+  `djIsMixing` y parámetros ANTES del seek del deck saliente (completion
+  en main); Connect `item:null` ya no vacía el Lock entre reintentos
+  (retorna con poll a 5 s hasta agotar los 12 vacíos); `enterConnectMode`
+  detiene DJ/crossfade; prev local reinicia a 0 tras 3 s y usa
+  `fallbackPrevByDir` sin espejo; marcador `.nv` del JPEG tall ya no es
+  el del mp4, backoff de clips también si falta el 3:4,
+  `generateClipsDetached` con `resolvedDecision` sin premiar
+  provisionales, regen purga la caché clásica; fallos de stream unificados
+  (limpia ítem, avanza en background con `errStreak<3`, cierra transición;
+  el watchdog de 35 s también avanza); `advanceNativeIfNeeded(fromError:)`
+  no repite la pista rota y `play()` no duplica `onError`; comando Connect
+  pendiente con burst al llegar token y limpieza al salir; decodificación
+  de portadas del preheat fuera del main (artQueue); reset de
+  mediaServices con markPlaying/publish/primary/`streamAttachAt`,
+  repetición con `trackId`, ficha técnica real del fichero local
+  (`onLocalAudioTech`), `djFadeWaitSince` al reanudar sin fade empezado,
+  `djPendingNextAtEmpty` limpiado en playMirror/next/prev/pause/seek y
+  timers del DJ invalidados en `deinit`.
+- **WebShell**: OAuth por único camino `dispatchPendingOAuth` (sin doble
+  ejecución); `didFail` ignora cancelaciones `-999`/WebKit 102; terminal
+  de Connect persistente hasta entrega confirmada (foreground y didFinish);
+  `startOfflineDJ` con la limpieza previa de playLocal/playOnline;
+  `audioTechGen` descarta inspecciones obsoletas (incrementa en plays,
+  Connect, clearMedia y cambios de fichero del estado local);
+  `WKURLSchemeTask` solo se toca en main (`runOnMainSync` en
+  sendLocked/finishTask/failTask); desalojo de `pendingCache` ordenado por
+  id numérico; parseo de URL local del Dock con `#` y rama musapp.
+- **LocalServer**: el fallback intenta primero el puerto fijo 8787 (un
+  efímero cambia el origen y borra localStorage); la cancelación idle de
+  cada conexión vive en la cola del servidor y se anula al cerrar;
+  `running` protegido con lock.
+- **NowPlayingModel**: el id del tall estático incluye la firma del
+  fichero; `previewData` lanza en error (sin PNG transparente cacheable)
+  y usa `memoizedLayers`.
+- **MusApp**: `Set(names)` para el barrido `.nv` (contains O(1)).
+
+Pendiente tu tanda 2 (Downloads/MusicSources, Lyrics/OfflineDJ/Dock y
+final de ArtworkVideo) cuando la pases.
+
+## §69 — Parches de la tanda externa 04–06 aplicados (sin compilar)
+
+Verificados uno a uno contra el árbol §67; los tres aplicados con adaptación
+mínima (balance de llaves OK; Downloads conserva su -2 preexistente):
+
+- **`MusicSources.downloadResolved`**: `headData` NO estaba declarado (la
+  validación §67 lo usaba sin leerlo: error de compilación real). Declarado
+  con lectura acotada de 32 bytes vía `FileHandle` justo antes del guard
+  fail-closed ya existente.
+- **`Downloads.syncProbeRequest`**: sustituido el probe por
+  `URLSessionStreamTask` (§66, sin compilar nunca) por un
+  `BoundedProbeDelegate` (`URLSessionDataDelegate`) que acota a
+  `maxBytes`, cancela al llegar al tope o ante no-2xx y termina una sola
+  vez; misma firma `(url, headers, rangeHeader, shouldCancel, finishBy,
+  maxBytes) -> (Int, Data)`, con watchdog por `finishBy` y espera por
+  rebanadas honrando `shouldCancel`. Solo APIs estándar de Foundation.
+- **`ArtworkHybridV12.analyze`**: mapa de importancia calculado UNA sola
+  vez (`baseImportance` crudo; `importance` es copia mutada con priors +
+  smooth para energía/plano); `skipText` desacoplado en
+  `thermalSkipText` (`.fair`) y `quietSkipText` (`isQuiet` relaxed): la
+  marca provisional ahora es SOLO por térmica real — una zona quieta con
+  térmica nominal ya sí persiste su decisión final en `DecisionStore`.
+
+## §70 — Tanda externa 1 reconciliada con §68 (sin compilar)
+
+Aplicados los parches de la tanda externa sobre el árbol §68, verificando
+cada hunk: lo ya equivalente (§68) se conserva y solo se añaden los huecos
+reales. Balance de llaves OK en los 5 Swift tocados.
+
+- **WebShell**: `safeName` estricto (rechaza `/`, `\`, `\0` ANTES de
+  `lastPathComponent`); migración con `JSON.parse(jsQuote(...))`;
+  `dispatchPendingOAuth` acepta ruta `/`, no borra un código nuevo en
+  vuelo y limpia la caché JS tras éxito; `recoverWebContent` revive el
+  servidor local antes de recargar. (Ya estaban de §68: OAuth por único
+  camino, guardas didFail -999/102, limpieza en `startOfflineDJ` y
+  terminal de Connect persistente — conservados tal cual.)
+- **LocalServer**: cache de cabeceras de 20 s cancelable por conexión en
+  `self.queue` (sustituye al retenedor de 120 s en main de §68; la
+  lectura de cabeceras es lo único que expira, el cuerpo sigue por
+  chunks); cierres TCP limpios con `finalMessage/isComplete` en 416,
+  HEAD, respuestas cortas y último chunk; el fallback intenta primero
+  `NWListener(using:on: 8787)` antes que puerto efímero. (`running` ya
+  estaba con lock desde §68, con su propio candado.)
+- **MusApp**: el barrido asíncrono salta `.tmp-` en vuelo; `.onOpenURL`
+  filtra `mus` antes de procesar/guardar.
+- **NowPlayingModel**: `.seekToPosition` ignora no-finitos y clampa ≥0.
+  (`previewData` ya lanzaba desde §68 en vez de devolver el PNG
+  transparente: misma garantía, se conserva la versión throws.)
+- **LocalPlayer**: `deinit` completo (watchdog de resolución, timeout de
+  bg, debounce de prefetch, timer/observer del DJ y fin síncrono-asíncrono
+  de la `streamBgTask`); watchdog cancelado también en `stop()` y al
+  entrar en Connect; **híbrido** en `beginStreamBackgroundTask`: fin
+  SINCRÓNICO de la tarea expirada dentro del handler (requisito de la API)
+  + renovación si sigue resolviendo (patrón probado en descargas; se
+  mantiene el timeout defensivo de 40 s porque el watchdog de resolución
+  es de 35 s — el corte duro a 25 s de la tanda dejaría resolves
+  bloqueados sin aserción de fondo); sin cola en fin natural,
+  `advanceNativeIfNeeded` dispara el refill DJ pendiente; `onMainActorSync`
+  (assumeIsolated en main) en los 3 sitios del modelo — con el `true`
+  directo, `m.title`/`m.content` quedan al día antes de
+  `requestPrimary27()` y no reordenan con `clearMedia()`; comandos del
+  `MPRemoteCommandCenter` despachados en main (`dispatchRemoteCommand`,
+  toggle incluido) y `seek` con `positionTime.isFinite` + clamp ≥0.
+  (Ya estaban de §68 y se conservan: preroll en main con readyToPlay,
+  `djIsMixing` antes del seek, `item:null` sin vaciar el Lock con retorno
+  a 5 s, DJ apagado al entrar en Connect, prev con reinicio/fallbacks,
+  flush del pending con burst y su limpieza al salir.)
+
+## §71 — Auditoría externa de `index.html` (14 bugs, 10 parches; sin compilar)
+
+Aplicados los 10 parches del auditor externo sobre el árbol §67 (verificado
+con `node --check` en los 3 scripts; sin sync ni compilación). Las 4 partes
+limpias se regeneraron en `~/Descargas/mus-index-partes/` (base64 → OMITIDO,
+líneas intactas, concatenación verificada) + extracto 500–1789 pedido.
+
+- **Shuffle (§65 L2/S3 roto en inicialización)**: con la bolsa en `null` se
+  construye siempre (reshuffle/buildBag); el refill de bolsa agotada sigue
+  exigiendo repeat=context. `pickNextInQueue` devuelve -1 con ≤1 tema o
+  bolsa vacía. Hidratación de cola stream reinicia bolsa e historial.
+  (Era el «shuffle no funciona / muere tras 1 canción» con repeat=off.)
+- **`onState`**: fuera el `return` tras lanzar el IIFE de interceptación —
+  `M = m` ya se asigna síncrono antes del await, la guarda de aborto deja
+  de auto-dispararse. + slots de interceptores liberados al abortar.
+- **Eventos tardíos**: `adoptEndedFile` rechaza si hay lanzamiento en curso
+  a OTRO fichero, si es el prev del lanzamiento, tokens `stream:` que no
+  son `stream:m.` y ficheros locales a <4 s de entrar en modo local;
+  `__localNativeError` adopta antes de marcar consumido;
+  `handleStreamError` no reintenta el mismo índice.
+- **SDK**: guardas Connect/local/externo en `ready` (transfer + resume),
+  re-chequeo dentro del `.then()` de `sdkWatch`, `not_ready` solo marca
+  `__sdkWasLocalPlaying` si sonaba en este equipo, y guardas al inicio de
+  `playback_error`/`autoplay_failed` (nada de POST next a Alexa por un
+  error tardío del SDK pausado).
+- **Repeat track**: llamada nativa con los 3 argumentos + `resync(0,true)`;
+  en stream repite vía `playStreamAt` (con chequeo de copia local).
+- **`spotifyControl` local**: `__pendingSkip` se limpia en la rama
+  effLoc (alcanzable) y se elimina el bloque `toggle` muerto duplicado;
+  prev/seek locales usan `resync(..., M.playing)` en vez de escribir
+  `M.pos`/`M.t` a mano.
+- **Tokens `stream:`**: nunca entran en `__dlHist` (playLocalFile y
+  adoptNativeFile), la cola stream se limpia al salir de stream a local,
+  `keepGroup` ya no borra `__resumeSpotifyAfterLocal`, y `pushMedia` no
+  pasa tokens `stream:` a `enterLocalMode`.
+- **`playLikedUris`**: valida `transportGen` tras el fetch; en externo no
+  secuestra con la copia local suelta (va la lista por playBody); en local
+  arranca por la primera pista con su copia vía espejo stream.
+- **`forceRelogin`**: `exitConnectNative(true)` + limpieza de
+  `__spAuthLastTok/__spAuthPushAt`, `__pendingSkip`, dispositivo y timers
+  (espejo de logoutSpotify).
+- **Varios**: `playOnlineTrack` local-first también en la primera pista;
+  borrar descargas invalida bolsa y republica el espejo; badges de
+  dispositivos se crean/remueven en vivo; foco de Home guardado; tarjetas
+  de descargas con `meta.title/artist`; placeholder de Home cuando la
+  portada está rota; toast DJ solo con respuesta real (null = abortado
+  silencioso); `playYouTubeInstead` con `await` en `storeDlMeta` y
+  `__ytPending` descartado si la sesión cambió.
+
+## §72 — Auditoría externa de `index.html` líneas 500–1789 (10 bugs) + compilación §65–§72
+
+Parches del auditor externo sobre el bloque inicial (letras/karaoke,
+`norm`, `resync`, `seekTo`, DJ Offline, D-pad/Tizen), adaptados al árbol:
+
+- **localStorage**: poda `pruneLrcStore` (19 claves v2 / 59 resto) antes de
+  guardar; lo leído de localStorage entra también en `mem[ck]`;
+  `matchTA` estricto para `pick1` (sin fallback a cualquier pista) y
+  `plainLyrics` con match + guardado en memoria; nivel de karaoke
+  detectado desde las palabras parseadas en las tres vías.
+- **DJ Offline JS**: `run()` enruta next/prev al DJ (sustituye a los
+  listeners capture, que se retiran); `startOfflineDJ` con generación
+  propia y abortos tras cada await (detiene el nativo si el usuario eligió
+  otra cosa), limpieza de stream/Connect al arrancar y
+  `__localLaunchingPrev/__localEnteredAt`; renders de Descargas solo en
+  la vista de descargas; al parar, bolsa invalidada y espejo republicado.
+- **Karaoke**: el gradiente vive solo en `.kw.cur` (sin brillo en palabras
+  futuras) y la sombra se fusiona ahí; `resync`/`setMode('lyr')` reactivan
+  `updateKaraokeWords` + RAF; `parseLRC` conserva el texto previo al primer
+  tag, no reutiliza palabras entre timestamps repetidos y cierra la
+  última palabra contra la línea siguiente.
+- **Tizen/teclado**: `registerKey` solo con strings (fuera los numéricos
+  que Tizen rechaza; entran `MediaPlayPause`/`MediaTrackNext/Previous`);
+  `MediaPlay` (415) y `MediaPause` (19 solo en Tizen) antes del mapa de
+  direcciones; el guardia de `<input>` ya no exige `focusEl === target`
+  (Escape/GoBack cierra lo abierto; tecleo y Enter siguen siendo del IME).
+- **Varios**: `norm` suma `ageMs` solo si suena y clampa la posición;
+  `setCover` no recrossfadea la misma URL ya visible y limpia `onload`
+  tras el reintento fallido; `showLyrics` restaura la transición con `''`
+  (no captura un `'none'` residual); `setActive` repinta la selección
+  D-pad al avanzar; `seekTo` cancela el debounce anterior y el timer
+  verifica clave/generación/modo antes de aplicar; `moveDir` invalida la
+  caché de rects tras el scrollIntoView horizontal.
+
+Verificación previa a compilar: `node --check` en los 3 scripts OK,
+balance de llaves Swift OK (Downloads -2 preexistente), greps de cordura
+(run() DJ, bolsas null-init, sin capture listeners, sin streamTask,
+`headData` declarado). Partes limpias regeneradas en
+`~/Descargas/mus-index-partes/` (4 partes + extracto 500–1789, §72).
