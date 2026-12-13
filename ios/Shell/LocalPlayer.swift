@@ -231,7 +231,7 @@ final class LocalPlayer: NSObject {
         }
         generatingHashes.removeAll(); tallJpegHashes.removeAll(); animCache.removeAll(); resolvedCache = nil
         lastGoodHash = ""; lastGoodArtwork = nil; lastGoodSqURL = nil; lastGoodTallURL = nil; lastGoodAnimID = ""; lastGoodTjURL = nil; lastGoodFullBleed = false; lastWebClassicSig = ""
-        NowPlayingModel.purgePreviewCache()
+        if #available(iOS 27.0, *) { NowPlayingModel.purgePreviewCache() }
         Self.previewCache.removeAllObjects()
         artworkFailedHash = ""
         if artworkImage == nil && !coverRef.isEmpty { loadArtwork(cover: coverRef) }

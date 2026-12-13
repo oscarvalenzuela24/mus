@@ -87,7 +87,7 @@ final class DownloadManager {
         func take() -> UIBackgroundTaskIdentifier { lock.lock(); defer { lock.unlock() }; let v = id; id = .invalid; return v }
     }
 
-    private func headLooksAudio(_ url: URL) -> Bool {
+    private static func headLooksAudio(_ url: URL) -> Bool {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? fh.close() }
         let head = (try? fh.read(upToCount: 32)) ?? Data()
@@ -153,7 +153,7 @@ final class DownloadManager {
                         try Innertube.download(t, to: part, shouldCancel: cancelCheck)
                         let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
                         guard partSize > 0 else { throw NSError(domain: "mus", code: -5, userInfo: [NSLocalizedDescriptionKey: "descarga vacía"]) }
-                        if !headLooksAudio(part) { throw NSError(domain: "mus", code: -7, userInfo: [NSLocalizedDescriptionKey: "contenido no es audio"]) }
+                        if !DownloadManager.headLooksAudio(part) { throw NSError(domain: "mus", code: -7, userInfo: [NSLocalizedDescriptionKey: "contenido no es audio"]) }
                         if FileManager.default.fileExists(atPath: out.path) {
                             _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
                         } else {
@@ -189,7 +189,7 @@ final class DownloadManager {
                         try MusicSources.shared.downloadResolved(sub, to: part, shouldCancel: cancelCheck)
                         if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
                         let partSizeS = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
-                        if partSizeS > 0, headLooksAudio(part) {
+                        if partSizeS > 0, DownloadManager.headLooksAudio(part) {
                             if FileManager.default.fileExists(atPath: out.path) {
                                 _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
                             } else {
@@ -211,7 +211,7 @@ final class DownloadManager {
                         try MusicSources.shared.downloadResolved(fb, to: part, shouldCancel: cancelCheck)
                         if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
                         let partSize = ((try? FileManager.default.attributesOfItem(atPath: part.path)[.size]) as? NSNumber)?.int64Value ?? 0
-                        if partSize > 0, headLooksAudio(part) {
+                        if partSize > 0, DownloadManager.headLooksAudio(part) {
                             if FileManager.default.fileExists(atPath: out.path) {
                                 _ = try FileManager.default.replaceItemAt(out, withItemAt: part)
                             } else {
