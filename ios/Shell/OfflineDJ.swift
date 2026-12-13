@@ -139,7 +139,7 @@ final class OfflineDJ {
             if !missing.isEmpty {
                 let immediate = Array(missing.prefix(24))
                 self.analyzeBatch(immediate, epoch: myEpoch)
-                if missing.count > 24, !ProcessInfo.processInfo.isLowPowerModeEnabled, ProcessInfo.processInfo.thermalState < .serious {
+                if missing.count > 24, !ProcessInfo.processInfo.isLowPowerModeEnabled, ProcessInfo.processInfo.thermalState != .serious, ProcessInfo.processInfo.thermalState != .critical {
                     let rest = Array(missing.dropFirst(24))
                     let ep = myEpoch
                     self.restQueue.async { [weak self] in

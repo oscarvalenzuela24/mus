@@ -184,7 +184,8 @@ final class LyricsService {
     }
 
     private static func pruneLyricsCache(except keep: URL) {
-        guard let dir = keep.deletingLastPathComponent(), let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
+        let dir = keep.deletingLastPathComponent()
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return }
         let lyr = names.filter { $0.hasPrefix("lyr-") && $0.hasSuffix(".json") }
         guard lyr.count > 300 else { return }
         let withDates: [(String, Date)] = lyr.map { n in
