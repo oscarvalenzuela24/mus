@@ -156,18 +156,6 @@ final class LocalPlayer: NSObject {
     private var djFadeProgress: Double = 0
     private var djLastPushedProgress: Double = -1
     private var djPlayedFiles: Set<String> = []
-    private var djFadeProgress: Double = 0
-    private var djLastPushedProgress: Double = -1
-    private var djPlayedFiles: Set<String> = []
-    private var djFadeProgress: Double = 0
-    private var djLastPushedProgress: Double = -1
-    private var djPlayedFiles: Set<String> = []
-    private var djFadeProgress: Double = 0
-    private var djLastPushedProgress: Double = -1
-    private var djPlayedFiles: Set<String> = []
-    private var djFadeProgress: Double = 0
-    private var djLastPushedProgress: Double = -1
-    private var djPlayedFiles: Set<String> = []
     private var djFadeOutGain: Float = 1.0
     private var djFadeInGain: Float = 1.0
     private var djTimeObserver: Any?
@@ -786,46 +774,6 @@ final class LocalPlayer: NSObject {
                             self.onError?("stream detenido en pausa", stalledFile)
                         }
                     }
-                    if self.userWantsPlaying, self.pausedTicks >= 40, self.currentFile.hasPrefix("stream:") {
-                        self.pausedTicks = 0
-                        let stalledFile = self.currentFile
-                        if !self.retryCurrentStreamOnce(reason: "paused-stall", failedFile: stalledFile) {
-                            self.failedNotified = true
-                            self.markPlaying(false)
-                            self.player.pause(); self.player.replaceCurrentItem(with: nil)
-                            self.onError?("stream detenido en pausa", stalledFile)
-                        }
-                    }
-                    if self.userWantsPlaying, self.pausedTicks >= 40, self.currentFile.hasPrefix("stream:") {
-                        self.pausedTicks = 0
-                        let stalledFile = self.currentFile
-                        if !self.retryCurrentStreamOnce(reason: "paused-stall", failedFile: stalledFile) {
-                            self.failedNotified = true
-                            self.markPlaying(false)
-                            self.player.pause(); self.player.replaceCurrentItem(with: nil)
-                            self.onError?("stream detenido en pausa", stalledFile)
-                        }
-                    }
-                    if self.userWantsPlaying, self.pausedTicks >= 40, self.currentFile.hasPrefix("stream:") {
-                        self.pausedTicks = 0
-                        let stalledFile = self.currentFile
-                        if !self.retryCurrentStreamOnce(reason: "paused-stall", failedFile: stalledFile) {
-                            self.failedNotified = true
-                            self.markPlaying(false)
-                            self.player.pause(); self.player.replaceCurrentItem(with: nil)
-                            self.onError?("stream detenido en pausa", stalledFile)
-                        }
-                    }
-                    if self.userWantsPlaying, self.pausedTicks >= 40, self.currentFile.hasPrefix("stream:") {
-                        self.pausedTicks = 0
-                        let stalledFile = self.currentFile
-                        if !self.retryCurrentStreamOnce(reason: "paused-stall", failedFile: stalledFile) {
-                            self.failedNotified = true
-                            self.markPlaying(false)
-                            self.player.pause(); self.player.replaceCurrentItem(with: nil)
-                            self.onError?("stream detenido en pausa", stalledFile)
-                        }
-                    }
                 }
             } else if self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate, self.userWantsPlaying, !self.currentFile.isEmpty {
                 if fromWallTimer {
@@ -1396,10 +1344,6 @@ final class LocalPlayer: NSObject {
         let djStartMs = djActive ? OfflineDJ.shared.introStartMs(for: tr.f, mode: djMode) : 0
         djCurrentGain = djActive ? OfflineDJ.shared.gain(for: tr.f) : 1.0
         if djActive { djPlayedFiles.insert(tr.f) }
-        if djActive { djPlayedFiles.insert(tr.f) }
-        if djActive { djPlayedFiles.insert(tr.f) }
-        if djActive { djPlayedFiles.insert(tr.f) }
-        if djActive { djPlayedFiles.insert(tr.f) }
         play(fileName: tr.f, startMs: djStartMs, durationMs: tr.d)
         djInMirrorPlay = false
         if djActive {
@@ -1434,42 +1378,6 @@ final class LocalPlayer: NSObject {
             let dKeepMs = durationSec * 1000
             play(fileName: endedFile, durationMs: dKeepMs) // repite sin tocar el espejo (sigue siendo el mismo)
             return
-        }
-        // §79: el tema acabado entra en historial ANTES del guard de cola vacia
-        // (si no, al reponer cola DJ podia repetirse al instante).
-        if !endedFile.isEmpty {
-            nativeHist.append(MirrorTrack(f: endedFile, t: title, a: artist, c: coverRef, d: durationSec * 1000,
-                                      q: endedFile.hasPrefix("stream:") && !currentStreamQuery.isEmpty ? currentStreamQuery : nil,
-                                      id: endedFile.hasPrefix("stream:") && !currentTrackId.isEmpty ? currentTrackId : nil,
-                                      lf: endedFile.hasPrefix("stream:") ? currentStreamLocalFile : nil))
-            if nativeHist.count > 100 { nativeHist.removeFirst() }
-        }
-        // §79: el tema acabado entra en historial ANTES del guard de cola vacia
-        // (si no, al reponer cola DJ podia repetirse al instante).
-        if !endedFile.isEmpty {
-            nativeHist.append(MirrorTrack(f: endedFile, t: title, a: artist, c: coverRef, d: durationSec * 1000,
-                                      q: endedFile.hasPrefix("stream:") && !currentStreamQuery.isEmpty ? currentStreamQuery : nil,
-                                      id: endedFile.hasPrefix("stream:") && !currentTrackId.isEmpty ? currentTrackId : nil,
-                                      lf: endedFile.hasPrefix("stream:") ? currentStreamLocalFile : nil))
-            if nativeHist.count > 100 { nativeHist.removeFirst() }
-        }
-        // §79: el tema acabado entra en historial ANTES del guard de cola vacia
-        // (si no, al reponer cola DJ podia repetirse al instante).
-        if !endedFile.isEmpty {
-            nativeHist.append(MirrorTrack(f: endedFile, t: title, a: artist, c: coverRef, d: durationSec * 1000,
-                                      q: endedFile.hasPrefix("stream:") && !currentStreamQuery.isEmpty ? currentStreamQuery : nil,
-                                      id: endedFile.hasPrefix("stream:") && !currentTrackId.isEmpty ? currentTrackId : nil,
-                                      lf: endedFile.hasPrefix("stream:") ? currentStreamLocalFile : nil))
-            if nativeHist.count > 100 { nativeHist.removeFirst() }
-        }
-        // §79: el tema acabado entra en historial ANTES del guard de cola vacia
-        // (si no, al reponer cola DJ podia repetirse al instante).
-        if !endedFile.isEmpty {
-            nativeHist.append(MirrorTrack(f: endedFile, t: title, a: artist, c: coverRef, d: durationSec * 1000,
-                                      q: endedFile.hasPrefix("stream:") && !currentStreamQuery.isEmpty ? currentStreamQuery : nil,
-                                      id: endedFile.hasPrefix("stream:") && !currentTrackId.isEmpty ? currentTrackId : nil,
-                                      lf: endedFile.hasPrefix("stream:") ? currentStreamLocalFile : nil))
-            if nativeHist.count > 100 { nativeHist.removeFirst() }
         }
         // §79: el tema acabado entra en historial ANTES del guard de cola vacia
         // (si no, al reponer cola DJ podia repetirse al instante).
@@ -2641,10 +2549,6 @@ final class LocalPlayer: NSObject {
             return
         }
         if bgNow { ensureTallJpeg(); return } /* §79: encodes completos solo en primer plano; el tall estatico cubre el Lock */
-        if bgNow { ensureTallJpeg(); return } /* §79: encodes completos solo en primer plano; el tall estatico cubre el Lock */
-        if bgNow { ensureTallJpeg(); return } /* §79: encodes completos solo en primer plano; el tall estatico cubre el Lock */
-        if bgNow { ensureTallJpeg(); return } /* §79: encodes completos solo en primer plano; el tall estatico cubre el Lock */
-        if bgNow { ensureTallJpeg(); return } /* §79: encodes completos solo en primer plano; el tall estatico cubre el Lock */
         guard #available(iOS 26.0, *), let img = artworkImage, !coverRef.isEmpty else {
             ensureTallJpeg()
             return
@@ -2670,10 +2574,6 @@ final class LocalPlayer: NSObject {
                     guard let self else { return }
                     self.generatingHashes.remove(gkey)
                     if !FileManager.default.fileExists(atPath: MusSchemeHandler.musDir.appendingPathComponent("art-\(hash)_1x1v3.mp4").path) || self.existingTallClip(hash: hash) == nil {
-                        self.artFailAt = self.artFailAt.filter { Date().timeIntervalSince($0.value) < 3600 }
-                        self.artFailAt = self.artFailAt.filter { Date().timeIntervalSince($0.value) < 3600 }
-                        self.artFailAt = self.artFailAt.filter { Date().timeIntervalSince($0.value) < 3600 }
-                        self.artFailAt = self.artFailAt.filter { Date().timeIntervalSince($0.value) < 3600 }
                         self.artFailAt = self.artFailAt.filter { Date().timeIntervalSince($0.value) < 3600 }
                         self.artFailAt = self.artFailAt.filter { Date().timeIntervalSince($0.value) < 3600 }
                         self.artFailAt[hash] = Date()
@@ -3562,10 +3462,6 @@ extension LocalPlayer {
         let clampedFade = min(max(crossfadeSec, 0.0), 12.0)
         djSessionEpoch += 1
         OfflineDJ.shared.cancelPendingAnalysis()
-        OfflineDJ.shared.cancelPendingAnalysis()
-        OfflineDJ.shared.cancelPendingAnalysis()
-        OfflineDJ.shared.cancelPendingAnalysis()
-        OfflineDJ.shared.cancelPendingAnalysis()
         let myDjEpoch = djSessionEpoch
         OfflineDJ.shared.prepareSet(mode: mode, avoidFiles: [], keepFirst: nil) { [weak self] tracks, total in
             guard let self else { completion("{}"); return }
@@ -3586,10 +3482,6 @@ extension LocalPlayer {
             self.nextLocalRepeatTrack = false
             self.nextLocalCtx = true
             self.nativeHist = []
-            self.djPlayedFiles = []
-            self.djPlayedFiles = []
-            self.djPlayedFiles = []
-            self.djPlayedFiles = []
             self.djPlayedFiles = []
             self.nextLocalList = Array(tracks.dropFirst())
             self.installDJTimeObserver()
@@ -3651,10 +3543,6 @@ extension LocalPlayer {
     func stopOfflineDJMode(keepPlayback: Bool) {
         djSessionEpoch += 1
         OfflineDJ.shared.cancelPendingAnalysis()
-        OfflineDJ.shared.cancelPendingAnalysis()
-        OfflineDJ.shared.cancelPendingAnalysis()
-        OfflineDJ.shared.cancelPendingAnalysis()
-        OfflineDJ.shared.cancelPendingAnalysis()
         let wasActive = djActive
         cancelDJCrossfade()
         removeDJTimeObserver()
@@ -3700,26 +3588,6 @@ extension LocalPlayer {
         finishDJCrossfade()
     }
 
-    func djSkipMix() {
-        guard djActive, djIsMixing else { return }
-        finishDJCrossfade()
-    }
-
-    func djSkipMix() {
-        guard djActive, djIsMixing else { return }
-        finishDJCrossfade()
-    }
-
-    func djSkipMix() {
-        guard djActive, djIsMixing else { return }
-        finishDJCrossfade()
-    }
-
-    func djSkipMix() {
-        guard djActive, djIsMixing else { return }
-        finishDJCrossfade()
-    }
-
     func djStateJSON() -> String {
         let next = nextLocalList.first
         let dict: [String: Any] = [
@@ -3728,10 +3596,6 @@ extension LocalPlayer {
             "modeLabel": djMode.label,
             "fadeSec": djCrossfadeSec,
             "mixing": djIsMixing,
-            "mixProgress": djIsMixing ? djFadeProgress : 0,
-            "mixProgress": djIsMixing ? djFadeProgress : 0,
-            "mixProgress": djIsMixing ? djFadeProgress : 0,
-            "mixProgress": djIsMixing ? djFadeProgress : 0,
             "mixProgress": djIsMixing ? djFadeProgress : 0,
             "mixTitle": djIsMixing ? djMixNextTitle : "",
             "mixArtist": djIsMixing ? djMixNextArtist : "",
@@ -3905,14 +3769,6 @@ extension LocalPlayer {
 
         djFadeProgress = p
         if abs(p - djLastPushedProgress) >= 0.05 { djLastPushedProgress = p; pushDJState() }
-        djFadeProgress = p
-        if abs(p - djLastPushedProgress) >= 0.05 { djLastPushedProgress = p; pushDJState() }
-        djFadeProgress = p
-        if abs(p - djLastPushedProgress) >= 0.05 { djLastPushedProgress = p; pushDJState() }
-        djFadeProgress = p
-        if abs(p - djLastPushedProgress) >= 0.05 { djLastPushedProgress = p; pushDJState() }
-        djFadeProgress = p
-        if abs(p - djLastPushedProgress) >= 0.05 { djLastPushedProgress = p; pushDJState() }
         // Curva de potencia constante (coseno saliente / seno entrante)
         let angle = p * (.pi * 0.5)
         djFadeOutPlayer?.volume = djFadeOutGain * Float(cos(angle)) * userVolume
@@ -3937,14 +3793,6 @@ extension LocalPlayer {
         djPrerollReady = false
         djFadeProgress = 0
         djLastPushedProgress = -1
-        djFadeProgress = 0
-        djLastPushedProgress = -1
-        djFadeProgress = 0
-        djLastPushedProgress = -1
-        djFadeProgress = 0
-        djLastPushedProgress = -1
-        djFadeProgress = 0
-        djLastPushedProgress = -1
         djIsMixing = false
         djMixNextTitle = ""
         djMixNextArtist = ""
@@ -3965,14 +3813,6 @@ extension LocalPlayer {
         djFadePausedAt = nil
         djFadeWaitSince = nil
         djPrerollReady = false
-        djFadeProgress = 0
-        djLastPushedProgress = -1
-        djFadeProgress = 0
-        djLastPushedProgress = -1
-        djFadeProgress = 0
-        djLastPushedProgress = -1
-        djFadeProgress = 0
-        djLastPushedProgress = -1
         djFadeProgress = 0
         djLastPushedProgress = -1
         djIsMixing = false
@@ -4021,14 +3861,6 @@ extension LocalPlayer {
             let add = tracks.filter { !existing.contains($0.f) }
             if !add.isEmpty {
                 self.nextLocalList.append(contentsOf: add)
-            } else {
-                self.djPlayedFiles.removeAll() /* ciclo completo: se puede volver a empezar */
-            } else {
-                self.djPlayedFiles.removeAll() /* ciclo completo: se puede volver a empezar */
-            } else {
-                self.djPlayedFiles.removeAll() /* ciclo completo: se puede volver a empezar */
-            } else {
-                self.djPlayedFiles.removeAll() /* ciclo completo: se puede volver a empezar */
             } else {
                 self.djPlayedFiles.removeAll() /* ciclo completo: se puede volver a empezar */
             }

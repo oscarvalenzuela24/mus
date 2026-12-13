@@ -40,14 +40,6 @@ final class OfflineDJ {
     private var failedKeys: Set<String> = []
     private var analysisEpoch = 0
     private var analyzingFiles: Set<String> = []
-    private var analysisEpoch = 0
-    private var analyzingFiles: Set<String> = []
-    private var analysisEpoch = 0
-    private var analyzingFiles: Set<String> = []
-    private var analysisEpoch = 0
-    private var analyzingFiles: Set<String> = []
-    private var analysisEpoch = 0
-    private var analyzingFiles: Set<String> = []
     private var saveGen = 0
     private var lastWrittenGen = 0
     private let saveQueue = DispatchQueue(label: "mus.offline.dj.save", qos: .utility)
@@ -142,50 +134,6 @@ final class OfflineDJ {
                 if didPrune { saveCache() }
             }
             let myEpoch = analysisEpoch
-            // Podar perfiles de ficheros borrados (§79)
-            do {
-                let alive = Set(files.map { $0.lastPathComponent })
-                lock.lock()
-                let beforeCount = profiles.count
-                profiles = profiles.filter { alive.contains($0.key) }
-                let didPrune = profiles.count != beforeCount
-                lock.unlock()
-                if didPrune { saveCache() }
-            }
-            let myEpoch = analysisEpoch
-            // Podar perfiles de ficheros borrados (§79)
-            do {
-                let alive = Set(files.map { $0.lastPathComponent })
-                lock.lock()
-                let beforeCount = profiles.count
-                profiles = profiles.filter { alive.contains($0.key) }
-                let didPrune = profiles.count != beforeCount
-                lock.unlock()
-                if didPrune { saveCache() }
-            }
-            let myEpoch = analysisEpoch
-            // Podar perfiles de ficheros borrados (§79)
-            do {
-                let alive = Set(files.map { $0.lastPathComponent })
-                lock.lock()
-                let beforeCount = profiles.count
-                profiles = profiles.filter { alive.contains($0.key) }
-                let didPrune = profiles.count != beforeCount
-                lock.unlock()
-                if didPrune { saveCache() }
-            }
-            let myEpoch = analysisEpoch
-            // Podar perfiles de ficheros borrados (§79)
-            do {
-                let alive = Set(files.map { $0.lastPathComponent })
-                lock.lock()
-                let beforeCount = profiles.count
-                profiles = profiles.filter { alive.contains($0.key) }
-                let didPrune = profiles.count != beforeCount
-                lock.unlock()
-                if didPrune { saveCache() }
-            }
-            let myEpoch = analysisEpoch
             // Analizar hasta 24 pistas sin caché antes de arrancar (~0.4s); el resto en 2º plano
             let missing = self.filesNeedingAnalysis(from: files)
             if !missing.isEmpty {
@@ -243,14 +191,6 @@ final class OfflineDJ {
             if isFailed { return false }
             lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
             if isAnalyzing { return false }
-            lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
-            if isAnalyzing { return false }
-            lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
-            if isAnalyzing { return false }
-            lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
-            if isAnalyzing { return false }
-            lock.lock(); let isAnalyzing = analyzingFiles.contains(url.lastPathComponent); lock.unlock()
-            if isAnalyzing { return false }
             guard let existing = snap[url.lastPathComponent] else { return true }
             return existing.fileSize != sz || abs(existing.mtime - mt) > 1.0
         }
@@ -271,10 +211,6 @@ final class OfflineDJ {
             DispatchQueue.global(qos: .utility).async {
                 sem.wait()
                 defer { sem.signal(); group.leave() }
-                if self.analysisEpoch != epoch { return }
-                if self.analysisEpoch != epoch { return }
-                if self.analysisEpoch != epoch { return }
-                if self.analysisEpoch != epoch { return }
                 if self.analysisEpoch != epoch { return }
                 if let prof = self.analyzeSingle(url: url) {
                     itemLock.lock()
@@ -528,10 +464,6 @@ final class OfflineDJ {
                 for (i, c) in pool.enumerated() {
                     var sc = abs(c.energy - target) + Double.random(in: 0...0.06)
                     if recentArts.contains(c.artistKey) { sc += 0.65 }
-                    if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
-                    if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
-                    if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
-                    if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
                     if let last = result.last, last.durationSec < 30, c.durationSec < 30 { sc += 0.3 }
                     if sc < bestScore { bestScore = sc; bestIdx = i }
                 }

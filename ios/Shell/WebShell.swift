@@ -100,9 +100,6 @@ if (!window.NativeBridge) {
     stopOfflineDJ: function(){ call('stopOfflineDJ', []); },
     djNext: function(){ call('djNext', []); },
     djSkipMix: function(){ call('djSkipMix', []); },
-    djSkipMix: function(){ call('djSkipMix', []); },
-    djSkipMix: function(){ call('djSkipMix', []); },
-    djSkipMix: function(){ call('djSkipMix', []); },
     djPrev: function(){ call('djPrev', []); },
     lowPower: function(){ return __cache.lowPower === '1'; }
   };
@@ -411,10 +408,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
         return c
     }()
     private var dockArtKey: String = ""
-    private var dockArtFailedAt: Date? = nil""
-    private var dockArtFailedAt: Date? = nil""
-    private var dockArtFailedAt: Date? = nil""
-    private var dockArtFailedAt: Date? = nil""
+    private var dockArtFailedAt: Date? = nil
     private var dockArtTask: URLSessionDataTask?
     private var lastDockInsetPx: Int = -1
     private var authSession: ASWebAuthenticationSession?
@@ -704,9 +698,6 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var pendingLocalError: (String, String)?
     private var pendingDeliverRetries = 0
     private var pendingDeliverRetries = 0
-    private var pendingDeliverRetries = 0
-    private var pendingDeliverRetries = 0
-    private var pendingDeliverRetries = 0
     private var bridgePageGen = 0
     private var audioTechGen = 0
     private var lastLocalStateFile = ""
@@ -823,27 +814,6 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     /// Entrega fin/error pendientes con handler obligatorio (throw si falta):
     /// solo se limpian las flags (y solo se descartan comandos de avance) con exito confirmado.
     @discardableResult
-    private func schedulePendingRedeliver() {
-        guard pendingDeliverRetries < 3 else { return }
-        pendingDeliverRetries += 1
-        let delays = [2.0, 6.0, 15.0]
-        DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
-    }
-
-    private func schedulePendingRedeliver() {
-        guard pendingDeliverRetries < 3 else { return }
-        pendingDeliverRetries += 1
-        let delays = [2.0, 6.0, 15.0]
-        DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
-    }
-
-    private func schedulePendingRedeliver() {
-        guard pendingDeliverRetries < 3 else { return }
-        pendingDeliverRetries += 1
-        let delays = [2.0, 6.0, 15.0]
-        DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
-    }
-
     private func schedulePendingRedeliver() {
         guard pendingDeliverRetries < 3 else { return }
         pendingDeliverRetries += 1
@@ -987,7 +957,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
                           let img = UIImage(data: data) else {
                         DispatchQueue.main.async { [weak self] in
                             guard let self, self.dockArtKey == raw else { return }
-                            self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockState.artwork = nil
+                            self.dockArtFailedAt = Date(); self.dockState.artwork = nil
                         }
                         return
                     }
@@ -1010,7 +980,7 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             guard let data, let img = UIImage(data: data) else {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.dockArtKey == raw else { return }
-                    self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockArtFailedAt = Date(); self.dockState.artwork = nil
+                    self.dockArtFailedAt = Date(); self.dockState.artwork = nil
                 }
                 return
             }
@@ -1352,12 +1322,6 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
             player.djNext()
         case "djPrev":
             player.djPrev()
-        case "djSkipMix":
-            player.djSkipMix()
-        case "djSkipMix":
-            player.djSkipMix()
-        case "djSkipMix":
-            player.djSkipMix()
         case "djSkipMix":
             player.djSkipMix()
         default: break
