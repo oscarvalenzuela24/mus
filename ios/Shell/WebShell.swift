@@ -697,7 +697,6 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     private var pendingEndedFile = ""
     private var pendingLocalError: (String, String)?
     private var pendingDeliverRetries = 0
-    private var pendingDeliverRetries = 0
     private var bridgePageGen = 0
     private var audioTechGen = 0
     private var lastLocalStateFile = ""
@@ -814,13 +813,6 @@ final class WKWebViewController: UIViewController, WKScriptMessageHandler, WKNav
     /// Entrega fin/error pendientes con handler obligatorio (throw si falta):
     /// solo se limpian las flags (y solo se descartan comandos de avance) con exito confirmado.
     @discardableResult
-    private func schedulePendingRedeliver() {
-        guard pendingDeliverRetries < 3 else { return }
-        pendingDeliverRetries += 1
-        let delays = [2.0, 6.0, 15.0]
-        DispatchQueue.main.asyncAfter(deadline: .now() + delays[pendingDeliverRetries - 1]) { [weak self] in _ = self?.deliverPendingEndedError() }
-    }
-
     private func schedulePendingRedeliver() {
         guard pendingDeliverRetries < 3 else { return }
         pendingDeliverRetries += 1
