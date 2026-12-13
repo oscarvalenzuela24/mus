@@ -53,7 +53,7 @@ final class NowPlayingModel: MediaSessionRepresentable {
         return "\(sz)-\(Int(mt))"
     }
 
-    nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String, fullBleed: Bool = false, tallJpegURL: URL? = nil) -> Data throws {
+    nonisolated private static func previewData(_ img: UIImage, tall: Bool, artID: String, fullBleed: Bool = false, tallJpegURL: URL? = nil) throws -> Data {
         let key = artID + (tall ? "|tall" : "|square") + (tall && tallJpegURL != nil ? "|\(fileSig(tallJpegURL))" : "")
         if let hit = previewCache.object(forKey: key as NSString) { return hit as Data }
         if tall, let u = tallJpegURL, let data = try? Data(contentsOf: u), !data.isEmpty {
