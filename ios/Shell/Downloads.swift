@@ -100,6 +100,7 @@ final class DownloadManager {
         if b[0] == 0x49, b[1] == 0x44, b[2] == 0x33 { return true }
         if b[0] == 0x66, b[1] == 0x4C, b[2] == 0x61, b[3] == 0x43 { return true }
         if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46 { return true }
+        if b[0] == 0x46, b[1] == 0x4F, b[2] == 0x52, b[3] == 0x4D { return true }
         if b[0] == 0x4F, b[1] == 0x67, b[2] == 0x67, b[3] == 0x53 { return true }
         if b[0] == 0x41, b[1] == 0x44, b[2] == 0x49, b[3] == 0x46 { return true }
         if b[0] == 0xFF, (b[1] & 0xE0) == 0xE0 { return true }
@@ -142,8 +143,8 @@ final class DownloadManager {
                     if cancelCheck() { throw NSError(domain: "mus", code: -1, userInfo: [NSLocalizedDescriptionKey: "cancelled"]) }
                     let t = try Innertube.resolveAudio(videoId: videoId, allowHLS: false, verifyDirectURL: true, timeoutSec: 20, deadlineSec: 45, shouldCancel: cancelCheck)
                     guard !t.mime.contains("webm") else { throw NSError(domain: "mus", code: -3, userInfo: [NSLocalizedDescriptionKey: "audio solo WebM (no playable en iOS)"]) }
-                    // Alineado con el tope de 30 s de resolveVideoIds (+5 s de margen por intro/outro).
-                    if expectedMs > 0, t.lengthMs > 0, abs(t.lengthMs - expectedMs) > 35_000 {
+                    // Puerta laxa como el streaming (§75): >90 s es otra version; <=90 s se acepta.
+                    if expectedMs > 0, t.lengthMs > 0, abs(t.lengthMs - expectedMs) > 90_000 {
                         throw NSError(domain: "mus", code: -4, userInfo: [NSLocalizedDescriptionKey: "duración no coincide con Spotify (\(Int(t.lengthMs / 1000))s vs \(Int(expectedMs / 1000))s)"])
                     }
                     let out = MusSchemeHandler.musDir.appendingPathComponent(base + Innertube.ext(t.mime))
@@ -182,7 +183,7 @@ final class DownloadManager {
                 if downloadedOut == nil, !cancelCheck(), MusicSources.shared.config.priority == .subsonicFirst,
                    let sub = MusicSources.shared.resolveSubsonicSync(query: base, expectedMs: expectedMs, shouldCancel: cancelCheck) {
                     do {
-                        let extSub = sub.codec.uppercased().contains("FLAC") ? ".flac" : (sub.codec.uppercased().contains("MP3") ? ".mp3" : ".m4a")
+                        let extSub = sub.codec.uppercased().contains("FLAC") ? ".flac" : (sub.codec.uppercased().contains("MP3") ? ".mp3" : (sub.codec.uppercased().contains("WAV") ? ".wav" : (sub.codec.uppercased().contains("AIFF") ? ".aiff" : ".m4a")))
                         let out = MusSchemeHandler.musDir.appendingPathComponent(base + extSub)
                         let part = MusSchemeHandler.musDir.appendingPathComponent(base + ".part-" + String(id) + "-" + String(cancelGen.uuidString.prefix(8)) + extSub)
                         outURL = part
@@ -388,6 +389,13 @@ enum Innertube {
             visitorLock.unlock()
             while semW.wait(timeout: .now() + 0.5) == .timedOut {
                 if shouldCancel?() == true { throw err("cancelled") }
+                // Otro waiter pudo consumir la unica señal: si el cache ya
+                // esta poblado, salir ya en vez de esperar para siempre (§75).
+                visitorLock.lock()
+                let vNow = visitorDataCache
+                let freshNow = vNow != nil && Date().timeIntervalSince(visitorDataAt) < 1800
+                visitorLock.unlock()
+                if freshNow, let vNow { return vNow }
             }
             visitorLock.lock()
             if let v = visitorDataCache, Date().timeIntervalSince(visitorDataAt) < 1800 {
@@ -696,7 +704,10 @@ enum Innertube {
         }
 
         func waitResult() -> (Int, Data) {
-            sem.wait()
+            // El bucle de syncProbeRequest ya puede haber consumido la señal
+            // con waitSlice: si finish() ya ocurrio, no esperar otra (§75).
+            lock.lock(); let done = finished; lock.unlock()
+            if !done { sem.wait() }
             lock.lock(); defer { lock.unlock() }
             return (statusCode, buffer)
         }
@@ -791,6 +802,24 @@ enum Innertube {
     /// Sonda real compatible con AVPlayer e Innertube.download:
     /// - Audio directo: primero cabecera HTTP Range: bytes=0-1023; si 400/403, respalda con ?range=0-1023.
     /// - HLS: comprueba #EXTM3U y también sondea la playlist hija de audio (descarta falsos 200 con segmentos 403).
+    /// Magia de contenedor en los primeros bytes (misma tabla que
+    /// DownloadManager.headLooksAudio, sobre Data en memoria) (§75).
+    private static func looksAudioHead(_ data: Data) -> Bool {
+        let b = [UInt8](data.prefix(32))
+        if b.count < 4 { return false }
+        if b.count >= 8 {
+            for i in 0...(b.count - 4) where b[i] == 0x66 && b[i + 1] == 0x74 && b[i + 2] == 0x79 && b[i + 3] == 0x70 { return true }
+        }
+        if b[0] == 0x49, b[1] == 0x44, b[2] == 0x33 { return true }
+        if b[0] == 0x66, b[1] == 0x4C, b[2] == 0x61, b[3] == 0x43 { return true }
+        if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46 { return true }
+        if b[0] == 0x46, b[1] == 0x4F, b[2] == 0x52, b[3] == 0x4D { return true }
+        if b[0] == 0x4F, b[1] == 0x67, b[2] == 0x67, b[3] == 0x53 { return true }
+        if b[0] == 0x41, b[1] == 0x44, b[2] == 0x49, b[3] == 0x46 { return true }
+        if b[0] == 0xFF, (b[1] & 0xE0) == 0xE0 { return true }
+        return false
+    }
+
     private static func probePlayable(_ track: AudioTrack, isHLS: Bool, shouldCancel: (() -> Bool)?, finishBy: Date? = nil) -> (ok: Bool, code: Int) {
         if isHLS {
             guard let url = URL(string: track.url) else { return (false, -1) }
@@ -809,14 +838,13 @@ enum Innertube {
         guard let directURL = URL(string: track.url) else { return (false, -1) }
         let (code1, data1) = syncProbeRequest(directURL, headers: track.headers, rangeHeader: "bytes=0-1023", shouldCancel: shouldCancel, finishBy: finishBy)
         if code1 == 200 || code1 == 206 {
-            let trimmed = data1.drop(while: { $0 == 0x20 || $0 == 0x0A || $0 == 0x0D || $0 == 0x09 })
-            if trimmed.first == 0x3C { return (false, code1) } // '<': página HTML/challenge, no audio
-            return (true, code1)
+            if data1.count >= 4, looksAudioHead(data1) { return (true, code1) }
+            return (false, code1) // vacio/HTML/challenge: no es audio aunque el HTTP sea 200 (§75)
         }
         if code1 == -2 { return (false, -2) }
-        if (code1 == 400 || code1 == 403), let qURL = urlWithQueryRange(track.url, start: 0, end: 1023) {
-            let (code2, _) = syncProbeRequest(qURL, headers: track.headers, shouldCancel: shouldCancel)
-            return (code2 == 200 || code2 == 206, code2)
+        if (code1 == 400 || code1 == 403 || code1 == -1), let qURL = urlWithQueryRange(track.url, start: 0, end: 1023) {
+            let (code2, data2) = syncProbeRequest(qURL, headers: track.headers, shouldCancel: shouldCancel, finishBy: finishBy)
+            return ((code2 == 200 || code2 == 206) && data2.count >= 4 && looksAudioHead(data2), code2)
         }
         return (false, code1)
     }
@@ -981,6 +1009,7 @@ enum Innertube {
     static func resolveBestOnlineAudio(query: String, expectedMs: Double, shouldCancel: (() -> Bool)? = nil) throws -> AudioTrack {
         let key = query.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         var myFlightSem: DispatchSemaphore?
+        let waitBegan = Date()
         while true {
             let nowCheck = Date()
             streamCacheLock.lock()
@@ -995,7 +1024,10 @@ enum Innertube {
             }
             if let sem = streamInFlight[key] {
                 streamCacheLock.unlock()
-                _ = sem.wait(timeout: .now() + 45)
+                if shouldCancel?() == true { throw err("cancelled") }
+                _ = sem.wait(timeout: .now() + 5)
+                if shouldCancel?() == true { throw err("cancelled") }
+                if Date().timeIntervalSince(waitBegan) > 40 { throw err("timeout esperando resolucion en curso") }
                 continue
             }
             let sem = DispatchSemaphore(value: 0)
@@ -1212,15 +1244,13 @@ enum Innertube {
             if thisTotal < 0, code == 200, let cl = resp?.value(forHTTPHeaderField: "Content-Length") {
                 thisTotal = Int(cl.trimmingCharacters(in: .whitespaces)) ?? -1
             }
-            if code == 200, written > 0, prevExpected < 0 || thisTotal == prevExpected {
-                // Cuerpo completo (servidor ignoro el rango): reiniciar limpio con su total.
+            if code == 200, written > 0 {
+                // 200 = cuerpo completo (el servidor ignoro el Range): reiniciar
+                // siempre; anexar el cuerpo entero al prefijo corrompe el fichero (§75).
                 try handle.truncate(atOffset: 0)
                 try handle.seek(toOffset: 0)
                 written = 0
                 expected = thisTotal
-            } else if code == 200 {
-                // 200 parcial con total ya conocido: anexar sin tocar expected.
-                expected = prevExpected
             }
             if let cr = resp?.value(forHTTPHeaderField: "Content-Range"), let slash = cr.lastIndex(of: "/"), code == 206 || prevExpected < 0 {
                 expected = Int(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces)) ?? expected
@@ -1249,6 +1279,7 @@ enum Innertube {
             if code == 200, prevExpected < 0 || written >= expected { break }
             if chunkCount == 0 {
                 if code == 206 { throw err("respuesta vacía del servidor") }
+                if expected > 0, written < expected { throw err("respuesta vacía del servidor") }
                 break
             }
             if chunkCount < chunk && (expected < 0 || written >= expected) { break }

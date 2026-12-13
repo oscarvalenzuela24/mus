@@ -3838,3 +3838,66 @@ raíz/buscar/descargas (Dock Inicio y mini-player), doble disparo
 botón+swipe en el mini-player (`simultaneousGesture`: si salta dos
 veces, pasar a `.gesture` o quitar el `DragGesture`), y que el swipe
 sobre botones no se coma los taps.
+
+## §75 — Error de audio online + descargas: deadlock del probe y cascada de fallos (compilar)
+
+Tres auditorías en paralelo (streaming JS, motor Swift, flujo de
+descarga JS) convergieron en la causa raíz, verificada en el código:
+
+- **DEADLOCK del probe (§69)**: `syncProbeRequest` consumía la única
+  señal de `finish()` con `waitSlice` y después `waitResult()` esperaba
+  otra señal que nunca llega. Toda terminación normal del probe colgaba
+  el hilo para siempre; con 3 slots de cola, las descargas se agotaban
+  y la resolución streaming moría a los 35 s del watchdog. Esto explica
+  AMBOS síntomas (online y descargas). Fix: `waitResult` no espera si
+  `finished` ya es true.
+- **visitorData**: un waiter mas alla del primero nunca despertaba;
+  ahora re-chequea el cache en cada slice de 0,5 s. Y el waiter de
+  `streamInFlight` pasa de 45 s infinito a slices de 5 s con cancel,
+  deadline 40 s.
+- **probePlayable** exigia magia de audio (`looksAudioHead`) en la
+  pasada directa Y en el fallback `?range=` (antes un 200 vacio/HTML
+  pasaba); el fallback tambien se intenta ante timeout -1 y recibe
+  `finishBy`. Duracion de descarga: puerta 35 s -> 90 s como el
+  streaming. Chunk 200: reinicia siempre (anexar corrompia el fichero).
+  Magia AIFF (FORM) en ambas tablas + extension wav/aiff en Subsonic.
+  Temporales de `downloadResolved` con prefijo `.part-` (barrido).
+
+JS streaming:
+- `handleStreamError` sin salida: al agotar la cola ahora prueba el
+  SDK (`playUris`), con guardas DJ/Connect y el corte de 10 min de
+  `__streamFailIds` contra bucles. Watchdog JS de 20 s en
+  `enterStreamMode` (error ya, no 35 s de silencio). Reset de
+  `__streamErrSkips` al sonar bien (nunca se reseteaba: cortes
+  prematuros). `playContext` con race de 1,5 s hacia el Web API.
+  `is_playable`/`fbIds` se chequean ANTES de la rama nativa (antes
+  inalcanzables), «siguiente» sin cola para en vez de no-op, y un error
+  de espejo `stream:m.*` en background adopta el token en vez de
+  tragarse el fallo.
+
+JS descargas (§73 desacoplado):
+- La letra ya NO se espera antes del audio por pista: se lanza en
+  segundo plano (`lyrJobs`) y al final hay gracia de 3 s para el
+  toast. Race nativo 25 s -> 12 s con centinela: si agoto la cascada,
+  no se rehace LRCLIB en JS. Una v2 por lineas ya satisface la cache
+  (antes reintentaba el upgrade quemando ~40 s por pista en cada
+  descarga) y la poda v2 en esta ruta sube 19 -> 59.
+- `saveCoverForTrack` con `timedRaw` 6 s + races en blob/FileReader
+  (un fetch colgado dejaba `__dlRunning` puesto para siempre).
+  try/catch por iteracion en `downloadAudioFor` (una excepcion ya no
+  aborta la playlist) y guarda+catch en `downloadLyricsFor`. Deadline
+  de descarga: una extension de 180 s si al despertar del bloqueo de
+  pantalla sigue `working` (antes cancelaba). `__musFullClosePanel`
+  no resetea la pila si hay descarga en curso.
+
+UI (§74 afinado a peticion del usuario):
+- Negro OLED puro (#000000) en Inicio y panel.
+- Horizontal intacto: el encogido de portada en pausa y su transicion
+  pasan a solo-vertical (en horizontal vuelve el comportamiento
+  anterior, scale .96 y tarjeta).
+- Letras en vertical mas grandes: clamp(30px, 8.8vw, 40px).
+- Calor: fuera los backdrop-filter grandes en iOS (`#card`, `.hg`,
+  `.nowcard` a none) y el velo `#coverbg` de blur 54 a blur 20.
+
+Verificado pre-compilacion: `node --check` OK en los 4 scripts,
+braces CSS equilibradas, delta de llaves Swift equilibrado (+16/+16).

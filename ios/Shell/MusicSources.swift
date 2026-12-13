@@ -317,7 +317,7 @@ final class MusicSources {
             httpCode = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if let err { netErr = err }
             else if let u {
-                let copy = dest.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".tmp")
+                let copy = dest.deletingLastPathComponent().appendingPathComponent(".part-" + UUID().uuidString + ".tmp")
                 do {
                     try FileManager.default.moveItem(at: u, to: copy)
                     tmpURL = copy
@@ -358,6 +358,7 @@ final class MusicSources {
         if b[0] == 0x49, b[1] == 0x44, b[2] == 0x33 { isAudioHead = true }
         if b[0] == 0x66, b[1] == 0x4C, b[2] == 0x61, b[3] == 0x43 { isAudioHead = true }
         if b[0] == 0x52, b[1] == 0x49, b[2] == 0x46, b[3] == 0x46 { isAudioHead = true }
+        if b[0] == 0x46, b[1] == 0x4F, b[2] == 0x52, b[3] == 0x4D { isAudioHead = true }
         if b[0] == 0x4F, b[1] == 0x67, b[2] == 0x67, b[3] == 0x53 { isAudioHead = true }
         if b[0] == 0x41, b[1] == 0x44, b[2] == 0x49, b[3] == 0x46 { isAudioHead = true }
         if b[0] == 0xFF, (b[1] & 0xE0) == 0xE0 { isAudioHead = true }

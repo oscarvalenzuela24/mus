@@ -746,9 +746,14 @@ html.ios.max:not(.paused) #cover,
 html.ios.max #cover .cv.on,
 html.ios .hub-status.live .dot { animation: none !important; }
 html.ios.max #cover::after { display: none !important; }
-html.ios #cover { transition: transform .5s var(--ios-spring), box-shadow .5s var(--ios-out); }
-html.ios.paused #cover:not(:active) { transform: scale(.88); box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 8px 20px rgba(0,0,0,.35); }
-html.ios.paused #cover { animation: none; }
+html.ios.portrait #cover { transition: transform .5s var(--ios-spring), box-shadow .5s var(--ios-out); }
+html.ios.portrait.paused #cover:not(:active) { transform: scale(.88); box-shadow: inset 0 1px 0 rgba(255,255,255,.2), 0 8px 20px rgba(0,0,0,.35); }
+html.ios.portrait.paused #cover { animation: none; }
+/* OLED + menos calor (§75): fuera los backdrop-filter grandes en iOS
+   (desenfoque de pantalla completa en bucle = GPU siempre despierta);
+   el velo de fondo con blur mucho menor. */
+html.ios #card, html.ios .hg, html.ios .nowcard { -webkit-backdrop-filter: none !important; backdrop-filter: none !important; }
+html.ios #coverbg { filter: blur(20px) saturate(1.25) brightness(.5); }
 
 /* ---------- Elementos que sobraban en iOS (duplicados o de otras plataformas) ---------- */
 html.ios #spLibraryPlay,      /* duplicado de «Explorar música» */
@@ -857,7 +862,7 @@ html.ios.portrait #ctl button:active { background: var(--ios-fill); }
 
 /* Letras: tamaño legible en teléfono */
 html.ios.portrait #app.lyr #lyr { grid-area: lyr; margin: 10px calc(var(--ios-pad) * -1) 0; padding: 0 var(--ios-pad); }
-html.ios.portrait .l { font-size: clamp(26px, 7.6vw, 34px); line-height: 1.2; }
+html.ios.portrait .l { font-size: clamp(30px, 8.8vw, 40px); line-height: 1.18; }
 html.ios .l { transition: opacity .45s ease, transform .45s var(--ios-out); }
 html.ios.portrait .l-tr { font-size: .56em; }
 
@@ -865,7 +870,7 @@ html.ios.portrait .l-tr { font-size: .56em; }
    INICIO
    ===================================================================== */
 html.ios #home {
-  background: radial-gradient(130% 46% at 50% 0%, var(--p1), transparent 72%), #0a0a0f;
+  background: radial-gradient(130% 46% at 50% 0%, var(--p1), transparent 72%), #000000;
   -webkit-backdrop-filter: none; backdrop-filter: none;
   padding-left: max(var(--ios-pad), env(safe-area-inset-left)); padding-right: max(var(--ios-pad), env(safe-area-inset-right));
 }
@@ -915,7 +920,7 @@ html.ios-v2 .card img.ld, html.ios-v2 .row img.ld, html.ios-v2 .mus-card img.ld 
    Hoja a pantalla completa con título grande; cabecera según la vista
    (ios-ui-v2.js marca #panel[data-ios-view]).
    ===================================================================== */
-html.ios #panel { background: #0a0a0f; }
+html.ios #panel { background: #000000; }
 html.ios #panel.open .sheet { animation: iosSheetIn .34s var(--ios-out) both; }
 html.ios .sheet, html.ios .sheet.hg {
   background: none; border: 0; border-radius: 0; box-shadow: none;
@@ -4560,7 +4565,7 @@ function playContext(uri, offsetUri, opts){
   var b = { context_uri: uri }; if (offsetUri) b.offset = { uri: offsetUri };
   if (uri === DJ_URI) window.__musDJ = true; /* sin ventana de secuestro mientras arranca */
   if (uri !== DJ_URI && isNativeOnlineEnabled() && !isExternalConnectActive()) {
-    return fetchContextTracks(uri).then(function(tracks){
+    return Promise.race([fetchContextTracks(uri), new Promise(function(r){ setTimeout(function(){ r([]); }, 1500); })]).then(function(tracks){
       if (myGen !== (window.__transportGen || 0)) return false;
       if (!tracks.length) { window.__ytToken = (window.__ytToken || 0) + 1; lastPollTrack = null; lastSkipAt = Date.now(); return playBody(b).then(function(ok){ window.__musDJ = false; return ok; }); }
       var idx = 0;
@@ -5224,8 +5229,9 @@ async function fetchNativeKaraokeLyrics(t, artist){
   try {
     var raw = await Promise.race([
       NativeBridge.fetchLyrics(t.name || '', artist || '', (t.album && t.album.name) || '', t.duration_ms || 0, false),
-      new Promise(function(res){ setTimeout(function(){ res(null); }, 25000); })
+      new Promise(function(res){ setTimeout(function(){ res('__musTimeout__'); }, 12000); })
     ]);
+    if (raw === '__musTimeout__') return { timeout: true, parsed: null, built: null };
     if (!raw || raw.length < 3) return null;
     var parsed = JSON.parse(raw);
     var built = buildLinesFromSynced(parsed);
@@ -5243,13 +5249,13 @@ async function ensureLyricsCached(t, persistToDisk){
     try { storedRaw = localStorage.getItem('lrc:' + k) || localStorage.getItem('lrc:' + t.name + '|' + artist); } catch (e) {}
     var storedParsed = null;
     try { storedParsed = storedRaw ? JSON.parse(storedRaw) : null; } catch (e) {}
-    var hasWordsV2 = !!(storedParsed && storedParsed.v === 2 && storedParsed.synced && Array.isArray(storedParsed.synced.lines) && storedParsed.synced.lines.some(function(x){ return x.words && x.words.length; }));
+    var hasWordsV2 = !!(storedParsed && storedParsed.v === 2 && storedParsed.synced && Array.isArray(storedParsed.synced.lines) && storedParsed.synced.lines.length); /* v2 por lineas tambien sirve: reintentar el upgrade en cada descarga quemaba ~40 s (§75) */
     if (!hasWordsV2) {
       /* Caché antigua sin palabras: subir a karaoke nativo antes de conformarnos (§73). */
       var upg = await fetchNativeKaraokeLyrics(t, artist);
-      if (upg) {
+      if (upg && upg.parsed) {
         try { mem['lrc:' + k] = { v: 2, synced: upg.parsed }; } catch (e) {}
-        try { pruneLrcStore(19); localStorage.setItem('lrc:' + k, JSON.stringify({ v: 2, synced: upg.parsed })); } catch (e) {}
+        try { pruneLrcStore(59); localStorage.setItem('lrc:' + k, JSON.stringify({ v: 2, synced: upg.parsed })); } catch (e) {}
         if (persistToDisk) {
           try {
             if (window.NativeBridge && NativeBridge.saveFile) {
@@ -5278,10 +5284,11 @@ async function ensureLyricsCached(t, persistToDisk){
   }
   /* Sin caché: primero karaoke palabra por palabra (agregador nativo); LRCLIB solo si no hay (§73). */
   var nat = await fetchNativeKaraokeLyrics(t, artist);
-  if (nat) {
+  if (nat && nat.timeout) return 'none'; /* la cascada nativa ya agoto LRCLIB: no rehacerlo en JS (§75) */
+  if (nat && nat.parsed) {
     try { mem['lrc:' + k] = { v: 2, synced: nat.parsed }; } catch (e) {}
     var savedN = false;
-    try { pruneLrcStore(19); localStorage.setItem('lrc:' + k, JSON.stringify({ v: 2, synced: nat.parsed })); savedN = true; } catch (e) {}
+    try { pruneLrcStore(59); localStorage.setItem('lrc:' + k, JSON.stringify({ v: 2, synced: nat.parsed })); savedN = true; } catch (e) {}
     if (persistToDisk) {
       try {
         if (window.NativeBridge && NativeBridge.saveFile) {
@@ -5308,16 +5315,20 @@ async function ensureLyricsCached(t, persistToDisk){
 }
 
 async function downloadLyricsFor(tracks){
+  if (window.__dlLyrRunning) { toast('Ya hay una descarga de letras en curso…', 3000, true); return; }
+  window.__dlLyrRunning = true;
   var total = tracks.length, done = 0, ok = 0;
-  for (var i = 0; i < tracks.length; i++) {
-    var t = tracks[i];
-    if (!t || !t.name) continue;
-    if (await ensureLyricsCached(t) === 'new') ok++;
-    if (t.album && t.album.images && t.album.images[0]) { var im = new Image(); im.src = t.album.images[0].url; }
-    done++;
-    if (done % 5 === 0 || done === total) toast('Guardando letras ' + done + '/' + total, 1500);
-    await new Promise(function(res){ setTimeout(res, 120); });
-  }
+  try {
+    for (var i = 0; i < tracks.length; i++) {
+      var t = tracks[i];
+      if (!t || !t.name) continue;
+      try { if (await ensureLyricsCached(t) === 'new') ok++; } catch (e) {}
+      if (t.album && t.album.images && t.album.images[0]) { var im = new Image(); im.src = t.album.images[0].url; }
+      done++;
+      if (done % 5 === 0 || done === total) toast('Guardando letras ' + done + '/' + total, 1500);
+      await new Promise(function(res){ setTimeout(res, 120); });
+    }
+  } finally { window.__dlLyrRunning = false; }
   toast('Listo: ' + ok + ' letras nuevas guardadas (de ' + total + ')', 4000);
 }
 /* --- Descarga de audio desde YouTube (experimental, vía puente nativo Innertube) --- */
@@ -5478,10 +5489,14 @@ async function saveCoverForTrack(t, base){
   var url = pickImg(t.album && t.album.images, 640);
   if (!url || !(window.NativeBridge && NativeBridge.saveFile)) return '';
   try {
-    var resp = await fetch(url);
+    var resp = await timedRaw(url, 6000);
     if (!resp.ok) return '';
-    var blob = await resp.blob();
-    var dataUrl = await new Promise(function(res){ var fr = new FileReader(); fr.onload = function(){ res(fr.result); }; fr.onerror = function(){ res(''); }; fr.readAsDataURL(blob); });
+    var blob = await Promise.race([resp.blob(), new Promise(function(res){ setTimeout(function(){ res(null); }, 6000); })]);
+    if (!blob) return '';
+    var dataUrl = await Promise.race([
+      new Promise(function(res){ var fr = new FileReader(); fr.onload = function(){ res(fr.result); }; fr.onerror = function(){ res(''); }; fr.readAsDataURL(blob); }),
+      new Promise(function(res){ setTimeout(function(){ res(''); }, 6000); })
+    ]);
     var b64 = String(dataUrl).split(',')[1] || '';
     if (!b64) return '';
     var stem = String(url).split('?')[0].split('/').pop().split('.')[0];
@@ -5504,14 +5519,17 @@ async function downloadAudioFor(tracks, groupName){
     refreshDownloads();
     var known = {};
     downloadsCache.forEach(function(f){ known[f.name.replace(/\.[^.]+$/, '')] = f.name; });
-    var ok = 0, fail = 0, done = 0, firstFail = '', lyricsOk = 0, okPresente = 0;
+    var ok = 0, fail = 0, done = 0, firstFail = '', lyricsOk = 0, okPresente = 0, lyrJobs = [];
     for (var i = 0; i < tracks.length; i++) {
       var t = tracks[i];
       if (!t || !t.name) continue;
+      try {
       var artist = (t.artists || []).map(function(a){ return a.name; }).join(', ');
       var base = sanitizeFileBase(artist + ' - ' + t.name);
       dlNote('Descargando audio ' + (i + 1) + '/' + tracks.length + ': ' + t.name);
-      if (await ensureLyricsCached(t) === 'new') lyricsOk++;
+      /* La letra YA NO bloquea el audio (§75): en segundo plano; al final
+         se espera una gracia corta para contar las que lleguen rapido. */
+      try { lyrJobs.push(ensureLyricsCached(t).then(function(rr){ if (rr === 'new') lyricsOk++; }).catch(function(){})); } catch (e) {}
       if (t.album && t.album.images && t.album.images[0]) { var im2 = new Image(); im2.src = t.album.images[0].url; }
       if (known[base]) {
         var cf0 = await saveCoverForTrack(t, base);
@@ -5526,11 +5544,17 @@ async function downloadAudioFor(tracks, groupName){
       var doneName = '', lastSt = '';
       for (var vi = 0; vi < vids.length && !doneName; vi++) {
         var id = NativeBridge.ytDownload(vids[vi], base, t.duration_ms || 0);
-        var deadline = Date.now() + 420000, st = '';
-        while (Date.now() < deadline) {
+        var deadline = Date.now() + 420000, st = '', dlExtended = false;
+        while (true) {
           await new Promise(function(res){ setTimeout(res, 800); });
           try { st = NativeBridge.downloadStatus(id); } catch (e) { st = 'error:puente'; }
           if (st.indexOf('done:') === 0 || st.indexOf('error:') === 0) break;
+          if (Date.now() >= deadline) {
+            /* Con la pantalla bloqueada JS duerme y el reloj corre (§75): si
+               al despertar sigue 'working', una extension antes de cancelar. */
+            if (!dlExtended && st === 'working') { dlExtended = true; deadline = Date.now() + 180000; }
+            else break;
+          }
         }
         if (st.indexOf('done:') !== 0 && st.indexOf('error:') !== 0) {
           try { if (window.NativeBridge && NativeBridge.ytCancel) NativeBridge.ytCancel(id); } catch (e) {}
@@ -5555,7 +5579,13 @@ async function downloadAudioFor(tracks, groupName){
       done++;
       dlNote('Descargando audio ' + done + '/' + tracks.length + ' · ' + (ok + okPresente) + ' listo' + (fail ? ' · ' + fail + ' sin resolver' : ''));
       await new Promise(function(res){ setTimeout(res, 150); });
+      } catch (e) {
+        fail++; done++;
+        if (!firstFail && e && e.message) firstFail = String(e.message);
+        dlNote('Descargando audio ' + done + '/' + tracks.length + ' · ' + (ok + okPresente) + ' listo' + (fail ? ' · ' + fail + ' sin resolver' : ''));
+      }
     }
+    try { await Promise.race([Promise.allSettled(lyrJobs), new Promise(function(r){ setTimeout(r, 3000); })]); } catch (e) {}
     refreshDownloads();
     if (panelOpen && panelTab === dlOriginTab && $('panelTitle') && $('panelTitle').textContent === dlOriginTitle) {
       try { var topE1 = libStack[libStack.length - 1]; if (topE1 && (topE1.type === 'downloads' || topE1.type === 'localPlaylist')) renderLibView(topE1); } catch (e) {}
@@ -5652,6 +5682,7 @@ function localSyncTick(){
           }
         }
         window.__localErrSkips = 0;
+        if (pl) window.__streamErrSkips = 0;
         if ((window.__seekToApplyOnReady || window.__pendingLocalSeek) && pl && nativePos >= 0) { var _ps = window.__seekToApplyOnReady || window.__pendingLocalSeek; window.__seekToApplyOnReady = 0; window.__pendingLocalSeek = 0; try { if (NativeBridge.seekLocalNative) NativeBridge.seekLocalNative(Math.round(_ps)); } catch (e) {} }
         resync(nativePos, pl);
         try { if (panelOpen) refreshLocalBadges(); } catch (e) {}
@@ -6368,6 +6399,14 @@ function enterStreamMode(track, opts){
     if (myGen !== window.__localGen || window.__streamCurToken !== token) return;
     window.__resumeSpotifyAfterLocal = false; /* el fin de la cola stream NO reanuda el SDK */
     NativeBridge.playOnlineStreamNative((opts && opts.localFile) ? '__local__:' + opts.localFile + '\n' + qStr : qStr, track.name || '', artistsStr, cover, durMs, startMs, token);
+    /* Watchdog JS (§75): si en 20 s el nativo no ha avanzado, error YA
+       (no 35 s de silencio con la UI diciendo que suena). */
+    try {
+      clearTimeout(window.__streamWatchT);
+      window.__streamWatchT = setTimeout(function(){
+        if (window.__streamCurToken === token && localMode && nativePos <= startMs + 1500 && M && M.playing) handleStreamError(token);
+      }, 20000);
+    } catch (e) {}
     applyNativeVolumePref();
     pushStreamMirror(token);
   })();
@@ -6440,7 +6479,8 @@ function handleStreamTransport(role){
       var tokT = window.__streamCurToken || '', genT = window.__localGen || 0;
       ensureStreamQueueFromContext(curTr, window.__streamContext || (M && M.ctx) || '').then(function(ok){
         if (tokT !== (window.__streamCurToken || '') || genT !== (window.__localGen || 0)) return;
-        if (ok && (window.__streamQueue || []).length > 1) handleStreamTransport('next');
+        if (ok && (window.__streamQueue || []).length > 1) { handleStreamTransport('next'); return; }
+        stopStreamQueue('Fin de la cola');
       });
       return;
     }
@@ -6509,7 +6549,14 @@ function handleStreamError(failedToken){
     var ni = peekNextStreamIndex();
     if (ni >= 0 && ni !== idx) { playStreamAt(ni, {}); return; } /* con chequeo local: si hay copia, suena la copia */
   }
+  var uriF = t && t.uri;
   stopStreamQueue('Sin streaming disponible para esta cola');
+  /* Ultima salida (§75): si el resolver mato la cola, probar el SDK de
+     Spotify. __streamFailIds (10 min) corta el bucle de intercepcion. */
+  if (uriF && !window.__musDJ && !(typeof isExternalConnectActive === 'function' && isExternalConnectActive())) {
+    try { toast('Streaming no disponible; probando Spotify…', 3500, true); } catch (e) {}
+    try { playUris([uriF]); } catch (e) {}
+  }
 }
 async function playTrackSmart(t, contextUri){
   try { busy(); } catch (e) {}
@@ -6527,7 +6574,7 @@ async function playTrackSmart(t, contextUri){
       pendingLocalHit = hit;
     }
   }
-  if (t && t.name && !window.__musDJ && contextUri !== DJ_URI && isNativeOnlineEnabled() && !isExternalConnectActive()) {
+  if (t && t.name && t.is_playable !== false && !(t.id && fbIds[t.id]) && !window.__musDJ && contextUri !== DJ_URI && isNativeOnlineEnabled() && !isExternalConnectActive()) {
     var sQueue = [normalizeStreamTrack(t)], sIdx = 0;
     if (Array.isArray(window.__lastViewTracks) && window.__lastViewTracks.length > 1 && t.id) {
       var viS = window.__lastViewTracks.findIndex(function(x){ return x && x.id === t.id; });
@@ -6829,6 +6876,19 @@ function advanceAfterLocalError(failedName){
 }
 window.__localNativeError = function(msg, failedFile){
   var failedName = failedFile || localFile;
+  /* Espejo stream:m.* llegado en background: adoptarlo aunque haya
+     launching activo, o el error se traga y nada avanza (§75). */
+  if (failedFile && failedFile !== localFile && failedFile.indexOf('stream:m.') === 0) {
+    var mIxE = streamMirrorIndex(failedFile, window.__streamQueue || []);
+    if (mIxE >= 0) {
+      window.__streamIndex = mIxE;
+      window.__streamCurToken = failedFile;
+      window.__streamTracks = window.__streamTracks || {};
+      if (!window.__streamTracks[failedFile] && window.__streamQueue && window.__streamQueue[mIxE]) window.__streamTracks[failedFile] = window.__streamQueue[mIxE];
+      localFile = failedFile;
+      if (window.__localLaunching && window.__localLaunching !== failedFile) window.__localLaunching = null;
+    }
+  }
   if (failedFile && failedFile !== localFile && !adoptEndedFile(failedFile)) return; /* error ajeno a nuestras colas: no cortar lo que suena */
   if (failedFile) {
     window.__errorConsumedMap = window.__errorConsumedMap || {};
@@ -7753,7 +7813,7 @@ clockTick(true);
     /* Sin rastro del recorrido anterior: fuera la bandera fromHome y la
        raiz de la pila vuelve a {type:'home'} (el Dock Biblioteca ya la
        reconstruia; esto cubre tambien expandir/Inicio desde detalle). */
-    try { libStack = [{ type: 'home' }]; } catch (e) {}
+    try { if (!window.__dlRunning) libStack = [{ type: 'home' }]; } catch (e) {}
     try { setPanelOpen(false); restorePanelFocus(); } catch (e) {}
   };
   var pc = $('panelClose');
